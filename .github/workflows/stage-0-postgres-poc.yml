@@ -1,0 +1,44 @@
+name: Stage 0 PostgreSQL PoC
+
+on:
+  push:
+    branches: [task/0-wave-1-research]
+    paths:
+      - .github/workflows/stage-0-postgres-poc.yml
+      - verification/tech-stack/rust/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-poc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: verification/tech-stack/rust
+    services:
+      postgres:
+        image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        env:
+          POSTGRES_USER: aw_stack_spike
+          POSTGRES_DB: aw_stack_spike
+          POSTGRES_PASSWORD: stack-spike-fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U aw_stack_spike -d aw_stack_spike"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Test SQLx against the disposable PostgreSQL service
+        env:
+          AW_STACK_SPIKE_DATABASE_URL: postgres://aw_stack_spike:stack-spike-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aw_stack_spike?sslmode=disable
+        run: cargo +1.97.1 test --locked --test compatibility postgres_migration_transaction_and_notification -- --ignored --exact --nocapture
