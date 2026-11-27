@@ -23,9 +23,9 @@ Checked on 2026-11-27 in the Windows checkout. These versions are observations f
 
 The PowerShell command `Get-Service | Where-Object Name -Match 'postgres|docker'` completed successfully and returned zero matching services.
 
-## Proposed PostgreSQL verification for TBD-02
+## Approved PostgreSQL verification environment for TBD-02
 
-Use an isolated PostgreSQL service container in a Linux GitHub Actions job. Select the exact server version and image digest during stack research. A successful run must exercise the actual database with separate connections for concurrency assertions. Record the CI run, input revision, server version, and test outcomes.
+The owner approved an isolated PostgreSQL service container on Ubuntu GitHub Actions on 2026-11-27, scoped to verification PoCs and executable Stage 0 contract and CI checks without product code. Select the exact server version and image digest during stack research. A successful run must exercise the actual database with separate connections for concurrency assertions. Record the CI run, input revision, server version, and test outcomes.
 
 The PoC should cover concurrent claims, cycle rejection, fencing and lease expiry, commit/rollback visibility of domain changes and outbox rows, reconnect/replay, and recovery after a database restart. The migration and restore gate should apply the agreed schema and verify a restore into an empty target. See [GitHub Actions PostgreSQL service containers](https://docs.github.com/en/actions/tutorials/use-containerized-services/create-postgresql-service-containers) and the [PostgreSQL regression testing documentation](https://www.postgresql.org/docs/current/regress-run.html).
 

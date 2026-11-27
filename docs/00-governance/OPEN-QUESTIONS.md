@@ -16,21 +16,9 @@ Use the issue IDs below in dependent drafts and task packages. For a conflict or
 
 ### OQ-001 — Align technology wording with the approved decisions
 
-**Confirmed source conflict.** Concept §42 says the storage and event mechanism are TBD and explicitly forbids calling PostgreSQL selected. DEC-007 approves PostgreSQL, the transactional outbox with `LISTEN/NOTIFY`, and content-addressed local filesystem storage. Section 42 also leaves the realtime transport and deployment scheme TBD after DEC-010 and DEC-001 establish their baselines. Related copy to check in the same change includes §5 (REST as a proposed option), §38 (web/desktop still TBD), §39 (auth flow TBD at category level), and the broad TBD-01–05 and TBD-12 rows in §52. Some of those passages still correctly reserve implementation details. [Concept §§5, 38–39, 42, 52][concept] · [DEC-001, DEC-004, DEC-006–008, DEC-010][decisions]
+**Disposition: resolved on 2026-11-27.** The product owner approved aligning the concept with DEC-001, DEC-004, DEC-006–008, and DEC-010. The previous concept left several adopted choices open, including storage and realtime transport in §42. The [canonical concept][concept] records the approved baselines in §§5, 38, 39, 42, and 52. The [decision log][decisions] retains the decision history.
 
-**Blocking impact.** Architecture and transport authors need one unambiguous basis before approving `TECH-STACK.md`, storage and transport ADRs, or dependent schemas. Evidence collection on approved baselines can proceed while the wording is reconciled.
-
-**Proposed decision.** Approve targeted concept alignment with the logged baselines, preserving the detailed contract TBDs. If the owner wants to reconsider a baseline, open a change request for the affected DEC with impact on downstream contracts and release scope. Both are options for owner review.
-
-**Proposed replacement wording for §42.** Replace the categorical storage-TBD passage with the following text and preserve the surrounding durability requirements.
-
-> PostgreSQL is the primary database and hosts the durable transactional outbox. `LISTEN/NOTIFY` accelerates notification of persisted work, and artifact content is stored on a content-addressed local filesystem behind a storage abstraction that can support a future S3-compatible backend. The Stage 0 contracts specify migrations, storage layout, and outbox and retention details.
-
-Replace the final networking sentence with the following text.
-
-> The versioned REST JSON API is described by OpenAPI. Realtime delivery uses SSE with cursor and `Last-Event-ID` replay over the transactional outbox. MCP is available through the local `aw mcp` stdio bridge and the Hub HTTP endpoint. The v1.0 deployment baseline is a self-hosted Team Hub with local CLI, MCP, and optional Runner components. The Stage 0 contracts specify reconnect, replay, snapshot, and deployment details.
-
-**Owner and closure.** Product owner, Wave 0 decision and Wave 2 contract intake. Close with an approved concept change referencing the relevant DECs, or an approved change request that explicitly supersedes them, plus a check that the remaining TBD wording refers to detailed design. The quoted text is a proposal.
+Implementation details remain open under TBD-01–05 and TBD-12. The English concept is the sole normative concept. The Russian concept file is a non-normative reference.
 
 ### OQ-002 — Define ownership for a basic or manual client
 
@@ -116,7 +104,7 @@ The rows track outstanding detail and evidence. The decision references point to
 
 | ID | Open work and routing | Proposed owner | Closure and dependent work |
 | --- | --- | --- | --- |
-| TBD-01 | Waves 1–2, dependency and toolchain selection within DEC-006. OQ-001 tracks wording alignment. | Architecture owner | `TECH-STACK.md` and ADR with exact versions, package tooling, dependency evidence, and runnable compatibility spike. Required by foundation build, CI, and repo layout. |
+| TBD-01 | Waves 1–2, dependency and toolchain selection within DEC-006. OQ-001 records the approved wording alignment. | Architecture owner | `TECH-STACK.md` and ADR with exact versions, package tooling, dependency evidence, and runnable compatibility spike. Required by foundation build, CI, and repo layout. |
 | TBD-02 | Waves 1–2, transaction, DDL and migration strategy, durable outbox/DLQ and content-addressed FS details under DEC-007. See OQ-001 and OQ-005. | Storage and events owner | Storage ADR, `DATABASE-SCHEMA.md`, concurrency and crash/restart/restore evidence against selected storage, and the artifact publication/cleanup boundary. Required by claims, events, artifact integrity, and backup. |
 | TBD-03 | Waves 2–3, concrete deployment, target environments, hardening, and capacity assumptions under DEC-001. | Operations owner | Approved topology/runbook and threat model for TLS, install, secrets, recovery, and environment separation. Required by foundation configuration and production deployment. |
 | TBD-04 | Wave 2, identity and ACL matrix, token/session lifetimes, rotation, immediate revocation boundaries, CSRF/rate limits, and agent delegation under DEC-008. See OQ-006. | Security contract owner | `PERMISSIONS.md`, `THREAT-MODEL.md`, and auth tests for last owner, expired/revoked credentials, delegate scope and isolation including bulk/search/replay. Required by auth, all protected APIs, and recovery. |

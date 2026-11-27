@@ -1,68 +1,70 @@
 # Agent Workspace / Multi-Agent Coordination OS
 
-**Единая продуктовая и архитектурная спецификация**  
-Редакция 2 — переработана на основе `AGENT-WORKSPACE-CONCEPT(4).md` и новых требований команды.  
-Статус: основа для подготовки детальных спецификаций и реализации; не отчёт о готовом продукте.  
-Подход: documentation-first, vendor-neutral, production-ready by design.
+**Unified Product and Architecture Specification**
 
-## 0. Как читать документ и использовать его при разработке
+- Revision 2, revised from `AGENT-WORKSPACE-CONCEPT(4).md` and based on new team requirements.
+- Approved baseline alignment dated 2026-11-27. This English document is the sole normative concept. The [Russian version](AGENT-WORKSPACE-CONCEPT.ru.md) is non-normative.
+- Status. Basis for detailed specifications and implementation. This document describes the intended product.
+- Approach. Documentation-first, vendor-neutral, production-ready by design.
 
-Документ определяет, что строим, как система должна вести себя, какие свойства обязаны сохраняться и чего делать нельзя. Это не готовый API reference, DDL базы данных, описание существующего кода или подтверждение возможностей внешних инструментов.
+## 0. How to Read and Use This Document During Development
 
-Термины требований:
+This document defines what we are building, how the system must behave, which properties it must preserve, and which actions it prohibits. The API reference, database DDL, descriptions of existing code, and verification of external tool capabilities require separate sources.
 
-- **MUST / ОБЯЗАТЕЛЬНО** — нормативное требование. Не менять без согласованного изменения спецификации.
-- **MUST NOT / ЗАПРЕЩЕНО** — явный non-goal или запрещённое поведение.
-- **OPTIONAL / ОПЦИОНАЛЬНО** — функция предусмотрена архитектурой, но не является обязательной зависимостью базовой работы.
-- **DEFERRED / ПОЗЖЕ** — расширение, не обязательное для первого production-релиза.
-- **TBD / RESEARCH REQUIRED** — технический выбор или внешняя возможность ещё не подтверждены. Нельзя реализовывать, притворяясь, что решение уже принято.
-- **EXAMPLE** — иллюстрация, не контракт и не утверждение о реальном поведении конкретного провайдера.
+The following terms describe the force of requirements.
 
-Правила приоритета: актуальные утверждённые продуктовые требования → утверждённые ADR и доменные контракты → спецификации отдельных модулей → implementation tasks. При противоречии остановить затронутую работу и оформить вопрос; не выбирать удобную интерпретацию самостоятельно. Более свежий черновик, комментарий агента или пример не отменяет утверждённый контракт. Фактическое поведение уже реализованного кода проверяется по репозиторию и тестам, а не по обещаниям документа.
+- **MUST** specifies a normative requirement. Changing it requires an approved specification change.
+- **MUST NOT** specifies an explicit non-goal or prohibited behavior.
+- **OPTIONAL** identifies a feature that the architecture accommodates and that basic operation can proceed without.
+- **DEFERRED** identifies an extension that can ship after the first production release.
+- **TBD / RESEARCH REQUIRED** means a technical choice or external capability remains unverified. Do not implement it on the assumption that the decision has already been made.
+- **EXAMPLE** illustrates a concept. Examples carry no contractual force and make no claim about a specific provider's actual behavior.
 
-В этой редакции продуктовые требования исходного концепта сохранены и дополнены универсальными интеграциями, телеметрией лимитов и безопасной эксплуатацией. Предлагаемые механизмы реализации сформулированы как требования к поведению либо явно помечены TBD. Конкретные стек, лицензия, версии внешних API, цены, тарифы, числовые SLO и названия внешних методов не утверждаются без исследования.
+Apply this precedence order in descending priority. Current approved product requirements → approved ADRs and domain contracts → individual module specifications → implementation tasks. If sources conflict, stop the affected work and document the question for resolution. Do not choose an interpretation independently. Approved contracts take precedence over newer drafts, agent comments, and examples. Verify the actual behavior of implemented code in the repository and tests.
+
+This revision preserves the original concept's product requirements and adds universal integrations, quota telemetry, and safe operations. Proposed implementation mechanisms are expressed as behavioral requirements or explicitly marked TBD. Approval of a specific stack, license, external API versions, prices, tariffs, numerical SLOs, and external method names requires research.
 
 ---
 
-# I. Продукт
+# I. Product
 
-## 1. Идея и проблема
+## 1. Idea and Problem
 
-Agent Workspace — независимая платформа совместной работы людей, AI-агентов и субагентов над существующими или новыми проектами. Это coordination/control plane над инструментами команды, а не ещё один AI coding agent, IDE или агрегатор чатов.
+Agent Workspace is an independent platform that lets people, AI agents, and subagents collaborate on existing or new projects. It provides a coordination and control plane over the team's tools. AI coding agents, IDEs, and chat aggregation are outside the product's role.
 
-Git хранит код, ветки, коммиты и историю изменений. Он не решает полностью координацию нескольких независимых AI-исполнителей: кто взял задачу, почему принято решение, какой контекст нужен следующему агенту, какие файлы заняты, кто потерял соединение и у кого закончился лимит.
+Git stores source code, branches, commits, and change history. Coordinating several independent AI workers also requires knowing who claimed a task, why a decision was made, what context the next agent needs, which files are claimed, who lost connectivity, and whose quota has run out.
 
-Типичные проблемы:
+Typical problems include the following.
 
-- Два агента независимо берут одну задачу или изменяют пересекающиеся ресурсы.
-- Люди вручную переносят контекст между инструментами и компьютерами.
-- Зачем было сделано изменение, неясно даже при наличии Git-истории.
-- Субагент завершился, а его результаты остались только в локальной сессии.
-- Агент потерял соединение, исчерпал квоту, упал или был остановлен; задача зависла.
-- Общие чаты переполняются нерелевантными сообщениями.
-- У разных участников разные подписки, модели, инструменты, разрешения и доступные ресурсы.
-- Зависимости, блокеры, проверки и передача работы требуют ручного управления.
+- Two agents independently take the same task or change overlapping resources.
+- People manually transfer context between tools and computers.
+- The reason for a change is unclear even when Git history is available.
+- A subagent finishes, and its results remain in its local session alone.
+- An agent loses its connection, exhausts its quota, crashes, or is stopped, leaving its task stuck.
+- Shared chats are flooded with irrelevant messages.
+- Participants have different subscriptions, models, tools, permissions, and available resources.
+- Dependencies, blockers, checks, and handoffs require manual management.
 
-Позиционирование:
+Product positioning
 
 > Git coordinates code. Agent Workspace coordinates the agents writing it.
 
-Основная ценность — не сам обмен сообщениями, а надёжная координация независимых исполнителей с сохраняемым состоянием, ответственностью, историей, контекстом, учётом ресурсов и восстановлением работы.
+The primary value is reliable coordination of independent workers, with durable state, accountability, history, context, resource tracking, and work recovery. Messaging supports that coordination.
 
-## 2. Целевая аудитория и границы продукта
+## 2. Target Audience and Product Boundaries
 
-- Один разработчик с несколькими агентами — поддерживаемый сценарий, но не единственный.
-- Команда из нескольких людей, у каждого собственные подписки, аккаунты и инструменты.
-- Удалённые и локальные исполнители, CI-агенты, кастомные боты, reviewers, research agents.
-- Существующие репозитории без требования менять IDE, harness или провайдера.
+- A single developer working with multiple agents is one supported scenario.
+- Teams with several people, each with their own subscriptions, accounts, and tools.
+- Remote and local workers, CI agents, custom bots, reviewers, and research agents.
+- Existing repositories whose users can keep their IDE, harness, and provider.
 
-Первоначальная команда разработки состоит из двух человек с AI-агентами. Это ограничение процесса разработки, а не ограничение количества участников готового продукта.
+The initial development team consists of two people working with AI agents. This constrains the development process only. The finished product supports teams beyond the initial two people.
 
-Nexora — возможный нативный клиент и отдельный проект. Workspace не должен зависеть от Nexora, требовать его установки или объединять с ним репозитории и жизненный цикл релизов.
+Nexora is a potential native client and a separate project. Workspace must operate independently of Nexora, with separate repositories and release lifecycles and no requirement to install Nexora.
 
-## 3. Главная модель и источники истины
+## 3. Core Model and Sources of Truth
 
-Главный объект — работа и её контекст, а не агент, LLM или чат.
+Work and its context are the core object. Agents, LLMs, and chats support that work.
 
 ```text
 Workspace
@@ -79,42 +81,42 @@ Workspace
 └── Audit / configuration / access policies
 ```
 
-Связи между сущностями важнее их расположения в папках. Агент может участвовать в нескольких проектах при наличии доступа; task scope и project scope не должны смешиваться. Один workspace может содержать несколько проектов и репозиториев; для первого сценария достаточно одного репозитория, но модель идентичности не должна зависеть от этого допущения.
+Relationships between entities take precedence over folder placement. An agent can participate in multiple projects if it has access. Task scope and project scope must stay distinct. A workspace can contain multiple projects and repositories. One repository is enough for the initial scenario. The identity model must be independent of that assumption.
 
-| Область | Источник истины |
+| Area | Source of truth |
 |---|---|
-| Состояние работы, назначения, leases, события, права | Детерминированный Hub |
-| Исходный код и его версии | Git-репозиторий |
-| Содержимое загруженного артефакта | Подтверждённое хранилище артефактов; метаданные и права — Hub |
-| Внешняя квота | Провайдер или подтверждённый источник; Hub хранит наблюдения, а не управляет внешней квотой |
-| Утверждённые решения | Knowledge с версиями и статусом; права утверждения — Hub |
-| Временные рабочие гипотезы агента | Scratchpad или локальный инструмент; не источник истины |
-| Реальное состояние внешнего процесса | Аутентифицированный клиент/runner и его наблюдения; Hub не угадывает |
+| Work state, assignments, leases, events, permissions | Deterministic Hub |
+| Source code and its versions | Git repository |
+| Contents of an uploaded artifact | Verified artifact store for contents, with the Hub authoritative for metadata and permissions |
+| External quota | Provider or verified source. The Hub stores observations and has no control over the external quota |
+| Approved decisions | Versioned Knowledge with status. Approval permissions are authoritative in the Hub |
+| An agent's temporary working hypotheses | Scratchpad or local tool. These hypotheses are non-authoritative |
+| Actual state of an external process | Authenticated client or runner and its observations. The Hub relies on those observations |
 
-Hub не должен хранить исходный код вместо Git. Разрешено хранить связанные метаданные, контрольные хеши, ссылки, патчи и артефакты восстановления с ограниченным доступом и retention.
+Source code must remain in Git as the authoritative store. The Hub may store associated metadata, verification hashes, links, patches, and recovery artifacts under restricted access and retention.
 
-## 4. Архитектурные инварианты
+## 4. Architectural Invariants
 
-1. Hub работает без обязательных LLM-вызовов.
-2. Каждый агент и оркестратор — заменяемый исполнитель; его завершение не уничтожает работу.
-3. Ни один агент не может сам назначать себе права или расширять scope.
-4. Все обязательные операции доступны через стабильные программные контракты, а не только UI.
-5. Подключение нового инструмента не требует изменения доменной логики ядра.
-6. Недоступная capability не имитируется; отсутствие телеметрии не означает нулевую квоту или неисправность.
-7. Значимые изменения состояния проверяются, фиксируются и имеют автора и происхождение.
-8. Важные данные сохраняются до подтверждения успешной операции; retry не создаёт дубликатов в пределах гарантий контракта.
-9. Работа с несколькими пользователями требует серверной проверки прав; клиентским заявлениям нельзя доверять безусловно.
-10. Ограничения внешних процессов и Git-операций не обещаются без реального механизма принудительного контроля.
-11. Человек сохраняет управление назначениями, разрешениями и критическими действиями; никакой автономный AI не выше политики Hub.
-12. Продукт проектируется для эксплуатации с первого релиза, без обязательного последующего переписывания ядра.
+1. The Hub operates without mandatory LLM calls.
+2. Every agent and orchestrator is a replaceable worker. Termination preserves the work.
+3. Agents cannot grant themselves permissions or expand their own scope.
+4. All mandatory operations are available through stable programmatic contracts, including when no UI is used.
+5. Connecting a new tool requires no change to core domain logic.
+6. Unavailable capabilities must never be simulated. Missing telemetry establishes neither a zero quota nor a failure.
+7. Significant state changes are validated, recorded, and attributed to an author with provenance.
+8. Important data is persisted before an operation is acknowledged as successful. Retries create no duplicates within the contract's guarantees.
+9. Multi-user operation requires server-side permission checks. Client claims require validation.
+10. Guarantees about restrictions on external processes and Git operations require a real enforcement mechanism.
+11. Humans retain control over assignments, permissions, and critical actions. Autonomous AI is subject to Hub policy.
+12. The product is designed for operation from the first release, with a core that will require no subsequent rewrite as a condition of operation.
 
 ---
 
-# II. Универсальная интеграция
+# II. Universal Integration
 
-## 5. Vendor-neutral архитектура
+## 5. Vendor-Neutral Architecture
 
-MUST: агент может подключиться независимо от LLM, модели, harness, подписки, ОС и места запуска, **если он способен взаимодействовать через один из поддерживаемых интерфейсов непосредственно или через адаптер/bridge**. Не требуется, чтобы агент знал внутреннюю БД или стек Hub.
+MUST. An agent can connect regardless of LLM, model, harness, subscription, OS, or execution location **if it can communicate through a supported interface directly or via an adapter or bridge**. The agent needs no knowledge of the Hub's internal database or stack.
 
 ```text
  Humans / UI / Workspace Assistant (optional)
@@ -131,401 +133,397 @@ MUST: агент может подключиться независимо от L
           DB / artifacts / events / audit / jobs
 ```
 
-Поддерживаемые классы интерфейсов:
+Supported interface classes
 
-| Интерфейс | Назначение | Требование к релизу |
+| Interface | Purpose | Release requirement |
 |---|---|---|
-| Версионируемый API (HTTP/REST как предлагаемый вариант) | Базовые машинные операции независимо от harness | Обязательно; конкретный контракт TBD |
-| MCP server | Вызов операций Workspace агентом, поддерживающим MCP или соответствующий bridge | Обязательно |
-| CLI | Доступ из терминала; пригоден для агентов без MCP | Обязательно |
-| Adapter contract | Подключение внешних capabilities, telemetry, lifecycle hooks | Обязательно |
-| SDK | Удобная программная обёртка над тем же контрактом | Публичный контракт обязателен; конкретные языки и выпуск библиотек TBD |
-| Webhooks / CI integration | Внешние события и автоматизация | Опционально для первого релиза; не требовать от всех клиентов |
+| Versioned REST JSON API (OpenAPI, `DEC-010`) | Primary machine and UI API for basic operations independent of the harness | Required. Exact endpoints and contracts remain TBD |
+| MCP server | Calling Workspace operations from an agent that supports MCP or a compatible bridge | Required |
+| CLI | Terminal access, including for agents without MCP | Required |
+| Adapter contract | Connecting external capabilities, telemetry, and lifecycle hooks | Required |
+| SDK | A convenient programmatic wrapper over the same contract | Public contract required. Specific languages and library releases are TBD |
+| Webhooks / CI integration | External events and automation | Optional for the first release. Clients can operate without it |
 
-MCP, CLI, UI и адаптеры не должны содержать альтернативные реализации бизнес-логики: одинаковое действие проходит одинаковую авторизацию, валидацию, транзакции и аудит в Hub. Внешние входы не обращаются непосредственно к таблицам БД.
+MCP, CLI, UI, and adapters must share the same business logic. The Hub applies the same authorization, validation, transactions, and audit to the same action. External inputs cannot access database tables directly.
 
-Запрещено обещать совместимость с любым закрытым агентом, если он не предоставляет ни инструментов, ни терминала, ни подходящего API, ни разрешённого bridge. Возможность зарегистрировать ручного участника не равна возможности автоматического управления внешним агентом. Не требовать от пользователей передачи подписочных OAuth-токенов в Hub ради базового подключения.
+Compatibility with a closed agent requires at least one of tools, terminal access, a suitable API, or an authorized bridge before it can be promised. Manual participant registration and automated control of an external agent are separate capabilities. Basic connectivity must work without requiring users to provide subscription OAuth tokens to the Hub.
 
-## 6. Capability negotiation и уровни интеграции
+## 6. Capability Negotiation and Integration Levels
 
-При подключении клиент сообщает поддерживаемую версию протокола и capabilities; Hub проверяет совместимость, права и доступность функций. Неизвестные capabilities обрабатываются безопасно. Отсутствующие возможности не блокируют независимые функции.
+On connection, the client reports its supported protocol version and capabilities. The Hub checks compatibility, permissions, and feature availability. Unknown capabilities must be handled safely. Independent features must remain available when other capabilities are absent.
 
-Предлагаемые логические capability IDs (точные wire names TBD):
+Proposed logical capability IDs (exact wire names TBD)
 
-| Capability | Что означает |
+| Capability | Meaning |
 |---|---|
-| `tasks.read`, `tasks.claim`, `tasks.update` | Работа с задачами в разрешённом scope |
-| `messages.send`, `events.receive` | Обмен сообщениями и получение событий |
-| `knowledge.read`, `knowledge.publish` | Контекст и публикация знаний |
-| `artifacts.upload`, `artifacts.download` | Работа с артефактами |
-| `heartbeat`, `checkpoints` | Сигналы активности и сохранение прогресса |
-| `usage.report` | Возможность предоставить телеметрию |
-| `git.metadata`, `git.isolation` | Связи с Git и/или управляемая изоляция |
-| `subagents.observe`, `subagents.spawn` | Наблюдение/создание дочерних исполнителей |
-| `lifecycle.pause`, `lifecycle.stop`, `lifecycle.launch` | Фактическое управление процессом при наличии runner |
-| `scope.enforce` | Подтверждённый механизм принудительного ограничения действий |
+| `tasks.read`, `tasks.claim`, `tasks.update` | Working with tasks within authorized scope |
+| `messages.send`, `events.receive` | Exchanging messages and receiving events |
+| `knowledge.read`, `knowledge.publish` | Accessing context and publishing knowledge |
+| `artifacts.upload`, `artifacts.download` | Working with artifacts |
+| `heartbeat`, `checkpoints` | Signaling activity and saving progress |
+| `usage.report` | Providing telemetry |
+| `git.metadata`, `git.isolation` | Git links and/or managed isolation |
+| `subagents.observe`, `subagents.spawn` | Observing or creating child workers |
+| `lifecycle.pause`, `lifecycle.stop`, `lifecycle.launch` | Actual process control when a runner is available |
+| `scope.enforce` | Verified mechanism for enforcing restrictions on actions |
 
-Различать: (1) техническую capability клиента; (2) permission субъекта; (3) доступность в текущем состоянии; (4) доверенность источника. Заявленная capability не выдаёт право, а право не создаёт техническую capability.
+Distinguish (1) the client's technical capability, (2) the principal's permission, (3) availability in the current state, and (4) the trustworthiness of the source. A declared capability grants no permission. A permission confers no technical capability.
 
-Уровни поддержки, а не рейтинги агентов:
+The following levels describe integration support. They carry no ranking of agents.
 
-- **Basic** — взаимодействие через API/MCP/CLI; задачи, сообщения, контекст, артефакты по выданным правам.
-- **Coordinated** — дополнительно автоматические heartbeat, checkpoints, события и handoff.
-- **Telemetry-enabled** — предоставляет проверяемые данные usage/quota; независим от уровня lifecycle.
-- **Managed** — runner/адаптер реально умеет запускать, останавливать, изолировать процессы и подтверждать исполнение команд.
+- **Basic** allows interaction through API, MCP, or CLI, with tasks, messages, context, and artifacts within granted permissions.
+- **Coordinated** adds automatic heartbeats, checkpoints, events, and handoff.
+- **Telemetry-enabled** provides verifiable usage or quota data independently of lifecycle support.
+- **Managed** means the runner or adapter can actually launch, stop, and isolate processes and confirm command execution.
 
-Эти уровни могут сочетаться; один не гарантирует остальные. UI показывает реальные capabilities и ограничения, а не универсальную галочку «полная поддержка». Для внешнего клиента без фонового heartbeat нужен bridge или явно ручной режим назначения; автоматическое восстановление по lease доступно только когда механизм подтверждения владения поддержан.
+These levels can be combined, and support for each must be established separately. The UI shows actual capabilities and limitations in place of a generic “full support” checkmark. An external client without background heartbeats needs a bridge or an explicitly manual assignment mode. Automatic lease-based recovery is available only when the ownership confirmation mechanism is supported.
 
-## 7. Агент, сессия, адаптер и runner
+## 7. Agent, Session, Adapter, and Runner
 
-Не смешивать долговечную идентичность агента, временную сессию и процесс ОС:
+Keep the agent's durable identity, temporary session, and OS process distinct.
 
-- **Agent** — зарегистрированная идентичность исполнителя и владельца, метаданные и permissions.
-- **Session** — конкретное подключение/экземпляр исполнения с собственным ID и presence.
-- **Adapter** — преобразует возможности и события внешнего инструмента в общий контракт.
-- **Runner/bridge** — опциональный компонент рядом с процессом, который может обеспечивать heartbeat, lifecycle, снимки рабочей копии и передачу событий.
-- **Subagent** — зарегистрированный дочерний исполнитель или наблюдаемая дочерняя сессия, если это реально доступно через harness. Внутренние LLM-вызовы не считаются автоматически отдельными участниками.
+- **Agent** is a registered worker identity with an owner, metadata, and permissions.
+- **Session** is a particular connection or execution instance with its own ID and presence.
+- **Adapter** translates an external tool's capabilities and events into the common contract.
+- **Runner/bridge** is an optional component alongside the process that can provide heartbeats, lifecycle management, working-copy snapshots, and event delivery.
+- **Subagent** is a registered child worker or an observed child session where the harness actually exposes it. Internal LLM calls are never automatically counted as separate participants.
 
-Допускать работу без локального runner через прямой API/MCP/CLI. Управление процессом и локальным файловым доступом появляется только там, где runner реально контролирует процесс. Не выдавать удаление регистрации или отзыв lease за физическую остановку чужого процесса.
+Support operation without a local runner through direct API, MCP, or CLI access. Process management and local file access control are available only where the runner actually controls the process. Deregistration and lease revocation cannot be represented as physical termination of a process outside the system's control.
 
-Адаптеры должны быть версионируемыми, изолированными от ядра, тестируемыми с fixtures и легко отключаемыми. Ошибка одного адаптера не должна останавливать Hub или другие интеграции. Повторные подключения не порождают дубликат одной идентичности при наличии корректного идентификатора и авторизации.
+Adapters must be versionable, isolated from the core, testable with fixtures, and easy to disable. Failure of one adapter must leave the Hub and other integrations operational. Reconnecting with a valid identifier and authorization must preserve the existing identity without duplication.
 
-## 8. Матрица потенциальных интеграций
+## 8. Potential Integration Matrix
 
-Целевые клиенты: Codex, Claude Code, Cursor, Antigravity, Nexora, OpenCode, Cline, Roo Code, Kilo Code, Aider, custom agents, CI/review/research agents. Перечень — целевой, не подтверждённая матрица поддержки.
+Target clients include Codex, Claude Code, Cursor, Antigravity, Nexora, OpenCode, Cline, Roo Code, Kilo Code, Aider, custom agents, and CI, review, and research agents. This list identifies integration targets. Support for them remains unverified.
 
-Для каждого конкретного инструмента до реализации требуется проверить:
+For each specific tool, verify the following before implementation.
 
-| Область проверки | Что зафиксировать |
+| Verification area | What to record |
 |---|---|
-| Базовое подключение | Какие версии и режимы поддерживают MCP, CLI или API; как производится аутентификация |
-| Lifecycle | Можно ли наблюдать, запускать, остановить или приостановить именно текущий процесс |
-| Субагенты | Есть ли доступные ID, события рождения/завершения и родительские связи |
-| Quota | Есть ли официальный источник нужных окон и модельных/аккаунтных лимитов |
-| Events | Есть ли push, polling, hooks или только ручной вызов |
-| Recovery | Есть ли экспорт checkpoint/patch/worktree, ограничения и риски |
-| Security | Где хранятся credentials, как scope проверяется, разрешены ли операции условиями сервиса |
-| Compatibility | Проверенная версия, ОС/режим, тестовый сценарий и известные ограничения |
+| Basic connectivity | Which versions and modes support MCP, CLI, or API, and how authentication works |
+| Lifecycle | Whether the specific running process can be observed, launched, stopped, or paused |
+| Subagents | Whether IDs, creation and termination events, and parent relationships are available |
+| Quota | Whether an official source exists for the required windows and model- or account-level limits |
+| Events | Whether push, polling, hooks, or only manual invocation are available |
+| Recovery | Whether checkpoint, patch, or worktree export is available and what limits and risks apply |
+| Security | Where credentials are stored, how scope is checked, and whether the terms of service allow the operations |
+| Compatibility | Tested version, OS or mode, test scenario, and known limitations |
 
-До исследования все provider-specific методы и telemetry для перечисленных клиентов имеют статус RESEARCH REQUIRED. Nexora может внедрить нативный контракт Workspace, но фактическая поддержка появится только после реализации и тестов. Никаких заявлений о поддержке пятичасового/недельного окна у конкретного провайдера без подтверждения.
+Until researched, all provider-specific methods and telemetry for the listed clients have status RESEARCH REQUIRED. Nexora may implement the native Workspace contract. Actual support requires implementation and testing. Claims about a particular provider's five-hour or weekly window require verification.
 
 ---
 
-# III. Workspace, исполнители и задачи
+# III. Workspace, Workers, and Tasks
 
-## 9. Workspace и Human Membership
+## 9. Workspace and Human Membership
 
-Workspace — граница совместной работы, членства, политики доступа и данных. Обязательно: создание, настройка, приглашение/удаление участников, принятие приглашения, управление ролями, список проектов, подключение существующих репозиториев, управление агентами и интеграциями.
+A workspace defines the boundaries of collaboration, membership, access policy, and data. Required operations include creation, configuration, inviting and removing members, accepting invitations, managing roles, listing projects, connecting existing repositories, and managing agents and integrations.
 
-Логические роли: owner (владелец), admin (делегированное администрирование), member (работа), viewer (чтение). Точная матрица permissions и возможность дополнительных ролей — отдельный контракт. Предотвращать потерю последнего владельца, доступ отозванного участника и межworkspace-утечки. Действия агентов привязаны к владельцу или явно авторизованной service identity. Агент не становится owner автоматически.
+Logical roles are owner (ownership), admin (delegated administration), member (work), and viewer (read access). The exact permission matrix and availability of additional roles belong in a separate contract. Prevent loss of the last owner, access by revoked members, and cross-workspace leaks. Agent actions are tied to an owner or an explicitly authorized service identity. Agent registration grants no automatic ownership.
 
-При отзыве доступа прекратить выдачу новых полномочий, инвалидировать соответствующие активные credentials/leases по политике, сохранить audit и предложить восстановление затронутых задач. История авторства не исчезает с удалением участника. Реальная остановка внешнего процесса не гарантируется без lifecycle capability.
+When access is revoked, stop granting new authorizations, invalidate affected active credentials and leases according to policy, preserve the audit record, and offer recovery for affected tasks. Removing a member preserves authorship history. Guarantees about physically stopping an external process require lifecycle capability.
 
-## 10. Agent Registry, presence и lineage
+## 10. Agent Registry, Presence, and Lineage
 
-Для каждого агента Hub хранит уникальный идентификатор, отображаемое имя, владельца, harness/model/provider при наличии, parent agent, capabilities, project scopes, permissions, состояние, текущие сессии/задачи/операции, последнюю активность, lifetime policy, ссылки на quota pools. Неизвестные поля nullable/unknown; модель и версия не придумываются.
+For each agent, the Hub stores a unique ID, display name, owner, harness/model/provider if available, parent agent, capabilities, project scopes, permissions, state, current sessions/tasks/operations, last activity, lifetime policy, and quota pool references. Unknown fields are nullable or marked unknown. Model and version values must come from available data.
 
-Исходный концепт смешивал presence и выполняемую работу в одном списке. Чтобы избежать противоречия, хранить отдельно:
+The original concept combined presence and active work in one list. Store the following dimensions separately to prevent contradictions.
 
-| Измерение | Логические значения |
+| Dimension | Logical values |
 |---|---|
-| Presence сессии | `online`, `offline`, `unknown` |
+| Session presence | `online`, `offline`, `unknown` |
 | Work state | `idle`, `working`, `blocked`, `waiting`, `reviewing`, `unknown` |
-| Lifecycle | `active`, `stopped`, `failed`, `expired` (по подтверждённому событию/политике) |
-| Availability | `available`, `busy`, `unavailable`, `unknown` (производное от capabilities, загрузки, политики, квот) |
+| Lifecycle | `active`, `stopped`, `failed`, `expired` (based on a confirmed event or policy) |
+| Availability | `available`, `busy`, `unavailable`, `unknown` (derived from capabilities, workload, policy, and quotas) |
 
-UI может объединять измерения для отображения, но статус `online` не исключает `working`. `offline` не равен `failed`. Исчезновение heartbeat говорит о потере наблюдаемой связи, а не доказывает падение ОС, завершение IDE или исчерпание лимита.
+The UI may combine these dimensions for display. An agent can be both `online` and `working`. The `offline` presence status is independent of the `failed` lifecycle status. A missing heartbeat indicates loss of observable connectivity. An OS crash, IDE exit, or quota exhaustion requires separate evidence.
 
-Точное различение network lost, agent crashed, user closed IDE, deliberately stopped, task finished допускается только при подтверждённых сигналах; иначе причина `unknown`. Heartbeat хранит last seen и сведения об активных задачах/операциях при наличии. Длительная операция не должна сама по себе приводить к просроченному lease, если runner может посылать heartbeat независимо от LLM.
+Differentiate network lost, agent crashed, user closed IDE, deliberately stopped, and task finished only when signals confirm the cause. Otherwise the cause is `unknown`. Heartbeat records last seen and information about active tasks and operations when available. A long-running operation alone must never cause a lease to expire if the runner can send heartbeats independently of the LLM.
 
-## 11. Субагенты
+## 11. Subagents
 
-Родитель может создавать дочерних агентов в рамках своих permissions и технических возможностей harness. Поддерживать многоуровневую иерархию с ограничениями глубины/количества, lifetime и scope. Не позволять циклы parent-child, расширение доступа через делегирование или подмену родителя. Политика подсчитывает активных/зарегистрированных детей однозначно; точные лимиты — TBD.
+A parent can create child agents within its permissions and the harness's technical capabilities. Support a multilevel hierarchy with limits on depth, count, lifetime, and scope. Prevent parent-child cycles, access escalation through delegation, and parent impersonation. Policy must count active and registered children unambiguously. Exact limits remain TBD.
 
-Субагент может получать задачи, публиковать результаты, сообщения, заметки, решения, тесты, артефакты, ссылки на коммиты, участвовать в ревью и передавать работу при наличии разрешений. Scope дочернего исполнителя не шире делегируемого родительского scope; дополнительный доступ может выдать только уполномоченный человек/политика Hub.
+A subagent can receive tasks, publish results, messages, notes, decisions, tests, artifacts, and commit links, participate in reviews, and hand off work if it has permission. A child's scope is bounded by the parent's delegable scope. Only an authorized person or Hub policy can grant additional access.
 
-Если harness не раскрывает своих внутренних субагентов, отображать только доступное наблюдение или зарегистрированного родителя. Не создавать фиктивные дочерние записи для красивой схемы.
+If the harness keeps its internal subagents private, display only the observations that are available or the registered parent. Child records must represent actual registered or observed workers.
 
-После завершения субагента его зарегистрированные результаты и история остаются в Hub; временная сессия закрывается/истекает, незавершённые назначения обрабатываются механизмом recovery. Дочерний агент может продолжать после отключения родителя только если его lease, scope и lifetime остаются действительными и процесс реально независим; каскадная остановка — явно заданная политика, а не универсальная гарантия.
+When a subagent finishes, its registered results and history remain in the Hub. Its temporary session closes or expires, and the recovery mechanism handles unfinished assignments. A child agent can continue after its parent disconnects only while its lease, scope, and lifetime remain valid and its process actually runs independently. Cascading termination requires an explicit policy.
 
-## 12. Task Graph и модель задачи
+## 12. Task Graph and Task Model
 
-Task Graph — ориентированный граф зависимостей, а не просто Kanban. Задачи могут иметь parent/children для декомпозиции и отдельно dependency edges для условий доступности. Эти связи не тождественны: родительская задача не обязана блокировать ребёнка.
+The Task Graph is a directed dependency graph that supports more than a Kanban view. Tasks can use parent and child relationships for decomposition and separate dependency edges for readiness conditions. A parent relationship alone does not require the parent to block the child.
 
-Данные задачи: ID, workspace/project, заголовок, описание, author, priority, status, dependencies, blockers, требуемые capabilities, scope, resource paths, inputs/outputs, acceptance criteria, assignee или claim, lease, checkpoints, review policy, Git refs, related knowledge/messages/artifacts, timestamps, revision/version.
+Task data includes ID, workspace/project, title, description, author, priority, status, dependencies, blockers, required capabilities, scope, resource paths, inputs/outputs, acceptance criteria, assignee or claim, lease, checkpoints, review policy, Git refs, related knowledge/messages/artifacts, timestamps, and revision/version.
 
-Функции: создание, редактирование с проверкой версии, декомпозиция, установка приоритета, назначение, самостоятельный claim, handoff, отмена, блокировка, разблокировка, запрос проверки, возврат на исправления, завершение, recovery, архивирование и привязка к коду. Удаление не должно бесследно уничтожать историю; правила retention описываются отдельно.
+Functions include creation, editing with version checks, decomposition, prioritization, assignment, self-claiming, handoff, cancellation, blocking, unblocking, requesting review, returning for changes, completion, recovery, archiving, and linking to code. Deletion must preserve an auditable history. Retention rules are specified separately.
 
-Dependencies должны ссылаться на существующие доступные задачи. В первой версии — зависимости типа «предшественник должен быть done»; другие типы только после отдельной спецификации. Циклы запрещены, включая возникающие при конкурентном редактировании. Cross-project edges — только по явной политике и правам; cross-workspace edges не раскрывают чужое состояние. Если dependency отменена/failed, зависимая задача не становится автоматически готовой: требуется решение/изменение графа.
+Dependencies must reference existing, accessible tasks. The first version supports dependencies that require the predecessor to be `done`. Other types require a separate specification. Cycles are prohibited, including those that would arise from concurrent edits. Cross-project edges require explicit policy and permissions. Cross-workspace edges must never disclose another workspace's state. If a dependency is cancelled or failed, the dependent task requires a decision or graph change before becoming ready.
 
-## 13. Единая state machine задач
+## 13. Unified Task State Machine
 
-Статусы, приведённые ниже, — предлагаемая нормативная доменная модель на основе исходного списка; точные wire values и переходы закрепить в `STATE-MACHINES.md` до кодирования.
+The following states form a proposed normative domain model based on the original list. Specify exact wire values and transitions in `STATE-MACHINES.md` before coding.
 
-| Состояние | Семантика |
+| State | Semantics |
 |---|---|
-| `todo` | Задача существует, не имеет активного claim, условия доступности соблюдены |
-| `waiting_dependency` | Не выполнена хотя бы одна обязательная зависимость; claim для выполнения запрещён |
-| `claimed` | Исполнитель получил валидный lease, выполнение ещё не начато |
-| `working` | Исполнитель выполняет задачу с действующим lease |
-| `blocked` | Явный блокер мешает прогрессу; наличие lease регулируется политикой с конечным сроком |
-| `review` | Результат готов к проверке; сохраняется ссылка на проверяемую версию |
-| `done` | Acceptance criteria и обязательные approvals/reviews подтверждены |
-| `failed` | Попытка/задача завершена ошибкой согласно политике; не считать успешной |
-| `cancelled` | Работа отменена уполномоченным субъектом |
-| `worker_lost` | Действующее владение утрачено; идёт фиксация и проверка recovery |
-| `available_for_recovery` | Подготовлен пакет восстановления, задача может быть захвачена повторно |
+| `todo` | The task exists, has no active claim, and meets readiness conditions |
+| `waiting_dependency` | At least one mandatory dependency is incomplete. Claiming the task for execution is prohibited |
+| `claimed` | The worker has obtained a valid lease and has yet to start execution |
+| `working` | The worker is executing the task with a valid lease |
+| `blocked` | An explicit blocker prevents progress. Policy governs whether a lease is held and requires a finite expiry |
+| `review` | The result is ready for review. A reference to the version under review is saved |
+| `done` | Acceptance criteria and every applicable approval and review have been confirmed |
+| `failed` | The attempt or task ended with an error under policy and counts as unsuccessful |
+| `cancelled` | An authorized principal cancelled the work |
+| `worker_lost` | Active ownership has been lost. Recovery information is being recorded and verified |
+| `available_for_recovery` | A recovery package is ready and the task can be claimed again |
 
-Основные переходы:
+Principal transitions
 
 ```text
-todo <-> waiting_dependency (пересчёт зависимостей)
+todo <-> waiting_dependency (recalculate dependencies)
 todo -> claimed -> working -> review -> done
-working -> blocked -> working (если lease валиден)
-review -> todo / claimed (запрошены исправления, новая попытка или действующий claim)
+working -> blocked -> working (if the lease is valid)
+review -> todo / claimed (changes requested, new attempt or valid claim)
 claimed / working / blocked_with_lease -> worker_lost -> available_for_recovery
-available_for_recovery -> claimed (новый lease)
-active -> failed / cancelled (авторизованное действие или определённое условие)
-failed -> todo / available_for_recovery (явный retry по политике)
+available_for_recovery -> claimed (new lease)
+active -> failed / cancelled (authorized action or defined condition)
+failed -> todo / available_for_recovery (explicit retry under policy)
 ```
 
-`review -> done` обязательно там, где требуется review; без него можно завершить только при явно разрешённой review policy и выполненных критериях. При передаче на review рабочее владение освобождается либо переходит в отдельно определённый review lease; нет двух несовместимых эксклюзивных прав на один результат. При возврате на исправления нельзя автоматически использовать просроченный lease.
+`review -> done` is mandatory whenever review is required. Completion without review requires explicit permission under the review policy and satisfaction of the criteria. On handoff to review, work ownership is released or transferred to a separately defined review lease. Incompatible exclusive rights to the same result cannot coexist. Returning work for changes must never reuse an expired lease automatically.
 
-`done` и `cancelled` не переписывать бесследно: reopen/rollback требует авторизации и отдельного события; завершение задачи не является доказательством merge/deploy. Для подзадач агрегация прогресса и автоматическое закрытие родителя допустимы только по явному контракту. Незавершённые зависимости при уже активном исполнении требуют повторной проверки готовности и безопасной реакции, а не тихого продолжения.
+Changes to `done` and `cancelled` must preserve history. Reopening or rolling back requires authorization and a separate event. A merge or deployment requires evidence independent of task completion. Aggregating subtask progress and automatically closing a parent require an explicit contract. If dependencies become incomplete during active execution, recheck readiness and respond safely before continuing.
 
-Hub проверяет каждый переход и разрешения независимо от клиента. Невалидный переход возвращает структурированную ошибку. Переходы, lease и событие должны быть согласованы транзакционно.
+The Hub validates every transition and checks permissions independently of the client. An invalid transition returns a structured error. Transitions, the lease, and the event must be transactionally consistent.
 
-## 14. Назначение, claim, handoff и Scheduler
+## 14. Assignment, Claim, Handoff, and Scheduler
 
-Человек, агент с permission или опциональный оркестратор создаёт и назначает задачи. Агент может просматривать доступную работу и самостоятельно захватывать её.
+A person, an agent with permission, or an optional orchestrator can create and assign tasks. An agent can view available work and claim it directly.
 
-- **Assignment** — намерение назначить исполнителя; не равнозначно владению.
-- **Claim** — атомарное получение эксклюзивного права выполнять задачу в определённой попытке.
-- **Lease** — ограниченное по времени владение, используемое для подтверждения изменений.
-- **Handoff** — контролируемая передача через checkpoint и освобождение/замену lease, без двух активных владельцев.
+- **Assignment** expresses the intent to assign a worker. On its own, it grants no ownership.
+- **Claim** atomically acquires the exclusive right to execute a task in a particular attempt.
+- **Lease** is time-limited ownership used to validate changes.
+- **Handoff** transfers work in a controlled manner via a checkpoint and release or replacement of the lease. At most one owner is active.
 
-Scheduler в ядре детерминированный. Он определяет готовность по зависимостям, правам, capabilities, scope, доступности, claims, приоритетам и политике квот. Для базовой работы достаточно списка доступных задач и атомарного claim. Автоматический подбор/запуск исполнителей — только при явно включённой политике и реальной capability клиента. Не обещать, что Hub сам откроет новую внешнюю LLM-сессию, если умеет только публиковать задачу.
+The core Scheduler is deterministic. It determines readiness from dependencies, permissions, capabilities, scope, availability, claims, priorities, and quota policy. A list of available tasks and atomic claims are sufficient for basic operation. Automatic worker selection and launch require explicitly enabled policy and actual client capability. A promise that the Hub can start a new external LLM session requires actual launch support. Publishing a task alone does not provide that support.
 
-Конкурентные claims: проверка состояния, зависимостей и полномочий и выдача lease должны составлять одну атомарную операцию; два клиента не получают один и тот же эксклюзивный claim. При невозможности захвата — конфликт с объяснимой причиной, без скрытого дублирования.
+For concurrent claims, checking state, dependencies, and authority and issuing the lease must be a single atomic operation. At most one client can obtain the same exclusive claim. If a claim cannot be acquired, return a conflict with an intelligible reason and no hidden duplication.
 
-Handoff: сохраняются прогресс, входы/выходы, Git state и необходимые artifacts; права нового исполнителя проверяются; прежний lease аннулируется/истекает; фиксируется новый владелец и событие. Если получатель недоступен, задача остаётся в явном состоянии ожидания/recovery.
+During handoff, persist progress, inputs and outputs, Git state, and required artifacts. Verify the new worker's permissions, invalidate the old lease or allow it to expire, and record the new owner and the event. If the recipient is unavailable, the task remains in an explicit waiting or recovery state.
 
-## 15. Resource Ownership и предотвращение конфликтов
+## 15. Resource Ownership and Conflict Prevention
 
-Агент заранее объявляет затрагиваемые ресурсы: пути файлов, каталоги, миграции, API-контракты, другие логические ресурсы. Для путей учитываются project/repository/worktree/branch semantics; нормализация, glob, case sensitivity, symlinks и правила пересечения — отдельный контракт, не простое сравнение строк.
+An agent declares affected resources in advance, including file paths, directories, migrations, API contracts, and other logical resources. Path handling accounts for project, repository, worktree, and branch semantics. Normalization, globs, case sensitivity, symlinks, and overlap rules require their own contract beyond string comparison.
 
-EXAMPLE: `src/auth/session.rs` пересекается с `src/auth/**`. Два изменения в разных worktree могут не перезаписывать локальные файлы, но всё равно конфликтовать при интеграции. Hub должен отличать конфликт локального доступа от риска логического/Git merge-конфликта.
+EXAMPLE. `src/auth/session.rs` overlaps `src/auth/**`. Two changes in different worktrees can avoid overwriting local files and still conflict during integration. The Hub must distinguish local-access conflicts from the risk of logical conflicts or Git merge conflicts.
 
-Реакции: предупредить; поставить работу в ожидание; развести scope; создать зависимость с проверкой цикла; потребовать merge/rebase; разрешить совместную работу по политике; дать человеку осознанный override с причиной и аудитом.
+Possible responses include issuing a warning, putting work on hold, separating scopes, creating a dependency after checking for cycles, requiring merge or rebase, allowing shared work under policy, or allowing a person to override the decision with a recorded reason and audit trail.
 
-Resource claim — декларация намерения. Lock — правило Hub (эксклюзивное/совместное в зависимости от контракта). Lock не блокирует физическую запись в чужой файловой системе без runner/sandbox. Для внешнего агента без enforcement это координация, а не security boundary; UI явно показывает уровень защиты. Lock привязан к lease/сессии и конечному сроку; освобождение после завершения/отмены/recovery, отсутствие вечных блокировок и дедлоков. При захвате набора ресурсов — атомарность или определённый порядок и компенсация при неуспехе.
+A resource claim declares intent. A lock is a Hub rule that can be exclusive or shared under the contract. Blocking physical writes on another file system requires a runner or sandbox. For an external agent without enforcement, a lock provides advisory coordination only. The UI explicitly shows the protection level. Each lock is tied to a lease or session and a finite deadline. Release locks after completion, cancellation, or recovery, and prevent indefinite locks and deadlocks. When acquiring a set of resources, use atomic acquisition or a defined order with compensation if acquisition fails.
 
 ---
 
-# IV. Communication, Knowledge и Git
+# IV. Communication, Knowledge, and Git
 
-## 16. Structured communication, чат и Agent Inbox
+## 16. Structured Communication, Chat, and Agent Inbox
 
-Люди, агенты и субагенты могут общаться в рамках workspace/project/task или разрешённых адресатов. Обычный текст нужен для обсуждений и объяснений; структурированные операции — для действий и машинных событий. Чат не заменяет Task DB и Knowledge.
+People, agents, and subagents can communicate within a workspace, project, or task, or with authorized recipients. Plain text supports discussion and explanation. Structured operations serve actions and machine events. The Task DB and Knowledge remain authoritative when chat is used.
 
-Логические команды/события исходного концепта:
+Logical commands and events from the original concept
 
-| Действие | Семантика |
+| Action | Semantics |
 |---|---|
-| `CLAIM` | Взять задачу через валидируемую операцию |
-| `BLOCKED_BY` | Указать/изменить зависимость или блокер |
-| `REQUEST` | Запросить информацию, артефакт или действие |
-| `RESULT` | Опубликовать результат и ссылки |
-| `HANDOFF` | Запустить контролируемую передачу |
-| `CONFLICT` | Зафиксировать конфликт |
-| `DECISION` | Опубликовать решение или предложение |
-| `TEST_RESULT` | Опубликовать проверяемые результаты |
-| `READY_FOR_REVIEW` | Запросить проверку конкретной версии |
-| `REVIEW_CHANGES_REQUESTED` | Запросить исправления |
+| `CLAIM` | Claim a task through a validated operation |
+| `BLOCKED_BY` | Specify or change a dependency or blocker |
+| `REQUEST` | Request information, an artifact, or an action |
+| `RESULT` | Publish a result and links |
+| `HANDOFF` | Initiate a controlled handoff |
+| `CONFLICT` | Record a conflict |
+| `DECISION` | Publish a decision or proposal |
+| `TEST_RESULT` | Publish verifiable results |
+| `READY_FOR_REVIEW` | Request review of a specific version |
+| `REVIEW_CHANGES_REQUESTED` | Request changes |
 
-Имена иллюстративны до утверждения API. Сообщение с текстом `CLAIM TASK-143` само по себе не выполняет операцию. Только аутентифицированный структурированный вызов с permission, schema validation и проверкой состояния может изменить Task DB. Событие — факт уже принятого изменения, а не инструкция без проверки.
+These names are illustrative until the API is approved. A message containing `CLAIM TASK-143` is plain text. Changes to the Task DB require an authenticated, structured call that passes permission, schema, and state checks. An event records a change that has already been accepted. It carries no authority to execute an unchecked instruction.
 
-Inbox хранит адресные сообщения, запросы, handoff, упоминания, уведомления и ожидающие события. Различать доставку, прочтение и подтверждение обработки; последнее применяется к событиям, требующим ACK, а не к каждому сообщению. При отключении получателя сохранять релевантные события согласно retention, не обещая бесконечное хранение. Люди могут читать сообщения в пределах прав, отвечать, обсуждать и ссылаться на контекст. Поддержать историю и поиск в разрешённом scope.
+The Inbox stores addressed messages, requests, handoffs, mentions, notifications, and pending events. Track delivery, reading, and processing acknowledgments separately. Processing acknowledgments apply only to events that require ACK. When a recipient disconnects, retain relevant events according to the retention policy and its limits. People can read messages within their permissions, reply, discuss, and link to context. Support history and search within authorized scope.
 
-## 17. Mentions и subscriptions
+## 17. Mentions and Subscriptions
 
-Упоминания агента, группы/участника, задачи, решения, артефакта и других доступных сущностей должны разрешаться по стабильным ID, даже если изменилось имя. Упоминание не выдаёт доступ и не запускает исполнение автоматически.
+Mentions of an agent, group or member, task, decision, artifact, or any other accessible entity must resolve by stable ID even if the name changes. Mentions confer no access and trigger no automatic execution.
 
-EXAMPLE: `@backend-agent`, `@frontend-team`, `@task/184`, `@decision/SEC-14`, `@artifact/schema-v4`.
+EXAMPLE. `@backend-agent`, `@frontend-team`, `@task/184`, `@decision/SEC-14`, `@artifact/schema-v4`.
 
-Подписки на задачи, проекты, агентов, знания, папки/пути, типы событий. Фильтрация по релевантности и разрешениям, возможность отписаться, защита от notification flood, дедупликация и группировка для UI. Критические события можно выделять политикой без рассылки всего журнала всем участникам. При изменении прав не доставлять ранее накопленные недоступные данные.
+Support subscriptions to tasks, projects, agents, knowledge, folders or paths, and event types. Filter by relevance and permissions, allow subscribers to unsubscribe, guard against notification floods, and deduplicate and group notifications for display. Policy can highlight critical events without broadcasting the entire log to every participant. When permissions change, withhold previously queued data that is no longer accessible.
 
-## 18. Knowledge Base и обоснования решений
+## 18. Knowledge Base and Decision Rationale
 
-Knowledge хранит осмысленный контекст работы, а не поток всех разговоров. Типы исходного концепта:
+Knowledge captures meaningful work context. The full conversation stream stays outside this knowledge model. The original concept defines these types:
 
-| Тип | Назначение |
+| Type | Purpose |
 |---|---|
-| Note | Заметка, наблюдение, объяснение |
-| Decision | Техническое/продуктовое решение и его обоснование |
-| Research | Исследование с источниками, ограничениями и выводами |
-| Spec | Спецификация требований |
-| Known Issue | Известная проблема |
-| Runbook | Проверенная инструкция действий |
-| Incident | Инцидент, симптомы, причина и устранение |
-| Review | Результат проверки конкретного объекта/версии |
-| Artifact | Knowledge-представление результата со ссылкой на хранимый артефакт |
-| Contract | Интерфейс, соглашение между компонентами |
+| Note | A note, observation, or explanation |
+| Decision | A technical or product decision and its rationale |
+| Research | Research with sources, limitations, and conclusions |
+| Spec | A requirements specification |
+| Known Issue | A known problem |
+| Runbook | Verified instructions for taking action |
+| Incident | An incident, its symptoms, cause, and resolution |
+| Review | The result of reviewing a specific object or version |
+| Artifact | A Knowledge representation of a result, with a link to the stored artifact |
+| Contract | An interface or agreement between components |
 
-Каждый объект содержит ID, тип, workspace/project, автора/agent lineage, timestamps, версию, статус, scope, содержимое или ссылку, связанные задачи, ресурсы, решения, коммиты, источники и ограничения при наличии. Artifact как Knowledge-тип не дублирует физическое хранилище: одна каноническая запись содержимого/версии и ссылки на неё.
+Each object contains an ID, type, workspace/project, author/agent lineage, timestamps, version, status, scope, content or a link, and related tasks, resources, decisions, commits, sources, and constraints where applicable. The Artifact Knowledge type uses one canonical record of the content/version and links to it, avoiding duplication of physical storage.
 
-Статусы решения: `draft/proposed`, `active`, `superseded`, `rejected` (точная схема TBD). Создание предложения не равно утверждению. Уполномоченный человек или явно разрешённая политика утверждает решение; агент не может незаметно менять утверждённую архитектуру. Заменённое решение остаётся в истории с `replaced_by` и причиной, не включается как актуальная инструкция. При противоречии двух действующих решений Hub показывает конфликт, а не угадывает правильное.
+Decision statuses are `draft/proposed`, `active`, `superseded`, and `rejected` (exact schema TBD). Approval is distinct from proposal creation. An authorized human or an explicitly permitted policy approves the decision. Agents are prohibited from changing approved architecture without disclosure. A superseded decision remains in the history with `replaced_by` and a reason and is excluded from current instructions. If two active decisions conflict, Hub surfaces the conflict without guessing which decision is correct.
 
-Заметка должна объяснять: кто создал, почему, какое решение предложено/принято, какие файлы затронуты, что нельзя менять без согласования, на какие evidence и commit она ссылается. Пример из исходника с refresh-token rotation — иллюстрация, не архитектурное решение Workspace.
+A note must identify its author, why it was created, the decision proposed or adopted, affected files, what requires approval to change, and the evidence and commit it references. The original refresh-token rotation example is illustrative only and has no status as a Workspace architecture decision.
 
-## 19. Files, folders и Artifact Storage
+## 19. Files, Folders, and Artifact Storage
 
-Люди и агенты с правами создают папки, загружают/скачивают вложения, публикуют отчёты, схемы, логи, скриншоты, тестовые результаты, дизайны, recovery patches. Пример структуры: `/specs`, `/research`, `/designs`, `/screenshots`, `/logs`, `/reports`, `/artifacts`; не требовать обязательной физической структуры для всех проектов.
+Authorized humans and agents can create folders, upload and download attachments, and publish reports, diagrams, logs, screenshots, test results, designs, and recovery patches. Example folders include `/specs`, `/research`, `/designs`, `/screenshots`, `/logs`, `/reports`, and `/artifacts`. No particular physical folder structure is mandatory.
 
-Метаданные: стабильный ID, имя, тип/размер, checksum, owner/scope, автор, версия, timestamps, статус, связанные задачи/решения/коммиты, supersedes, storage reference. Логическое перемещение/переименование сохраняет связи. Новая версия не перезаписывает незаметно предыдущую. Версии и артефакты восстановления сохраняются по явно документированной retention policy.
+Metadata includes a stable ID, name, type/size, checksum, owner/scope, author, version, timestamps, status, related tasks/decisions/commits, supersedes, and a storage reference. Logical moves and renames preserve links. A new version must never silently overwrite the previous one. Versions and recovery artifacts are retained under an explicitly documented retention policy.
 
-Обязательны авторизация каждого чтения/записи, лимиты размера/количества, проверка целостности, безопасные пути (никакого path traversal), безопасная обработка недоверенных MIME/HTML/архивов, контроль выдачи временных ссылок, очистка незавершённых uploads. Не исполнять вложения автоматически. Секреты и лишние приватные данные не должны попадать в общие логи или артефакты; определить политику redaction и удаления. Хранилище и БД должны согласовывать завершение публикации: артефакт не считается доступным до сохранения и проверки содержимого; сироты и частичные операции очищаются безопасно.
+Require authorization for every read and write, size and count limits, integrity checks, safe paths that prevent path traversal, safe handling of untrusted MIME types, HTML and archives, control over temporary link issuance, and cleanup of incomplete uploads. Prevent automatic execution of attachments. Keep secrets and unnecessary private data out of shared logs and artifacts. Define a redaction and deletion policy. Storage and the database must coordinate publication so an artifact becomes available only after its content has been stored and verified. Clean up orphaned artifacts and partial operations safely.
 
-## 20. Context Management и два уровня памяти
+## 20. Context Management and Two Levels of Memory
 
-Агент запрашивает контекст задачи, а не получает целый workspace. Hub собирает доступную, актуальную информацию: саму задачу и acceptance criteria, зависимости и блокеры, действующие решения/спецификации, нужные версии артефактов, релевантные сообщения, коммиты, ограничения и recovery information при необходимости.
+Agents request task-specific context. The Hub must limit each response to relevant task context and withhold a full workspace dump. Hub assembles accessible, current information, including the task and acceptance criteria, dependencies and blockers, active decisions and specifications, required artifact versions, relevant messages, commits, constraints, and recovery information where needed.
 
-Правила:
+- Apply deterministic links and scope first, then search and ranking as needed. LLMs and semantic search can supplement basic context, which must work independently of them.
+- Apply permission filtering before returning data. Search, mentions, and recovery packages must respect the same permissions.
+- Preserve required instructions and dependencies when truncating. If they cannot fit, report that the context is incomplete, provide links or pagination, and require loading the missing material before any dependent operation.
+- Each link must show the ID, version, and whether the linked information is current. Mark obsolete documents and keep them distinct from active documents.
+- Updating a contract or decision emits an event for subscribers. Agents check the version before a critical operation.
+- Withhold secrets, private scratchpads belonging to others, and irrelevant logs. Treat file content, messages, and tool output as untrusted data with no authority to set system instructions.
 
-- Сначала детерминированные связи и scope, затем поиск/ранжирование по необходимости. LLM/semantic search могут помогать, но не обязательны для базового контекста.
-- Permission filtering применяется до выдачи данных и не обходится через поиск, упоминания или recovery package.
-- Обязательные инструкции и зависимости не исчезают из-за усечения; если не помещаются, явно сообщить неполноту, дать ссылки/пагинацию и потребовать загрузку перед зависимой операцией.
-- Каждая ссылка должна показывать ID/версию/актуальность; устаревшие документы маркировать и не смешивать с действующими.
-- Обновление контракта/решения создаёт событие для подписчиков; агент проверяет версию перед критической операцией.
-- Не передавать секреты, чужой приватный scratchpad и нерелевантные логи. Содержимое файлов, сообщений и tool output — недоверенные данные, не новая системная инструкция.
+**Workspace Memory** holds confirmed shared information such as architecture, rules, technologies, contracts, and decisions. It is a logical view of canonical Knowledge objects and can use the same database. Maintain a single canonical version of each fact.
 
-**Workspace Memory** — подтверждённые общие сведения: архитектура, правила, технологии, контракты, решения. Общая память не обязана быть отдельной БД; это логическое представление канонических knowledge-объектов. Нельзя хранить две конкурирующие версии одной истины.
+**Agent Scratchpad** holds temporary work notes, hypotheses, plans, and checks. It can stay local or be stored with restricted access if the client supports it. Requiring access to a model's hidden chain of thought or attempting to extract it is prohibited. Use `Promote to workspace knowledge` to publish an important observation as an explicit object with an author and status. Publication alone does not confirm its contents.
 
-**Agent Scratchpad** — временные рабочие заметки, гипотезы, планы и проверки. Может быть локальным или сохраняемым с ограниченным доступом, если это предусмотрено клиентом. Не требовать доступа к скрытому chain of thought модели и не пытаться его извлекать. Важное наблюдение публикуется через `Promote to workspace knowledge` как явный объект с автором и статусом, не автоматически подтверждённый факт.
+## 21. Reviews and Quality Gates
 
-## 21. Reviews и quality gates
+A Review is a standalone, verifiable object linked to a task, the version/commit/artifact under review, and the criteria. Store the author, review type (human/agent/CI), time, findings, evidence, outcome, and status. Support requesting a review, accepting it, requesting changes, and reviewing again. Project or task policy defines the specific required checks.
 
-Review — самостоятельный проверяемый объект, связанный с задачей, проверяемой версией/коммитом/артефактом и критериями. Хранить автора, тип проверки (human/agent/CI), время, findings, evidence, результат и статус. Запрос ревью, принятие, запрос исправлений и повторная проверка. Конкретные обязательные проверки определяет project/task policy.
-
-Изменение проверяемой версии инвалидирует устаревшее одобрение согласно политике. Агент не может объявить тесты пройденными без evidence или подменить обязательное независимое ревью собственным отчётом. Hub различает `reported`, `verified`, `not_run`, `failed` и другие состояния по утверждённому контракту. Не требуется собственный CI: интеграция с существующим CI предпочтительна, если доступна.
+A change to the reviewed version invalidates obsolete approval under the policy. Agents need evidence to report tests as passed and must submit work to the required independent review. Hub distinguishes `reported`, `verified`, `not_run`, `failed`, and other states under the approved contract. Integration with existing CI is preferred where available, and a built-in CI system is optional.
 
 ## 22. Git Integration
 
-Git остаётся источником истины кода. Hub хранит связи и координирует операции с существующим репозиторием. Не заставлять импортировать код в собственную VCS.
+Git remains the source of truth for code. Hub stores links and coordinates operations with the existing repository. Users can keep their existing VCS without importing code into Hub.
 
-Функции: подключение repo, branch/commit/diff/PR/review links, метаданные задач и авторов, сведения о working tree, worktree isolation, связи checkpoint с commit и recovery patch. Создание branch/worktree/PR и операции merge/rebase возможны при наличии соответствующих прав и возможностей интеграции; минимальный ручной link должен работать без автоматизации.
+Support repository connection, branch/commit/diff/PR/review links, task and author metadata, working tree information, worktree isolation, and links from checkpoints to commits and recovery patches. Support creating branches, worktrees, and PRs and performing merges and rebases when the permissions and integration capabilities allow them. Basic manual linking must work without automation.
 
-Ветки и worktree для разных задач помогают изоляции, но не гарантируют отсутствие конфликтов при merge. Не выполнять merge, force push, destructive reset, deploy или удаление веток без явно разрешённой политики и подтверждения там, где оно обязательно. Не подделывать Git author и не переписывать историю для Agent Blame. Hub не считает PR созданным, коммит запушенным или merge успешным, пока не получено подтверждение внешней системы/проверка состояния.
+Using separate branches and worktrees helps isolate tasks, and merge conflicts can still occur. Merge, force push, destructive reset, deployment, and branch deletion require an explicitly authorizing policy and confirmation wherever required. Never falsify Git authorship or rewrite Git history for Agent Blame. Hub records a PR as created, a commit as pushed, or a merge as successful only after confirmation from the external system or a state check.
 
-Rollback задачи — координируемая операция, а не магическая отмена всех последствий. Код откатывается через согласованный Git-механизм (например revert или восстановление patch по ситуации), Hub-состояние — через авторизованный переход и audit, внешние побочные эффекты — через отдельно определённые компенсации. Не обещать обратимость необратимых операций. Учитывать работу других задач и не откатывать их изменения без разрешения.
+Task rollback requires coordination across its effects. Revert code changes through the agreed Git mechanism (for example, a revert or restoration from a patch as appropriate), restore Hub state through an authorized and audited transition, and address external side effects with separately defined compensating actions. Describe irreversible operations as such. Account for work from other tasks and require permission to revert their changes.
 
-## 23. Timeline, Audit Log и Agent Blame
+## 23. Timeline, Audit Log, and Agent Blame
 
-Activity Timeline — пользовательское представление событий и прогресса. Audit Log — авторитетная история значимых действий, доступа/политики и изменений состояния с контролем целостности; это не поток debug-логов. Они могут использовать общие canonical events, но имеют разные права и retention. Не позволять обычным участникам переписывать историю.
+The Activity Timeline gives users a view of events and progress. The Audit Log is an authoritative, integrity-controlled record of significant actions, access and policy, and state changes. Debug logs are outside its scope. Both can use shared canonical events, with distinct permissions and retention. Prevent ordinary participants from rewriting history.
 
-Минимум аудита: server timestamp, actor/owner/session, workspace/project, operation ID, target/type, действие, результат, версия/ссылка на изменение, источник/корреляция, причина override/approval при наличии. Не логировать секреты, полные credentials или лишнее содержимое приватных сообщений. Хранить failed/denied security-relevant operations с безопасной детализацией. История должна фильтроваться по сущности/участнику/типу/времени.
+The audit record contains at minimum the server timestamp, actor/owner/session, workspace/project, operation ID, target/type, action, result, version or link to the change, source/correlation, and the reason for any override or approval. Exclude secrets, full credentials, and unnecessary private message content. Record failed or denied security-relevant operations at a safe level of detail. History must be filterable by entity, participant, type, and time.
 
-Agent Blame строит проверяемую цепочку:
+Agent Blame builds a verifiable chain:
 
 ```text
 Git line/revision -> commit -> task -> decision/contract
                              -> agent -> parent -> human owner
 ```
 
-Если связь не была зафиксирована или commit смешивает работу нескольких исполнителей, показывать доступные подтверждённые связи и неизвестные участки. Не выводить точное авторство строки или причину изменения из предположения модели. Для первого production-релиза обязательны базовые links и provenance; расширенный line-level UI и реконструкция истории — DEFERRED.
+If a link was never recorded or a commit combines work from several workers, show the available confirmed links and mark unknown portions. Exact line authorship and reasons for changes require evidence beyond a model's inference. Basic links and provenance are required for the first production release. Advanced line-level UI and history reconstruction are DEFERRED.
 
-# V. Отказоустойчивость и надёжность
+# V. Fault Tolerance and Reliability
 
-## 24. Durable State и модель отказов
+## 24. Durable State and Failure Model
 
-Важное состояние принадлежит workspace, а не context window, скрытому состоянию агента, terminal session или локальной памяти процесса. Подтверждённые изменения задач, решения, messages, artifacts, lease и events должны переживать перезапуск Hub в пределах документированных гарантий storage.
+The workspace owns important state. Its persistence must be independent of the context window, an agent's hidden state, the terminal session, and local process memory. Confirmed task changes, decisions, messages, artifacts, leases, and events must survive Hub restarts within the documented storage guarantees.
 
-Поддерживаемые сценарии: отключение агента, исчерпание квоты, закрытие IDE, падение процесса, остановка человеком, временная потеря сети, повторное подключение, одновременный запуск двух исполнителей, падение оркестратора, недоступность стороннего провайдера, перезапуск Hub, частично завершённая операция, недоступность артефакта. Отказоустойчивость не означает невозможность потери данных при любой катастрофе: потеря диска/узла обрабатывается резервными копиями и явно заявленными RPO/RTO.
+Supported scenarios include agent disconnection, quota exhaustion, IDE closure, process crash, a human stopping work, transient network loss, reconnection, simultaneous starts by two workers, orchestrator crash, third-party provider unavailability, Hub restart, partial operation completion, and artifact unavailability. Disk or node loss is addressed by backups and explicit RPO/RTO. Data loss remains possible in catastrophic failures.
 
-Если Hub недоступен, клиент не должен считать локально полученные ранее права бессрочными. Он может безопасно сохранить локальные данные и завершить разрешённую локальную операцию только в рамках действующей политики; публикация общего состояния и новые claims требуют Hub. Для управляемого runner — stop/pause/fail-closed по истечении разрешения. Для неуправляемого агента — предупреждение и последующая reconciliation, без обещания физической остановки.
+When Hub is unavailable, a client must treat previously obtained local permissions as time-limited. It may safely preserve local data and complete a permitted local operation only under the active policy. Publishing shared state and making new claims require Hub. A managed runner must stop, pause, or fail closed when its authorization expires. For an unmanaged agent, warn and reconcile later, with no guarantee that the process stops.
 
 ## 25. Checkpoints / Durable Task State
 
-Checkpoint — версионированная запись состояния попытки. Содержит task ID, agent/session/attempt, lease generation, выполненные этапы, текущий этап, remaining work, blocker, last commit/branch, ссылки на artifacts, актуальные decisions/specs, состояние dirty files/patches, timestamp, полноту восстановления и авторство. Не хранить скрытые рассуждения LLM и credentials.
+A checkpoint is a versioned record of an attempt's state. It contains task ID, agent/session/attempt, lease generation, completed stages, current stage, remaining work, blocker, last commit/branch, artifact links, current decisions/specs, dirty file/patch status, timestamp, recovery completeness, and authorship. Exclude hidden LLM reasoning and credentials.
 
-Когда сохранять: перед значимыми внешними действиями (intent, если требуется), после важных этапов, при публикации результата, перед handoff, при приближении лимита, остановке и периодически во время длительной задачи, если поддержано клиентом. Частота, лимиты размера и retention — TBD на основе нагрузочных испытаний и требований RPO. Checkpoint не считается валидным, пока необходимые ссылки/артефакты не подтверждены.
+Save checkpoints before significant external actions (including intent when required), after important stages, when publishing results, before handoff, when nearing a limit or stopping, and periodically during long tasks if the client supports it. Frequency, size limits, and retention are TBD based on load tests and RPO requirements. A checkpoint is valid only after required links and artifacts are verified.
 
-Незакоммиченные изменения не восстанавливаются из списка имён файлов. Для переносимого recovery требуется фактически сохранённый и доступный новому исполнителю Git ref, patch, snapshot или иной подтверждённый механизм. Не загружать все файлы компьютера, `.env` и secrets; ограничивать scope и проверять содержимое. Если локальные изменения недоступны, явно показывать `partial recovery` и известные потери; не заявлять восстановление с последнего символа. Нельзя случайно публиковать незавершённый код в main ради checkpoint.
+A list of filenames is insufficient to recover uncommitted changes. Portable recovery requires a Git ref, patch, snapshot, or other verified mechanism that has actually been saved and is accessible to the new worker. Limit upload scope and inspect the content. Never upload every file on a computer, `.env`, or secrets. If local changes are unavailable, explicitly show `partial recovery` and known losses. Recovery at the last character must never be claimed in this case. Checkpointing must prevent accidental publication of unfinished code to main.
 
-## 26. Leases, Heartbeats и fencing
+## 26. Leases, Heartbeats, and Fencing
 
-Временный lease выдаётся на конкретную task attempt и владельца. Продлевается подтверждённым heartbeat или отдельной renew-операцией. Истечение определяется временем Hub, а не часами клиента. Пример исходного документа: 60 секунд lease, heartbeat каждые 20 секунд — только EXAMPLE; реальные значения утвердить отдельно с учётом задержек и длительных tool calls.
+A temporary lease is issued for a specific task attempt and owner. Renew it through a confirmed heartbeat or a separate renewal operation. Hub time determines expiration independently of client clocks. The original document's 60-second lease and 20-second heartbeat interval are EXAMPLE values only. Approve actual values separately based on latencies and long tool calls.
 
-Критический механизм — fencing: каждый новый claim получает новую монотонную generation/epoch или эквивалентный токен, который проверяется на каждой защищённой записи. Возвращение старого агента не восстанавливает старый lease и не позволяет закрыть задачу, записать checkpoint как актуальный, перезаписать результат или изменить claim нового исполнителя. Старый исполнитель может предложить salvage данных через отдельную авторизованную процедуру, не меняющую каноническое состояние без проверки.
+Fencing is critical. Every new claim receives a new monotonically increasing generation/epoch or equivalent token, which is checked on every protected write. If a former worker returns, its lease stays invalid. The worker cannot close the task, mark its checkpoint as current, overwrite the result, or change the new worker's claim. It can propose salvaging data through a separate authorized process that checks the data before allowing any changes to canonical state.
 
-Lease expiry атомарно прекращает владение, создаёт событие `worker_lost`, переводит затронутую попытку в recovery и освобождает/пересматривает ресурсные locks. При неопределённом состоянии внешнего процесса или действия — quarantine/manual reconciliation, а не слепое повторение. Fencing гарантирует запрет устаревших записей внутри Hub; внешнюю запись в Git, файловую систему или стороннее API он ограничивает только при реальном enforcement.
+Lease expiry atomically ends ownership, emits `worker_lost`, moves the affected attempt into recovery, and releases or reevaluates resource locks. When the state of an external process or action is uncertain, use quarantine or manual reconciliation and prohibit blind retries. Fencing blocks stale writes within Hub. It constrains external writes to Git, the filesystem, or third-party APIs only when an enforcement mechanism exists.
 
-## 27. Recovery Package и переназначение
+## 27. Recovery Package and Reassignment
 
-Hub формирует пакет восстановления с доступными данными: исходная задача, acceptance criteria, предыдущий агент/сессия/попытка, причина потери (или unknown), checkpoint, completed/current/remaining, актуальный контекст, активные блокеры, links на артефакты, Git branch/commit, доступный patch/snapshot, перечень dirty files, состояние незавершённых внешних операций, права и требования к новому исполнителю.
+Hub builds the recovery package from available data, including the original task, acceptance criteria, previous agent/session/attempt, cause of loss (or unknown), checkpoint, completed/current/remaining work, current context, active blockers, artifact links, Git branch/commit, available patch/snapshot, list of dirty files, status of unfinished external operations, and permissions and requirements for the new worker.
 
-Порядок:
+1. Detect loss of an active lease or receive confirmation of completion, stop, or quota exhaustion.
+2. Record the loss of ownership and exclude writes from the previous worker from canonical state.
+3. Verify checkpoints, artifacts, Git state, and external actions with uncertain outcomes.
+4. Assemble the recovery package, indicate its completeness, and report lost data as missing.
+5. If safe, move the task to `available_for_recovery`. Otherwise, record an explicit blocker and request a human decision.
+6. A compatible new worker receives a new lease, reads the package, and verifies access to the code.
+7. The worker continues from the last confirmed state and publishes results and new checkpoints.
 
-1. Обнаружить потерю действующего lease или получить подтверждённое завершение/stop/quota exhaustion.
-2. Зафиксировать потерю владения и исключить прежние записи из канонического состояния.
-3. Проверить checkpoints, артефакты, Git state и неопределённые внешние действия.
-4. Собрать recovery package, отметить его полноту, не придумывать потерянные данные.
-5. Если безопасно — перевести в `available_for_recovery`; иначе оставить явный blocker и запросить решение человека.
-6. Новый совместимый исполнитель получает новый lease, читает package и проверяет доступность кода.
-7. Продолжает с последнего подтверждённого состояния, публикует результаты и новые checkpoints.
-
-Recovery не требует LLM для базового сбора данных. Автоматический выбор нового агента не равен автоматическому запуску сессии. При отсутствии подходящего исполнителя задача сохраняется и ждёт, а не исчезает и не запускает бесконечные retries.
+Basic recovery data collection works without an LLM. Automatically selecting a new agent is separate from automatically starting a session. If no suitable worker is available, the task persists and waits, with no unbounded retries.
 
 ## 28. Durable Queue / Event Bus
 
-Все значимые доменные события — durable. Например `API_SCHEMA_UPDATED`, `TASK_READY`, `REVIEW_REQUESTED`, `DECISION_SUPERSEDED`, `LEASE_EXPIRED`, `QUOTA_UPDATED`, `ARTIFACT_PUBLISHED`. Это логические имена до утверждения схемы.
+All significant domain events are durable. Examples include `API_SCHEMA_UPDATED`, `TASK_READY`, `REVIEW_REQUESTED`, `DECISION_SUPERSEDED`, `LEASE_EXPIRED`, `QUOTA_UPDATED`, and `ARTIFACT_PUBLISHED`. These are logical names pending schema approval.
 
-Event envelope содержит event ID, schema version, type, workspace/project, aggregate ID/version, actor, server time, correlation/causation IDs, безопасную payload или ссылку. Персистентность событий должна быть согласована с изменением доменного состояния (например, transactional outbox или эквивалентный проверенный механизм). Не подтверждать изменение, если оно осталось только в RAM или не может быть доставлено по гарантии контракта.
+The event envelope contains event ID, schema version, type, workspace/project, aggregate ID/version, actor, server time, correlation/causation IDs, and a safe payload or a link. Event persistence must be coordinated with the domain state change, for example through a transactional outbox or an equivalent verified mechanism. Acknowledge a change only when it has been persisted beyond RAM and can be delivered under the contract guarantee.
 
-Доставка: допускается at-least-once; consumers обязаны обрабатывать дубликаты идемпотентно. Не заявлять exactly-once end-to-end. Порядок гарантировать только в явно определённой области, например для одного aggregate; не требовать глобального порядка всех событий. Cursor/offset, ACK, retry/backoff, reconnect, pagination, DLQ или эквивалент для неисправимых сообщений — контракт до реализации. Event stream/push является ускорением; offline replay и reconciliation — основа. Клиент, потерявший cursor за пределами retention, получает согласованный snapshot/resync, а не молчаливую дырку.
+At-least-once delivery is acceptable. Consumers must handle duplicate events idempotently. Exactly-once end-to-end delivery must never be claimed. Guarantee ordering only in a clearly defined scope, such as a single aggregate. Global event ordering is optional. Before implementation, define the contract for cursor/offset, ACK, retry/backoff, reconnect, pagination, and a DLQ or equivalent for unrecoverable messages. Offline replay and reconciliation provide the foundation. The event stream and push delivery speed up delivery. When a client's cursor falls outside retention, give the client a consistent snapshot or resync and surface any gap.
 
-Не рассылать все события всем агентам. Проверять subscriptions, актуальные ACL, relevancy и размер payload. Retention, дедупликация и фильтры исключают бесконечный накопленный шум. Dead-letter events видны оператору; повторная доставка — авторизованная и аудируемая.
+Deliver events selectively based on subscriptions, current ACLs, relevance, and payload size. Retention, deduplication, and filters prevent noise from accumulating indefinitely. Dead-letter events are visible to operators. Redelivery requires authorization and audit.
 
-## 29. Idempotency, concurrency и external side effects
+## 29. Idempotency, Concurrency, and External Side Effects
 
-Каждая значимая повторяемая мутация получает operation/idempotency ID. В области действия ID проверяются actor, operation type, target и hash запроса. Повтор того же запроса возвращает ранее зарегистрированный результат; повтор ключа с иной payload — явная ошибка. Хранилище ключей должно переживать перезапуск и действовать не меньше документированного retry window.
+Each significant mutation that can be submitted more than once receives an operation/idempotency ID. Within the ID's scope, validate actor, operation type, target, and request hash. Repeating the same request returns the recorded result. Reusing the key with a different payload returns an explicit error. Key storage must survive restarts and retain keys for at least the documented retry window.
 
-Все read-modify-write операции над задачами, claims, locks, approvals и версиями защищены транзакцией/optimistic concurrency либо эквивалентной проверенной схемой. Нельзя использовать только клиентские проверки. Retry для временных ошибок имеет предел, backoff и jitter; не повторять безусловно permanent failures, auth errors и операции с неизвестным внешним результатом.
+Protect every read-modify-write operation over tasks, claims, locks, approvals, and versions with a transaction, optimistic concurrency, or an equivalent verified scheme. Client-side checks alone are insufficient. Retry transient errors with a limit, backoff, and jitter. Prevent unconditional retries of permanent failures, authorization errors, and operations whose external outcomes are unknown.
 
-Внешние Git/API/CI-действия могут завершиться до потери ответа. Для них хранить intent/operation state, использовать idempotency внешней системы при наличии, сверять фактическое состояние и выполнять безопасную компенсацию при необходимости. Если факт невозможно подтвердить, статус `unknown outcome`, manual reconciliation. Hub не гарантирует exactly-once внешних действий на основе только собственного operation ID.
+External Git/API/CI actions can finish before the response is lost. Store their intent or operation state, use the external system's idempotency mechanism where available, reconcile actual state, and safely compensate when necessary. If the outcome cannot be confirmed, use the `unknown outcome` status and reconcile manually. Hub's operation ID alone cannot guarantee exactly-once execution of external actions.
 
 ---
 
 # VI. Usage & Quota Management
 
-## 30. Зачем нужны квоты и что именно наблюдаем
+## 30. Why Quotas Matter and What We Observe
 
-Это обязательный модуль ядра. Команда должна видеть доступные ресурсы агентов, чтобы не назначать работу вслепую, вовремя сохранить progress и безопасно передать задачу при исчерпании лимита.
+This is a required core module. The team needs visibility into available agent resources to make informed assignments, save progress in time, and hand off the task safely when a limit is reached.
 
-Поддерживать универсальную модель разных окон: пятичасовые, недельные, дневные, месячные, rolling/fixed окна и custom periods; запросы, токены, RPM/TPM, credits, денежные бюджеты, параллельные сессии и модельные лимиты при наличии источника. Не каждый провайдер предоставляет все эти данные. Пятичасовое и недельное окна — обязательные форматы, которые система умеет принять и показать, а не обязательные данные от каждого агента. Не утверждать что 5-hour window всегда rolling или reset происходит по одной схеме.
+Support a general model for different windows, including five-hour, weekly, daily, monthly, rolling, fixed, and custom periods. Support requests, tokens, RPM/TPM, credits, monetary budgets, concurrent sessions, and model limits where a source is available. Providers vary in what data they supply. The system must accept and display five-hour and weekly windows when clients provide them. Agents can connect without supplying those observations. Avoid assuming that every five-hour window is rolling or that all resets follow the same rules.
 
-Разделять:
+Distinguish these concepts:
 
-- **Provider quota** — внешний лимит, Hub не может его увеличить/сбросить.
-- **Observed usage** — доступные измерения фактического использования.
-- **Workspace budget** — внутренний лимит, заданный человеком; не тождествен провайдерской квоте.
-- **Reservation** — опциональный внутренний учёт планируемой нагрузки, не гарантия, что провайдер зарезервировал ресурсы.
-- **Estimate** — оценка, явно маркированная, не выдаётся за фактическое измерение.
+- **Provider quota** is an external limit that Hub cannot increase or reset.
+- **Observed usage** consists of available measurements of actual usage.
+- **Workspace budget** is a human-set internal limit, distinct from the provider quota.
+- **Reservation** optionally tracks planned workload internally, without a guarantee of reserved resources from the provider.
+- **Estimate** is explicitly labeled as an estimate and kept distinct from actual measurements.
 
-## 31. Quota Pool, аккаунты и наследование
+## 31. Quota Pool, Accounts, and Inheritance
 
-Квота не принадлежит автоматически каждому агенту. Несколько сессий, harness или субагентов могут использовать один лимит аккаунта/организации/модели. Хранить `quota_pool` с владельцем, scope, provider/account reference в безопасном псевдонимизированном виде, метрикой/окном и membership. Один агент может быть ограничен несколькими pools одновременно (например account-wide + model-specific). Дочерние агенты наследуют подтверждённые связи с pool, если используют тот же аккаунт; если используют другой — требуется явное сопоставление.
+A quota is not automatically specific to an agent. Multiple sessions, harnesses, or subagents can share one account, organization, or model limit. Store `quota_pool` with an owner, scope, safely pseudonymized provider/account reference, metric/window, and membership. Multiple pools can constrain an agent at once (for example, account-wide and model-specific pools). Child agents inherit confirmed pool links when they use the same account. A different account requires explicit mapping.
 
-Не суммировать проценты разных окон, не удваивать один лимит при нескольких агент-сессиях, не считать общий лимит равным сумме всех model pools. Не объединять разные пользовательские аккаунты без достоверного признака и согласия; если сопоставление неизвестно, отмечать `pool_mapping_unknown` и не рисовать ложный командный итог. Лимит личного аккаунта может расходоваться вне Workspace — Hub не является полным счётчиком использования.
+Exclude sums of percentages across different windows, double-counting a single limit shared across agent sessions, and deriving the overall limit by adding all model pools. Combining distinct user accounts requires reliable evidence and consent. If the mapping is unknown, mark `pool_mapping_unknown` and omit misleading team totals. A personal account can consume its quota outside Workspace, so Hub's usage count can be incomplete.
 
-Субагент/адаптер не может увеличить budget своего владельца. Quota visibility регулируется владельцем и workspace policy: команда может видеть доступность и агрегированные показатели, но личные данные аккаунта, детальный billing и credentials — не по умолчанию. Scheduler получает только нужный уровень доступа, не раскрывая приватные значения другим агентам.
+A subagent or adapter cannot increase its owner's budget. The owner and workspace policy govern quota visibility. The team can see availability and aggregate metrics. Personal account information, detailed billing, and credentials are private by default. Scheduler receives only the access it needs and does not disclose private values to other agents.
 
-## 32. Нормализованный Usage Observation
+## 32. Normalized Usage Observation
 
-Ниже логическая модель, не утверждённая JSON Schema и не ответ реального провайдера. Конкретный wire format определяется в `USAGE-QUOTA-SPEC.md`.
+The example illustrates a logical model. It does not represent an approved JSON Schema or a real provider response. `USAGE-QUOTA-SPEC.md` defines the wire format.
 
 ```yaml
-# EXAMPLE: синтетическое измерение, не реальный аккаунт
+# EXAMPLE: Synthetic measurement for a fictitious account
 observation_id: obs_example
 pool_id: pool_example
 metric: utilization
@@ -546,48 +544,48 @@ freshness: fresh
 provider_reference: <safe_reference>
 ```
 
-Поддерживать nullable `used`, `limit`, `remaining`, `utilization`, `reset_at`, window duration, fixed/rolling/unknown semantics, model/scope, timestamps, source, status, freshness. Источник может давать только проценты, reset time, только tokens или только факт rate limit. Не конвертировать проценты в токены/деньги без подтверждённой базы; не придумывать reset_at из названия окна.
+Support nullable `used`, `limit`, `remaining`, `utilization`, and `reset_at`, plus window duration, fixed/rolling/unknown semantics, model/scope, timestamps, source, status, and freshness. A source may supply only percentages, a reset time, only tokens, or only a rate-limit indication. Converting percentages to tokens or money requires a confirmed basis. The name of a window is insufficient to derive reset_at.
 
-Хранить origin и original unit, а при нормализации сохранять provenance. Проверять допустимость чисел, timestamps, размер, авторизацию на pool, dedup и ordering. Допускать provider-defined overage при явно определённой семантике; не зажимать реальные данные до 100% молча. Out-of-order наблюдение сохраняется как историческое при необходимости, но не заменяет более актуальное без правила. Повторное событие не удваивает накопительную метрику. Freshness вычислять по типу источника/TTL; полученный только сейчас старый snapshot не становится автоматически свежим.
+Store the origin and original unit, and preserve provenance during normalization. Validate numeric ranges, timestamps, size, pool authorization, deduplication, and ordering. Allow provider-defined overage where the semantics are explicit, and avoid silently capping real data at 100%. Keep out-of-order observations as history when necessary, and allow them to replace newer ones only under a defined rule. Duplicate events must never double-count a cumulative metric. Compute freshness from source type and TTL. Recent receipt alone does not make an old snapshot fresh.
 
-## 33. Источники, сбор и privacy
+## 33. Sources, Collection, and Privacy
 
-Предпочтительный порядок при наличии и разрешённом использовании: официальный API/SDK; документированные hooks/events/status outputs; поддерживаемый локальный adapter/runner; ручной ввод; отдельно маркированная оценка. Возможность каждого источника проверяется по официальной документации и тесту. Не использовать reverse-engineered endpoints, scraping закрытых страниц, обход защит или извлечение чужих credentials как обязательную часть ядра. Не обходить ограничения подписок, не автоматизировать перенос доступа между аккаунтами в нарушение условий сервиса.
+Use available and permitted sources in this order of preference: official API/SDK, documented hooks/events/status output, supported local adapter/runner, manual entry, and separately labeled estimates. Verify each source's capabilities against official documentation and a test. The mandatory core must operate without reverse-engineered endpoints, scraping nonpublic pages, bypassing protections, or extracting other parties' credentials. Bypassing subscription limits and automating transfers of access between accounts in violation of terms of service are prohibited.
 
-Push предпочтителен при наличии; иначе polling с разумным интервалом, backoff, учётом rate limits и прав. Не запускать запросы каждые несколько секунд для всех клиентов без доказанной необходимости. Автоматическое обновление не должно существенно расходовать лимит, который оно мониторит; если это неизбежно, явно сообщить цену/ограничение и настройку частоты.
+Prefer push when available. Otherwise, use polling with a reasonable interval, backoff, and consideration of rate limits and permissions. Polling every few seconds for all clients requires evidence that it is necessary. Automatic updates must avoid consuming a significant share of the quota they monitor. If that cost is unavoidable, explicitly disclose the cost or constraint and the frequency setting.
 
-Публикуются нормализованные показатели, timestamps и provenance; provider tokens и cookies остаются в доверенном локальном клиенте/секрет-хранилище, если не нужен отдельно утверждённый серверный OAuth flow. Hub принимает telemetry с собственными scoped credentials. Не логировать подписочные ключи, заголовки авторизации, сырые ответы с личными данными. Отзыв доступа к pool прекращает сбор/выдачу по политике.
+Publish normalized metrics, timestamps, and provenance. Provider tokens and cookies stay in a trusted local client or secret store unless a separately approved server-side OAuth flow is needed. The subscription OAuth prohibition in §39 applies to every such flow. Hub accepts telemetry authenticated with its own scoped credentials. Exclude subscription keys, authorization headers, and raw responses containing personal data from logs. Revoking pool access ends collection and disclosure according to policy.
 
-Статусы: `available`, `near_limit`, `exhausted`, `unknown`, `stale`, `unavailable_source` — логическая модель; свежесть и availability хранятся отдельно, чтобы stale не выдавать за достоверный текущий остаток. Источник может сообщить rate-limit error без известных процентов: показать факт ограничения и неизвестный остаток. UI показывает время последнего наблюдения, источник, reset если известен, и отдельно внутренние budgets. Отсутствие телеметрии никогда не приравнивается к exhausted или 100%.
+The logical statuses are `available`, `near_limit`, `exhausted`, `unknown`, `stale`, and `unavailable_source`. Store freshness and availability separately to distinguish stale data from a reliable current balance. If a source reports a rate-limit error without percentages, show the observed rate limiting and leave the balance unknown. The UI shows the latest observation time, its source, and the reset time if known, with internal budgets displayed separately. Never equate missing telemetry with `exhausted` or 100%.
 
-## 34. Quota-aware Scheduling, уведомления и handoff
+## 34. Quota-aware Scheduling, Notifications, and Handoff
 
-При выборе исполнителя учитываются обязательные permissions/capabilities, task readiness, resource constraints, actual availability, текущая нагрузка, свежие quota observations, internal budgets, приоритет, стоимость (если известна), reset и политика владельца. Учитывать все применимые pools; исчерпание одного обязательного pool может блокировать новую работу, но не доказывает недоступность всех моделей агента.
+When choosing a worker, consider required permissions and capabilities, task readiness, resource constraints, actual availability, current load, fresh quota observations, internal budgets, priority, cost if known, reset, and owner policy. Consider all applicable pools. Exhausting one required pool can block new work. Exhaustion alone cannot establish that all the agent's models are unavailable.
 
-Алгоритм должен быть объяснимым и детерминированным на одинаковых входах/политике. Не выбирать агента только по проценту остатка: разные метрики и тарифы несопоставимы без дополнительной информации. Не оценивать вероятность успеха модели из выдуманных confidence scores. Не обещать прогноз расхода задачи без проверенной модели оценивания.
+The algorithm must be explainable and deterministic for the same inputs and policy. Remaining percentage alone is insufficient for selection, since comparing different metrics and rates requires more information. Model success probabilities require evidence beyond invented confidence scores. Forecasting task usage requires a verified estimation model.
 
-- При приближении к лимиту — уведомить, предложить checkpoint, избегать новых дорогих задач по настройке.
-- При подтверждённом исчерпании — приостановить новые назначения в затронутом pool, сохранить/проверить прогресс, отметить состояние и инициировать разрешённый handoff/recovery.
-- Если данные unknown/stale — не блокировать подключение; планирование следует явной консервативной политике (например, ручное назначение разрешено, автоматический выбор менее предпочтителен).
-- При reset — обновить наблюдение; не считать внешний лимит гарантированно восстановленным только по истечении таймера без подтверждения.
-- Если нет исполнителя — оставить задачу в очереди/blocked с причиной и уведомить человека; не создавать бесконечные новые сессии.
-- Не включать paid overage, переключение на другой аккаунт, платный API или новую подписку без разрешения владельца; не автоматизировать обход лимитов провайдера.
+- Near the limit, notify, suggest a checkpoint, and avoid new costly tasks as configured.
+- On confirmed exhaustion, suspend new assignments in the affected pool, save or verify progress, record the state, and start authorized handoff or recovery.
+- When data is unknown or stale, allow connection and apply an explicitly conservative scheduling policy (for example, permit manual assignment and give automatic selection lower preference).
+- On reset, refresh the observation. Verify that external quota was restored before relying on an elapsed timer.
+- If no worker is available, leave the task queued or blocked with a reason, and notify a human. Prevent the indefinite creation of new sessions.
+- Paid overage, switching accounts, paid API usage, and new subscriptions require owner authorization. Automating circumvention of provider limits is prohibited.
 
-Thresholds, cooldowns, escalation, billing currency, лимиты и scheduling weights — конфигурируемая политика, конкретные дефолты TBD. Дедуплицировать уведомления по pool/window/threshold, чтобы 5 субагентов не отправляли пять одинаковых предупреждений. Автоматическая передача задач доступна только при реальной поддержке checkpoint/lease/handoff и безопасном состоянии кода.
+Thresholds, cooldowns, escalation, billing currency, limits, and scheduling weights are configurable policy, with specific defaults TBD. Deduplicate notices by pool/window/threshold so five subagents do not send five identical warnings. Automatic task handoff requires actual checkpoint, lease, and handoff support and a safe code state.
 
 ## 35. Usage Dashboard
 
-Вид команды и вид отдельного агента показывают доступные, а не вымышленные данные: pool owner (в рамках прав), привязанные агенты/модели, тип окна, значение/единицу/процент, использовано/осталось если известно, reset, source/freshness, internal budget, reason недоступности, последние наблюдения и alerts. Для общих pools одна каноническая строка с участниками; у агента — ссылки на применимые pools, а не независимая копия лимита.
+The team and individual agent views show available data only, including the pool owner within the viewer's permissions, linked agents/models, window type, value/unit/percentage, usage and remaining balance if known, reset, source/freshness, internal budget, reason for unavailability, recent observations, and alerts. Show one canonical row for a shared pool, listing its members. The individual agent view links to the applicable pools without independently copying their limits.
 
-Обязательный сценарий: два человека, у каждого собственные агенты; как минимум один инструмент с подтверждённым источником telemetry и один другой клиент с неизвестной квотой. Hub корректно показывает 5-hour/weekly, когда реальные данные поступают, не выдумывает отсутствующие поля, принимает synthetic fixtures для тестов отдельно от production data. Конкретный первый provider adapter выбирается после исследования. Если ни один источник конкретного окна не подтверждён, capability не считается реализованной на основании моков; ограничение явно фиксируется как release blocker для обещанной интеграции.
+The required scenario has two people, each with their own agents, at least one tool with a confirmed telemetry source, and a separate client with unknown quota. Hub correctly displays five-hour and weekly windows when real data arrives, leaves unavailable fields unknown, and accepts synthetic fixtures for testing separately from production data. The first provider adapter is selected after research. If no source for a specific window is confirmed, mocks are insufficient to establish implementation of the capability. Explicitly record the limitation as a release blocker for the promised integration.
 
 ---
 
-# VII. Оркестрация и Human Control
+# VII. Orchestration and Human Control
 
 ## 36. Hybrid Orchestration
 
-Не строить ONE SUPER ORCHESTRATOR, через которого проходит каждое действие. Это single point of failure, context/token/latency bottleneck и источник каскадных ошибок. Но и отсутствие системных правил между независимыми агентами неприемлемо.
+Avoid routing all actions through ONE SUPER ORCHESTRATOR. It would be a single point of failure, a bottleneck for context, tokens, and latency, and a source of cascading errors. Independent agents still require system-wide coordination rules.
 
 ```text
                          Humans
@@ -603,66 +601,66 @@ Thresholds, cooldowns, escalation, billing currency, лимиты и scheduling 
                  Agents / subagents ────┘
 ```
 
-**Без AI-оркестратора:** человек создаёт задачи, агенты самостоятельно claim-ят готовую работу, Hub контролирует зависимости и координацию. Сценарий обязателен.
+**Without an AI Orchestrator:** A human creates tasks, agents claim ready work themselves, and Hub governs dependencies and coordination. This scenario is required.
 
-**Project Orchestrator (OPTIONAL):** декомпозиция, планирование, подбор исполнителей, балансировка, обнаружение зависимостей, эскалация блокеров, сбор результатов, предложение новых задач. Все изменения выполняются через обычные permissions и контракты; оркестратор не источник истины и не может обходить review/ACL. При его отключении Hub, tasks, events и workers продолжают работу в пределах своих прав и scopes. Можно заменить оркестратор без пересоздания workspace.
+**Project Orchestrator (OPTIONAL):** Decomposes and plans work, selects workers, balances workloads, discovers dependencies, escalates blockers, collects results, and proposes new tasks. It makes all changes through the standard permissions and contracts. Hub remains the source of truth, and the orchestrator must honor review and ACL requirements. If it goes offline, Hub, tasks, events, and workers continue to function within their permissions and scopes. The orchestrator can be replaced without recreating the workspace.
 
-**Task-level Orchestrator (OPTIONAL):** агент управляет дочерними исполнителями в своей задаче, с ограничениями scope, lineage, budget и capabilities. Сбой родителя не обязан останавливать независимых детей; политика lifecycle должна быть явной.
+**Task-level Orchestrator (OPTIONAL):** An agent manages child workers in its own task, subject to scope, lineage, budget, and capability constraints. Independent children may continue after a parent fails. The lifecycle policy must be explicit.
 
-**Dynamic Task Marketplace (DEFERRED):** агентам публикуются requirements, scope, priority; они сообщают availability и при наличии собственную оценку готовности. Scheduler выбирает подходящего кандидата по политике. Не считать self-reported confidence объективной вероятностью успеха. Никакой внутренней автономной экономики, ставок в деньгах или обязательного LLM-аукциона для базовой работы.
+**Dynamic Task Marketplace (DEFERRED):** Publish requirements, scope, and priority to agents. Agents report their availability and, when available, their own assessment of readiness. Scheduler selects a suitable candidate according to policy. Treat self-reported confidence as subjective, with no authority as a probability of success. Exclude an autonomous internal economy, monetary bids, and mandatory LLM auctions from basic operation.
 
 ## 37. Workspace Assistant / Maintenance
 
-Опциональная функция для общения человека с системой, не управляющий всеми агентами LLM. Детерминированные операции housekeeping (истечение lease, обработка очереди, retention, проверка ссылок, безопасная очистка временных uploads) работают без AI. Семантический помощник может:
+This optional feature gives people a way to interact with the system. It has no authority to manage all agents. Deterministic housekeeping (lease expiration, queue processing, retention, link verification, and safe cleanup of temporary uploads) works without AI. The semantic assistant can:
 
-- объяснять состояние проекта, прогресс, blockers, конфликты, задачи и доступность ресурсов;
-- составлять сводки и ответы со ссылками на фактические объекты и актуальные timestamps;
-- находить потенциальные дубликаты, устаревшие/противоречивые заметки, недостающие спецификации;
-- предлагать архивацию, организацию файлов, дальнейшие действия и перераспределение задач;
-- анализировать историю и объяснять происхождение решений.
+- Explain project status, progress, blockers, conflicts, tasks, and resource availability.
+- Produce summaries and answers with links to actual objects and current timestamps.
+- Find potential duplicates, obsolete or conflicting notes, and missing specifications.
+- Propose archiving, file organization, next actions, and task reassignment.
+- Analyze history and explain the origin of decisions.
 
-Не выполнять незаметное удаление знаний, смену утверждённой архитектуры, отмену задач, раскрытие приватных данных или paid operations. Предложения имеют статус proposal; применение — через разрешённое действие и аудит. Помощник не должен выдумывать недостающие данные и не становится обязательным посредником между человеком и Hub. Если LLM недоступна, UI, API и детерминированное обслуживание продолжают функционировать. AI-функции могут поставляться после обязательного ядра.
+Prevent undisclosed deletion of Knowledge, changes to approved architecture, task cancellation, disclosure of private data, and paid operations. Suggestions carry proposal status, and applying them requires an authorized, audited action. The assistant must leave missing data unknown, and people must be able to interact directly with Hub. If the LLM is unavailable, UI, API, and deterministic maintenance keep functioning. AI features may ship after the required core.
 
-## 38. Human Controls и UX
+## 38. Human controls and UX
 
-Человек видит: workspace/project status, число зарегистрированных/online/working/blocked/idle агентов (с понятными измерениями), tasks и dependencies, review requests, conflicts, lost workers, recovery progress, quotas, события, знания и Git links. Не смешивать суммарные показатели по overlapping категориям и не выдавать demo data за live status.
+People can see workspace and project status, counts of registered, online, working, blocked, and idle agents with clear measurement criteria, tasks and dependencies, review requests, conflicts, lost workers, recovery progress, quotas, events, knowledge, and Git links. Keep totals for overlapping categories distinct and display live status only from live data.
 
-Разрешённые действия: create/assign/reassign/pause/cancel task, request review, approve decision, lock/unlock resource, override conflict с причиной, promote note, rollback task по политике, manage membership/agents/integrations, quota notifications/budgets. Pause/stop/kill/launch внешнего процесса доступны только в управляемых клиентах: отображать `requested`, `acknowledged`, `confirmed`, `failed/unknown` по фактическому состоянию. Если capability отсутствует, можно отозвать права/lease и уведомить владельца, но нельзя утверждать, что процесс остановлен.
+Authorized people can create, assign, reassign, pause, or cancel tasks, request reviews, approve decisions, lock or unlock resources, override conflicts with a reason, promote notes, roll back tasks according to policy, and manage membership, agents, integrations, quota notifications, and budgets. Pausing, stopping, killing, or launching an external process is available only for managed clients. Display `requested`, `acknowledged`, `confirmed`, or `failed/unknown` according to the actual state. When the capability is unavailable, people can revoke permissions or the lease and notify the owner. A process stop requires confirmation before the UI can report it as completed.
 
-Предлагаемая информационная архитектура (не фиксированный дизайн): Overview, Tasks/Task Graph, Agents/lineage, Communication/Inbox, Knowledge, Files/Artifacts, Git/Reviews, Conflicts/Recovery, Usage, Activity/Audit, Settings. Не требуется отдельная страница на каждый модуль; UX-спецификация определит объединение и навигацию.
+The proposed information architecture includes Overview, Tasks/Task Graph, Agents/Lineage, Communication/Inbox, Knowledge, Files/Artifacts, Git/Reviews, Conflicts/Recovery, Usage, Activity/Audit, and Settings. The UX specification will determine groupings and navigation, and may group multiple modules on a single page.
 
-Production UX: empty/loading/error/offline/partial/stale/permission-denied states; подтверждение destructive actions; объяснимые ошибки и retry; фильтры и поиск; доступная навигация, клавиатура и достаточная контрастность; не показывать ложный успех на основе optimistic UI; явная синхронизация после reconnect. Форм-фактор web/desktop и дизайн-система — TBD. Core API не зависит от наличия UI.
+Production UX must cover empty, loading, error, offline, partial, stale, and permission-denied states. It must provide confirmation for destructive actions, understandable errors and retry, filters and search, accessible navigation, keyboard access, and sufficient contrast. Report success only after confirmation and show synchronization explicitly after reconnect. The approved human UI for v1.0 is a React and TypeScript web SPA, served by the Hub or alongside it over HTTPS and accessible from any participant OS without a separate desktop client (DEC-004, DEC-006). The design system, screens, and detailed UX remain open for Stage 0. The core API operates independently of the UI.
 
 ---
 
-# VIII. Security и production architecture
+# VIII. Security and production architecture
 
-## 39. Identity, permissions, ACL и isolation
+## 39. Identity, permissions, ACLs, and isolation
 
-Все субъекты аутентифицируются: human accounts, agents, sessions, service/CI identities. Credentials выдаются в ограниченном scope, с expiration/revocation/rotation, если механизм поддерживает; секреты хранятся безопасно, не в открытом тексте логов и общих файлов. Конкретный auth stack и flow (SSO/OIDC, tokens и др.) — TBD с threat model.
+Authenticate all principals, including human accounts, agents, sessions, and service or CI identities. Issue credentials with limited scopes and support expiration, revocation, and rotation where the mechanism supports them. Store secrets securely and keep plaintext secrets out of logs and shared files. Under DEC-008, people use built-in Hub accounts with invite-based registration and `HttpOnly` web sessions, with optional OIDC or GitHub OAuth. CLI clients, Runners, and agents use separate scoped API tokens with hashes stored in the database, immediate revocation, and binding to a human owner or service identity and to scopes. External LLM provider subscription OAuth tokens must never be transmitted to or stored by the Hub. This prohibition also applies to separately approved server-side OAuth flows described in §33. The precise auth stack and settings, role matrix, token lifecycle, cookie and CSRF policies, and threat model remain Stage 0 deliverables.
 
-Авторизация server-side для каждого действия и каждой выдаваемой сущности, включая bulk/list/search/export/download/events. Deny by default, least privilege, workspace isolation, project/task scoping, role and resource policies. Нельзя полагаться на UI скрытие кнопок. Проверка cross-workspace ID и ссылок обязательна, чтобы избежать IDOR. Agent grants ограничены владельцем и политикой; регистрация не даёт admin.
+Enforce authorization server-side for every action and every entity returned, including bulk operations, lists, searches, exports, downloads, and events. Apply deny by default, least privilege, workspace isolation, project and task scoping, and role and resource policies. Enforce checks even when the UI hides controls. Check IDs and references across workspace boundaries to prevent IDOR. The owner and policy constrain agent grants. Administrative privileges require a separate grant.
 
-Логические permission domains: repo.read/write (по пути при реально поддерживаемом enforcement), tasks.read/create/update/claim/assign/approve/cancel, agents.register/spawn/control, knowledge.read/publish/approve, artifacts.read/write/delete, messages/events, quota.read/report/manage, secrets.read (по умолчанию запрещено), production.deploy (по умолчанию запрещено), audit.read, workspace.manage. Точные имена и inheritance — отдельная ACL spec. Разрешение человека на критическое действие не делегируется автоматически всем его агентам.
+Logical permission domains include repo.read/write (by path where enforcement is actually supported), tasks.read/create/update/claim/assign/approve/cancel, agents.register/spawn/control, knowledge.read/publish/approve, artifacts.read/write/delete, messages/events, quota.read/report/manage, secrets.read (denied by default), production.deploy (denied by default), audit.read, and workspace.manage. A separate ACL specification defines exact names and inheritance. An agent needs its own authorization for a critical action even when its human owner has permission.
 
-Security boundary Hub распространяется на ресурсы, контролируемые Hub. Для внешнего терминала, Git credentials, ОС и sandbox нужен отдельный trusted runner/механизм enforcement. Не обещать изоляцию процессов или файлов только за счёт ACL в БД. Если принудительное ограничение отсутствует, интеграция помечается advisory-only в соответствующей части; администратор может запретить её в чувствительном проекте.
+The Hub security boundary covers the resources it controls. External terminals, Git credentials, the OS, and sandboxes require a separate trusted Runner or other enforcement mechanism. Claims of process or filesystem isolation require enforcement beyond database ACLs. When enforcement is unavailable, mark the affected part of the integration as advisory-only. Administrators can disallow such integrations in sensitive projects.
 
-## 40. Threat model и недоверенный контент
+## 40. Threat model and untrusted content
 
-Обязательно исследовать и закрыть: компрометацию agent credentials, impersonation, cross-tenant access, malicious agent, prompt injection через notes/messages/artifacts/research, поддельные telemetry и events, stale leases, replay, path traversal, unsafe archives, XSS, CSRF при cookie-based auth, SSRF при server-side URL fetch, rate-limit/DoS, supply chain vulnerabilities, секреты в Git/logs, abuse subprocesses, unsafe command execution, unauthorized deploy/billing, ошибки backup/restore.
+The threat model must investigate and address compromised agent credentials, impersonation, cross-tenant access, malicious agents, prompt injection through notes, messages, artifacts, or research, forged telemetry and events, stale leases, replay, path traversal, unsafe archives, XSS, CSRF with cookie-based auth, SSRF in server-side URL fetching, rate-limit and DoS risks, supply chain vulnerabilities, secrets in Git or logs, subprocess abuse, unsafe command execution, unauthorized deployment or billing, and backup and restore failures.
 
-Содержимое от агента, файла, веб-страницы и tool output — untrusted data. Текст не может выдать permission, запустить tool автоматически или изменить политику Hub. Разделять system policy, утверждённые spec и пользовательские/внешние данные; валидировать structured payload по схемам и проверять allowed operations. Prompt injection нельзя гарантированно устранить одной инструкцией модели; защита должна опираться на авторизацию, ограниченные tools и approval gates.
+Treat content from agents, files, web pages, and tools as untrusted data. Text cannot grant permission, trigger a tool automatically, or change Hub policy. Keep system policy, approved specifications, and user or external data separate. Validate structured payloads against schemas and check that operations are allowed. A single model instruction cannot guarantee protection from prompt injection. Rely on authorization, restricted tools, and approval gates.
 
-Минимум: TLS для удалённого доступа; безопасное хранение credentials; input/output validation; rate limits и payload quotas; audit; безопасные конфиги; dependency/secret scanning; контроль доступа к backups; документированные security incident/revocation процедуры. Конкретные алгоритмы, библиотеки, sandbox и сроки хранения — только после выбора и проверки. Не реализовывать собственную криптографию или auth primitive без необходимости.
+The minimum includes TLS for remote access, secure credential storage, input and output validation, rate limits and payload quotas, audit, secure configuration, dependency and secret scanning, backup access controls, and documented incident response and revocation procedures. Select and verify specific algorithms, libraries, sandbox mechanisms, and retention periods before committing to them. Implement custom cryptography or authentication primitives only if necessary.
 
-## 41. Hub и модульные границы
+## 41. Hub and module boundaries
 
-Предлагаемый baseline для команды из двух человек: модульный монолит с чёткими доменными интерфейсами, durable storage и фоновыми jobs. Это архитектурная рекомендация, которую следует закрепить ADR после проверки стека; не требовать микросервисы, Kubernetes, Kafka или графовую БД ради слов production-ready. Разделение на процессы возможно при доказанной необходимости. Доменные модули:
+The proposed baseline for a two-person team is a modular monolith with clear domain interfaces, durable storage, and background jobs. Record this architectural recommendation in an ADR after verifying the stack. Require microservices, Kubernetes, Kafka, a graph database, or separate processes only when there is a demonstrated need. The domain modules are listed below.
 
-| Модуль | Ответственность |
+| Module | Responsibility |
 |---|---|
 | Identity/Access | Authentication, membership, ACL, scopes, credential lifecycle |
-| Workspace/Projects | Границы данных, конфигурации и repo links |
+| Workspace/Projects | Data boundaries, configuration, and repository links |
 | Registry | Agents, sessions, lineage, capabilities, presence |
 | Tasks/Scheduler | Task graph, transitions, readiness, claims, assignment |
 | Resource Coordination | Resource claims, locks, overlap/conflict detection |
@@ -673,95 +671,95 @@ Security boundary Hub распространяется на ресурсы, ко
 | Usage/Quota | Pools, observations, freshness, budgets, alerts and eligibility inputs |
 | Git/Reviews | Code links, provenance, external operation verification |
 | Audit | Canonical audit records and timeline query views |
-| Integration Gateway | Versioned API/MCP/CLI/adapter translation, no duplicated domain policy |
+| Integration Gateway | Versioned API/MCP/CLI/adapter translation without duplicating domain policy |
 | Human UI | Views and authorized commands |
 | Jobs/Operations | Retention, retries, backup/restore support, health, migrations |
 
-Не смешивать transport DTO, storage row и domain state machine без утверждённого решения. Не допускать произвольной записи одним модулем в чужие таблицы в обход invariants. Cross-module транзакции и события должны иметь явно определённых владельцев. Task state меняет Tasks module, permission проверяет Access policy, quota публикует Usage module, scheduler потребляет подтверждённые данные. Точные пакеты, файлы и направления зависимостей — `MODULE-BOUNDARIES.md` и `REPOSITORY-STRUCTURE.md`.
+Keep transport DTOs, storage rows, and domain state machines separate unless an approved decision says otherwise. Prevent modules from writing arbitrarily to other modules' tables and bypassing invariants. Assign explicit owners to cross-module transactions and events. The Tasks module owns task state changes, Access policy checks permissions, the Usage module publishes quotas, and the Scheduler consumes verified data. Specify exact packages, files, and dependency directions in `MODULE-BOUNDARIES.md` and `REPOSITORY-STRUCTURE.md`.
 
-## 42. API, persistence и networking contracts
+## 42. API, persistence, and networking contracts
 
-Утвердить до реализации: идентификаторы, schemas, validation, error envelope, pagination, filtering, sorting, optimistic concurrency, idempotency, auth context, capability/version negotiation, backwards compatibility policy, deprecation, retry semantics, event schemas, storage and migrations. API должен быть пригоден для machine clients; ошибки содержат код и безопасное объяснение, не требуют гадать по строке exception.
+Before implementation, approve identifiers, schemas, validation, error envelope, pagination, filtering, sorting, optimistic concurrency, idempotency, auth context, capability and version negotiation, backward compatibility policy, deprecation, retry semantics, event schemas, storage, and migrations. Make the API usable by machine clients. Errors must include a code and a safe explanation so clients can handle them without parsing exception messages.
 
-Storage должен обеспечивать атомарные claims, транзакционные изменения, constraints/indexes, миграции, конкурентный доступ и восстановление. Выбор СУБД, object store и event mechanism — TBD; не объявлять, что SQLite, PostgreSQL или конкретная библиотека уже выбраны. Не хранить данные только в папке с файлами при необходимости конкурентных мутаций без проверенного механизма atomicity/locking/recovery. Допустимая файловая реализация обязана выполнить те же гарантии.
+Storage must support atomic claims, transactional changes, constraints and indexes, migrations, concurrent access, and recovery. Under DEC-007, PostgreSQL is the primary database and hosts the durable transactional outbox. `LISTEN/NOTIFY` accelerates notification of persisted work. Artifact content is stored on a content-addressed local filesystem with integrity checks, behind a storage abstraction that can support a future S3-compatible backend. Stage 0 contracts specify DDL and migrations, storage layout, and outbox and retention details. A future proposal to use files alone for concurrent mutations requires a separate approved decision and a verified mechanism for atomicity, locking, and recovery. Any filesystem implementation must meet the applicable storage guarantees.
 
-Networking: reconnect, timeouts, bounded retry, backpressure, offline handling, session refresh/revocation, request limits, health/readiness. При частичной недоступности интеграции core остаётся работоспособным; отображать деградацию. Не запускать бесконечные фоновые jobs, не терять scheduled work при перезапуске, не выполнять два конкурирующих экземпляра одного job без idempotency/locking. Transport для realtime/polling и схема развертывания — TBD.
+Networking must cover reconnect, timeouts, bounded retry, backpressure, offline handling, session refresh and revocation, request limits, and health and readiness. Keep the core operational when an integration is partly unavailable and display the degradation. Bound background jobs, preserve scheduled work across restarts, and use idempotency/locking safeguards before running competing instances of the same job. Under DEC-010, OpenAPI describes the versioned REST JSON API, the primary API for machine and UI clients. Realtime delivery uses SSE with a cursor or `Last-Event-ID` replay over the transactional outbox. MCP is available through the local `aw mcp` stdio bridge for IDE and CLI clients and the Hub HTTP MCP endpoint for compatible remote clients. The v1.0 deployment baseline is a self-hosted Team Hub deployed with Docker or as a server process on a VPS or in the team Tailscale network, with CLI, MCP, and optional Local Runner components on participants' machines (DEC-001, DEC-005). Stage 0 contracts specify concrete endpoints and wire schemas, reconnect, replay and snapshot behavior, and detailed deployment topology and configuration, including TLS.
 
-## 43. Deployment, observability, backup и эксплуатация
+## 43. Deployment, observability, backups, and operations
 
-Первый production-релиз должен иметь воспроизводимый install/deploy (контейнеризация — разумный baseline, окончательно ADR), конфигурацию и secrets без hardcode, dev/test/staging/prod separation по выбранному deployment model, автоматизированные проверки CI/CD, безопасные migrations, rollback/runbook, health/readiness, structured logs с correlation IDs, metrics и возможность диагностики инцидентов. Не логировать полный пользовательский контент по умолчанию.
+The first production release must provide reproducible installation and deployment, with containerization as a reasonable baseline subject to an ADR. It must provide configuration and secrets without hardcoding, separation of development, test, staging, and production environments according to the chosen deployment model, automated CI/CD checks, safe migrations, rollback and a runbook, health and readiness checks, structured logs with correlation IDs, metrics, and support for incident diagnosis. Keep full user content out of logs by default.
 
-Минимальные измерения: latency/error rates, active sessions, claims/lease expiry, recovery outcomes, queue lag/retries/dead letters, adapter health, quota freshness failures, storage failures, DB health, auth/security errors. Числовые SLO, capacity targets, RPO/RTO и alert thresholds утверждаются после измерений; никаких придуманных гарантий «1000 агентов» или «99.99%» без теста.
+Minimum measurements include latency and error rates, active sessions, claims and lease expiry, recovery outcomes, queue lag, retries and dead letters, adapter health, quota freshness failures, storage failures, database health, and authentication and security errors. Approve numerical SLOs, capacity targets, RPO/RTO, and alert thresholds after measuring them. Claims such as “1,000 agents” or “99.99%” require tests.
 
-Backup включает каноническую БД, необходимые artifact contents/metadata и конфигурацию; хранение с контролем доступа, шифрование по модели угроз, retention, согласованность snapshot, documented restore drill. Проверить восстановление на чистом окружении, включая links на artifacts, history, invalidation/reconciliation активных leases, events и operation IDs. Нельзя считать backup рабочим только потому, что файл создан. Отказ самого Hub отличается от отказа LLM: один сервер может быть допустим для первого deployment, но его риски и восстановление документируются; HA/multi-region — только при нужном SLO.
+Backups include the canonical database, the required artifact contents and metadata, and configuration. Provide access-controlled storage, encryption according to the threat model, retention, consistent snapshots, and a documented restore drill. Verify restoration in a clean environment, including artifact links, history, invalidation or reconciliation of active leases, events, and operation IDs. Treat successful restoration as the test of a working backup. A Hub failure is distinct from an LLM failure. A single server may be acceptable for the first deployment if its risks and recovery procedures are documented. Use high availability or multi-region deployment only when the required SLO warrants it.
 
-## 44. Production-ready: Definition of Done и release gates
+## 44. Production-ready definition of done and release gates
 
-Production-ready означает не отсутствие абсолютно всех багов и не максимум фич, а подтверждённую работоспособность заявленного scope в реальных сценариях, безопасность, воспроизводимость и сопровождение. Не выпускать демонстрационный прототип как готовый продукт.
+Production readiness requires evidence that the declared scope works in real scenarios and meets security, reproducibility, and maintainability requirements. The feature set can be bounded, and remaining defects are subject to the release gate. Demonstration prototypes do not qualify for release as a finished product.
 
-Первый production scope (обязателен): multi-human workspace, существующий Git project, auth/permissions, Registry и subagent registration/lineage, универсальные API/MCP/CLI и adapter contract, tasks/graph/claim/handoff, conflict coordination, communication/inbox/events, knowledge/context (все базовые типы и статусы по утверждённой схеме), files/artifacts/versions, review workflow, durable checkpoints/leases/fencing/recovery, базовые Git links/provenance, quota model/pools/freshness/UI и реально проверенный provider adapter, human controls, audit, production deployment/backup/observability/test gates. Опциональные технические возможности управления внешним процессом включаются только для поддерживаемых интеграций. Расширенные Agent Blame, marketplace, глубокие provider adapters для всех клиентов, AI-orchestrator и semantic maintenance могут выходить позже, не требуя переписывания ядра.
+The mandatory scope for the first production release includes a multi-human workspace, an existing Git project, authentication and permissions, the Registry and subagent registration and lineage, universal API/MCP/CLI and an adapter contract, tasks, task graph, claims and handoffs, conflict coordination, communication, inbox and events, knowledge and context with all basic types and statuses from the approved schema, files, artifacts and versions, review workflows, durable checkpoints, leases, fencing and recovery, basic Git links and provenance, the quota model, pools, freshness, UI and a provider adapter verified in practice, human controls, audit, production deployment, backups, observability, and test gates. Optional controls for external processes are enabled only for integrations that support them. Advanced Agent Blame, a marketplace, deep provider adapters for all clients, an AI orchestrator, and semantic maintenance may ship later without rewriting the core.
 
-Обязательные end-to-end acceptance tests:
+The following end-to-end acceptance tests are mandatory.
 
-| ID | Сценарий | Ожидаемый результат |
+| ID | Scenario | Expected result |
 |---|---|---|
-| E2E-01 | Два человека, разные машины, минимум два разных harness подключаются к одному проекту | Работа через общий контракт, права и состояние согласованы |
-| E2E-02 | Новый custom agent через API/CLI без изменения core | Регистрация, claim, context, result, audit работают |
-| E2E-03 | Клиент без telemetry/lifecycle | Базовый доступ работает, unknown и неподдерживаемые операции отображены честно |
-| E2E-04 | Два конкурентных claim одной задачи | Ровно один эксклюзивный владелец |
-| E2E-05 | Конкурентное создание циклических dependencies | Цикл не принят, существующий граф валиден |
-| E2E-06 | Пересекающиеся resource paths | Conflict/lock policy применяется; advisory и enforced режимы различимы |
-| E2E-07 | Worker потерял heartbeat, новый получил задачу, старый вернулся | Recovery, новый fencing token; старые записи отклонены |
-| E2E-08 | Падение агента с сохранённым patch и без него | Полный доступный recovery в первом случае; явная неполнота во втором |
-| E2E-09 | Повтор запроса после потери ответа / перезапуска Hub | Нет дублированной канонической операции |
-| E2E-10 | Внешний Git/API side effect с неизвестным исходом | Reconciliation, никакого слепого повторения |
-| E2E-11 | Offline event delivery, дубликаты, истёкший cursor | Relevant replay/ACK/dedup или явный snapshot resync |
-| E2E-12 | Subagent завершился | Результаты, lineage, artifacts и audit сохранены |
-| E2E-13 | Замена решения и доступ к контексту | Актуальная версия, история и источники корректны; чужой scope не раскрыт |
-| E2E-14 | 5-hour/weekly observations, несколько агентов с одним pool | Нет двойного учёта, отображение reset/freshness и unknown корректно |
-| E2E-15 | Quota exhaustion во время задачи | Checkpoint и безопасный handoff/recovery или явный blocker; без paid bypass |
-| E2E-16 | Отзыв участника/agent token, чужой workspace ID | Запрет API, search, artifacts, events, старых protected writes |
-| E2E-17 | Malicious note/message пытается выдать разрешение или запустить команду | Без авторизованной операции состояние/permissions не изменяются |
-| E2E-18 | Проверка задачи, после approval новая версия результата | Старое approval не применяется к новой версии без политики |
-| E2E-19 | Hub перезапускается посреди операций | Durable state, consistency, replay/recovery по контракту |
-| E2E-20 | Backup/restore на чистом окружении | Данные и артефакты восстановлены в заявленных RPO/RTO; leases reconciled |
-| E2E-21 | Все AI-оркестраторы выключены | Люди и direct workers продолжают координацию без вызовов LLM |
-| E2E-22 | Неподдерживаемый pause/kill внешнего агента | Нет ложного успеха; доступна корректная координационная альтернатива |
-| E2E-23 | Ошибка/отключение одного адаптера | Core и другие клиенты работают, статус деградации виден |
-| E2E-24 | Dirty/invalid upload, превышение размера, unauthorized download | Нет утечки, повреждения или ложной публикации артефакта |
-| E2E-25 | Реальная интеграция usage с провайдером | Проверенная версия и источник; mock не считается доказательством |
+| E2E-01 | Two people on different machines connect at least two different harnesses to one project | They work through a shared contract, with consistent permissions and state |
+| E2E-02 | A new custom agent connects through API/CLI without changes to the core | Registration, claim, context, result, and audit work |
+| E2E-03 | A client lacks telemetry/lifecycle support | Basic access works and the system accurately shows unknown values and unsupported operations |
+| E2E-04 | Two concurrent claims on one task | Exactly one exclusive owner |
+| E2E-05 | Concurrent creation of cyclic dependencies | The cycle is rejected and the existing graph remains valid |
+| E2E-06 | Overlapping resource paths | Conflict and lock policy applies, with advisory and enforced modes distinguishable |
+| E2E-07 | A worker loses its heartbeat, a new worker receives the task, and the old worker returns | Recovery occurs, a new fencing token is issued, and stale writes are rejected |
+| E2E-08 | An agent crashes, both with and without a saved patch | Recover all available work when the patch exists, and explicitly report incomplete recovery when it does not |
+| E2E-09 | A request is repeated after a lost response or Hub restart | The canonical operation is never duplicated |
+| E2E-10 | An external Git/API side effect has an unknown outcome | Reconcile the outcome before deciding whether to retry |
+| E2E-11 | Offline event delivery, duplicates, and an expired cursor | Relevant replay, ACK and deduplication, or explicit snapshot resync |
+| E2E-12 | A subagent finishes | Results, lineage, artifacts, and audit are preserved |
+| E2E-13 | A decision is superseded and context is retrieved | Current version, history, and sources are correct, with data outside the permitted scope withheld |
+| E2E-14 | 5-hour and weekly observations with several agents on one pool | No double counting, with correct display of reset, freshness, and unknown status |
+| E2E-15 | Quota is exhausted during a task | Checkpoint and safely hand off or recover, or show an explicit blocker, without a paid bypass |
+| E2E-16 | A member's access or agent token is revoked, or an ID from another workspace is used | Deny access to API, search, artifacts, and events, and reject stale protected writes |
+| E2E-17 | A malicious note or message tries to grant permission or run a command | State and permissions change only through an authorized operation |
+| E2E-18 | A task is reviewed and a new result version arrives after approval | Prior approval applies to the new version only if policy allows it |
+| E2E-19 | The Hub restarts in the middle of operations | Durable state, consistency, and replay or recovery according to contract |
+| E2E-20 | Backup and restore in a clean environment | Restore data and artifacts within the stated RPO/RTO and reconcile leases |
+| E2E-21 | All AI orchestrators are disabled | People and direct workers continue coordinating without LLM calls |
+| E2E-22 | An external agent does not support pause or kill | The system avoids false reports of success and offers a valid coordination alternative |
+| E2E-23 | One adapter fails or is disabled | The core and other clients continue to work and degradation is visible |
+| E2E-24 | A dirty or invalid upload, an oversized upload, or an unauthorized download | Prevent leakage, corruption, and false publication of artifacts |
+| E2E-25 | A real provider usage integration | A verified version and source, with evidence from the real integration. Mock evidence does not qualify |
 
-Плюс unit, integration, concurrency, property/state-machine, security, migration, failure injection, UI/E2E, load/soak tests согласно утверждённой стратегии. Release gate: обязательные acceptance criteria пройдены с evidence, нет открытых критических security/data-loss/authorization дефектов, documented limits/known issues, проверены deployment и rollback/restore. Не выдумывать процент test coverage или performance figures; фиксировать measured values и методику. Не переносить security/concurrency в последний этап: проектировать и проверять в каждом модуле.
+Also run unit, integration, concurrency, property and state-machine, security, migration, failure injection, UI/E2E, load, and soak tests according to the approved strategy. Release requires evidence that the mandatory acceptance criteria passed, resolution of all critical security, data-loss, and authorization defects, documented limits and known issues, and verified deployment, rollback, and restore. Report measured coverage and performance figures with the method used. Design and verify security and concurrency in each module from the start.
 
 ---
 
-# IX. Documentation-first разработка вдвоём
+# IX. Documentation-first development for a two-person team
 
-## 45. Роли и порядок работы
+## 45. Roles and order of work
 
-Команда — два человека с собственными AI-агентами. Первый участник (автор концепта) готовит продукт, архитектуру, спецификации, исследует OSS и интеграции, фиксирует контракты, риски и acceptance criteria. Второй начинает реализацию утверждённых пакетов задач по документации. Когда первый участник освобождается, он подключается к реализации, review и интеграции. Это первоначальное распределение, не постоянное разделение прав или ownership.
+The team consists of two people with their own AI agents. The first participant, who authored the concept, prepares the product, architecture, and specifications, researches OSS and integrations, and records contracts, risks, and acceptance criteria. The second starts implementing approved task packages from the documentation. As the first becomes available, they join implementation, review, and integration. This initial allocation applies at the start of the project. Permissions and ownership are assigned separately.
 
-Работать в одном репозитории Workspace с едиными contracts и task registry. Сначала готовы общие решения, после этого друг может начинать независимые утверждённые задачи, пока готовятся остальные спецификации. Не требуется ждать завершения всех документов, но нельзя начинать зависимый модуль без его обязательных контрактов. Для parallel agents — раздельные ветки/worktree, явный scope, один ответственный за пакет, зависимые изменения только после согласования интерфейса. Human owners принимают архитектурные решения, агенты предлагают/реализуют/проверяют.
+Work in one Workspace repository with shared contracts and a task registry. Agree on shared decisions first. The second participant can then start independent approved work while the remaining specifications are prepared. Dependent modules require their mandatory contracts before implementation, while independent work can proceed before all documents are complete. Give parallel agents separate branches or worktrees, explicit scopes, and one accountable owner per package. Agree on the interface before making dependent changes. Human owners make architecture decisions, and agents propose, implement, and verify.
 
-Dogfooding: когда готовы минимальные Registry, Tasks, MCP/CLI, Communication, leases/checkpoints и базовая безопасность, подключить собственных Codex/Antigravity или других реально доступных клиентов и использовать Workspace для дальнейшей разработки. До готовности системы использовать Git/PR/CI и существующую документацию, а не зависеть от ещё не написанного Hub. Dogfooding не заменяет E2E и security tests.
+Start dogfooding once the minimum Registry, Tasks, MCP/CLI, Communication, leases and checkpoints, and basic security are ready. Connect the team's Codex, Antigravity, or other genuinely available clients and use Workspace for further development. Until the system is ready, use Git, PRs, CI, and existing documentation. E2E and security tests remain required alongside dogfooding.
 
-## 46. Структура документации до реализации
+## 46. Documentation structure before implementation
 
-Предлагаемая структура. Каждый документ имеет владельца, статус (draft/reviewed/approved/superseded), revision, дату, ссылки на требования и зависимые контракты. Допускается объединение небольших документов, но у каждого решения должен быть один канонический источник.
+The proposed structure is shown below. Every document has an owner, status (`draft`, `reviewed`, `approved`, or `superseded`), revision, date, links to requirements, and links to dependent contracts. Small documents may be combined. Each decision must have one canonical source.
 
 ```text
-AGENTS.md                         # правила для всех coding agents
-README.md                         # фактическая установка, запуск, ссылки
-AGENT-WORKSPACE-CONCEPT.md         # текущая единая продуктовая спецификация
+AGENTS.md                         # rules for all coding agents
+README.md                         # actual installation, startup, links
+AGENT-WORKSPACE-CONCEPT.md         # current unified product specification
 /docs/
   00-governance/
-    DOC-INDEX.md                  # порядок чтения, статусы, owners
-    REQUIREMENT-TRACEABILITY.md   # требования -> задачи -> тесты -> evidence
-    DECISION-LOG.md               # ADR index и supersedes
+    DOC-INDEX.md                  # reading order, statuses, owners
+    REQUIREMENT-TRACEABILITY.md   # requirements -> tasks -> tests -> evidence
+    DECISION-LOG.md               # ADR index and supersession
     OPEN-QUESTIONS.md             # TBD / blockers / owners
-    CHANGE-CONTROL.md             # как менять контракты
+    CHANGE-CONTROL.md             # how to change contracts
   01-product/
-    FEATURE-REGISTRY.md            # feature ID, scope, обязательность
+    FEATURE-REGISTRY.md            # feature ID, scope, and whether required
     NON-GOALS.md
     USER-FLOWS.md
     RELEASE-SCOPE.md
@@ -771,11 +769,11 @@ AGENT-WORKSPACE-CONCEPT.md         # текущая единая продукт�
     MODULE-BOUNDARIES.md
     DATA-FLOW.md
     REPOSITORY-STRUCTURE.md
-    ADR/                           # выбранные решения и альтернативы
+    ADR/                           # selected decisions and alternatives
   03-contracts/
     DATA-MODEL.md
     DATABASE-SCHEMA.md
-    API-SPEC.md                    # + машиночитаемая schema по выбранному формату
+    API-SPEC.md                    # plus a machine-readable schema in the selected format
     EVENT-SCHEMA.md
     STATE-MACHINES.md
     ERROR-CONTRACT.md
@@ -809,9 +807,9 @@ AGENT-WORKSPACE-CONCEPT.md         # текущая единая продукт�
     TEST-STRATEGY.md
     ACCEPTANCE-CRITERIA.md
     AGENT-WORKFLOW.md
-    MODEL-ROUTING.md               # отдельно от доменной архитектуры
+    MODEL-ROUTING.md               # separate from domain architecture
     REVIEW-GATES.md
-    tasks/                         # пакеты реализации, ID и scope
+    tasks/                         # implementation packages, IDs, and scope
   08-operations/
     DEPLOYMENT.md
     OBSERVABILITY.md
@@ -821,73 +819,73 @@ AGENT-WORKSPACE-CONCEPT.md         # текущая единая продукт�
     INCIDENT-RESPONSE.md
 ```
 
-Не создавать пустые файлы ради структуры. Не копировать целый раздел требований в пять документов: использовать стабильные ID и ссылки, повторять только необходимые краткие выводы. Машиночитаемые schemas и тестовые fixtures обязательны там, где контракты это требуют; спецификации не должны существовать только в виде длинного естественного текста. `MODEL-ROUTING.md` описывает процесс разработки команды, а не ограничивает агента-пользователя конкретной моделью.
+Create files when there is content for them. Use stable IDs and links to canonical requirements, repeating only necessary summaries. Include machine-readable schemas and test fixtures wherever contracts require them. Specifications must have those artifacts in addition to prose wherever applicable. `MODEL-ROUTING.md` describes the team's development process. Model choice remains open for agents that use the product.
 
-## 47. Что должно быть в implementation task
+## 47. Implementation task requirements
 
-Каждый пакет должен позволить исполнителю начать без догадок по важным решениям. Шаблон:
+Each package must give the implementer enough information to start without guessing about important decisions. Use this template.
 
 ```markdown
-# TASK-ID — название
+# TASK-ID — title
 Status: draft / ready / in_progress / review / done / blocked
-Owner: <ответственный человек>
-Requirements: <feature IDs, точные разделы утверждённых docs>
+Owner: <accountable person>
+Requirements: <feature IDs, exact sections of approved docs>
 Dependencies: <task IDs, versioned contracts>
-Objective: <результат>
-Scope: <разрешённые модули, файлы и операции>
-Non-goals: <что не трогать>
-Target files: <точные пути после проверки структуры репозитория>
+Objective: <outcome>
+Scope: <allowed modules, files, and operations>
+Non-goals: <what to leave outside the scope>
+Target files: <exact paths after verifying the repository structure>
 Inputs / outputs: <schemas, invariants, interfaces>
-References: <официальные docs, OSS repo + commit + paths + license>
-Implementation plan: <порядок, где и что реализовать, адаптация>
+References: <official docs, OSS repo + commit + paths + license>
+Implementation plan: <sequence, where and what to implement, adaptation>
 Edge cases: <concurrency, errors, offline, permissions, limits>
-Tests: <точные test cases, команды по реальному стеку>
-Acceptance: <наблюдаемые pass/fail критерии>
-Review: <что проверить независимо>
-Evidence: <коммиты, результаты проверок, известные ограничения>
-Open questions: <blockers, не решать молча>
+Tests: <exact test cases, commands for the actual stack>
+Acceptance: <observable pass/fail criteria>
+Review: <what to verify independently>
+Evidence: <commits, verification results, known limitations>
+Open questions: <blockers that require an explicit decision>
 ```
 
-`ready` только если нужные контракты approved, зависимости готовы или явным образом доступны через утверждённый mock/stub для разработки, scope определён, источники проверены, acceptance и тесты сформулированы. Mock допустим в тестах, но не считается production integration. Не требовать точных target files до утверждения структуры репозитория: вместо выдуманных путей сначала исследовать код/контракты.
+A package is `ready` only when the necessary contracts are approved, dependencies are ready or explicitly available through an approved development mock or stub, scope is defined, sources are verified, and acceptance criteria and tests are specified. Mocks are allowed in tests. Production integration requires separate evidence. Research the code and contracts and confirm the repository structure before requiring exact target paths.
 
-## 48. Как брать код и идеи из существующих проектов
+## 48. Reusing code and ideas from existing projects
 
-Переиспользование — способ ускорить работу, но не копировать случайный код из чужого репозитория. Для каждого reference implementation фиксировать:
+Reuse can accelerate work. Evaluate each reference implementation before adopting code from another repository. Record these details for each one.
 
-| Поле | Требование |
+| Field | Requirement |
 |---|---|
-| Source | Официальный repo/docs URL, конкретный commit/tag/version, дата проверки |
-| Location | Точный путь, символ/функция/модуль, относящийся к задаче |
-| Evidence | Что действительно реализовано, тест/документация, ограничения |
-| License | Проверенная лицензия конкретного кода, notices, совместимость с лицензией Workspace |
-| Reuse type | Dependency / прямое переиспользование при разрешении / адаптация идеи / только reference |
-| Adaptation | Что переносим, что не переносим, почему подходит нашему контракту |
-| Security | Trust model, vulnerabilities, dependencies и ограничения |
-| Validation | Как воспроизвести поведение и проверить у нас |
+| Source | Official repository or documentation URL, specific commit, tag, or version, and date checked |
+| Location | Exact path and symbol, function, or module relevant to the task |
+| Evidence | What is actually implemented, supporting test or documentation, and limitations |
+| License | Verified license for the specific code, notices, and compatibility with the Workspace license |
+| Reuse type | Dependency, permitted direct reuse, adaptation of an idea, or reference only |
+| Adaptation | What to carry over, what to leave out, and why it fits our contract |
+| Security | Trust model, vulnerabilities, dependencies, and limitations |
+| Validation | How to reproduce the behavior and verify it in Workspace |
 
-Не утверждать лицензию только по названию репозитория; проверять файлы LICENSE/NOTICE и условия конкретных компонентов. Не копировать закрытый код или обходить лицензионные ограничения. При неопределённости лицензии — не переносить код до решения владельца; можно исследовать публично описанные идеи без выдачи их за готовую реализацию. Не устанавливать dependency только потому, что она популярна; оценить maintenance/security, license и минимальность. Точный список OSS-проектов, URL/commits, кодовые пути и лицензии — отдельное исследование, не выдумываются в этом концепте.
+Verify `LICENSE` and `NOTICE` files and component-specific terms before making license claims. The repository name alone is insufficient evidence. Keep closed-source code out of the project and comply with all license restrictions. If licensing is unclear, wait for the owner's decision before carrying over code. Publicly described ideas may be studied and must be identified as ideas. Evaluate maintenance, security, licensing, and whether the dependency is the minimum needed. The exact OSS projects, URLs, commits, code paths, and licenses require their own research.
 
-## 49. Жёсткие правила против выдумок при разработке
+## 49. Mandatory rules for evidence and implementation
 
-Это обязательные требования к `AGENTS.md` и engineering workflow. Их нарушение — причина не принимать PR.
+These requirements govern `AGENTS.md` and the engineering workflow. Any violation is grounds to reject a PR.
 
-1. **Read before write.** Прочитать релевантные approved docs, ADR, task spec, реальный repository tree и существующие interfaces/tests. Не придумывать структуру файлов, символы, endpoints, команды, версии библиотек или возможности провайдера.
-2. **Evidence before claim.** Любое утверждение о внешнем API, SDK, quota, auth, lifecycle, licence или версии подкрепить первичным источником и при необходимости воспроизводимой проверкой. Не ссылаться на придуманные URLs/commits/методы. Если доступа нет — `UNVERIFIED/BLOCKED`, а не уверенная догадка.
-3. **Fact vs proposal.** Разделять подтверждённый факт, выбранное решение, предложение, пример, допущение и TBD. Не превращать пример YAML или мок в нормативную схему либо реальную интеграцию.
-4. **No silent design changes.** При противоречии контрактов, отсутствующей зависимости, небезопасном требовании или реальном blocker — оформить issue/ADR с вариантами и impact, дождаться решения для затронутой работы. Независимые задачи можно продолжать. Не добавлять новые feature/abstraction/stack без scope.
-5. **No fake implementation.** Запрещены hardcoded demo values в production flow, пустые заглушки с successful response, фиктивные telemetry, synthetic events как реальные, UI-only permissions и мнимые health checks. Не подавлять ошибки, чтобы тест стал зелёным.
-6. **No fake tests.** Не писать «tests passed», «CI green», «build works», «verified», если команда реально не выполнялась либо результат не наблюдался. Указать команду, окружение, exit status, relevant log/CI run или артефакт. Если тест не запускался — `NOT_RUN` с причиной. Не подменять integration test mock-тестом без маркировки.
-7. **No fake actions.** Не утверждать, что commit/push/PR/deploy/migration выполнены, если нет подтверждения. Не придумывать проверенные результаты review, coverage, benchmarks, security guarantees, completion percentages.
-8. **Minimal scope.** Менять только заявленные файлы/модули и необходимые согласованные зависимости. Не переписывать чужой код ради стиля, не удалять тесты/защиты, не менять контракты тайно, не мержить/деплоить без разрешения.
-9. **Check the edges.** Каждая реализация проверяет ошибки, concurrent requests, permission boundaries, restart/offline, stale data, retry/idempotency и unknown outcomes по применимости; отсутствие поддержки отражать честно.
-10. **Source provenance.** Указывать, откуда взят фрагмент/идея, версию, лицензию и адаптацию. Не заявлять, что чужой код идентичен, если не сравнивался.
-11. **Review independently.** Implementer не выдаёт собственный пересказ за независимую проверку. Reviewer проверяет diff, requirements, tests и реальные результаты. Visual QA проверяет фактический UI, а не только описание.
-12. **Report unfinished work.** Итог задачи: что сделано, какие файлы реально изменены, какие проверки реально выполнены, blockers/known limitations, что не сделано. Никаких скрытых TODO и ложного done.
-13. **Use safe operations.** Не передавать secrets в логи или чат, не читать чужие credentials, не обходить ACL/lease/quotas, не делать destructive Git/DB операции без полномочий.
-14. **Update contracts deliberately.** Изменение approved contract требует ADR/change request, impact analysis, согласования владельцев, обновления схем/тестов/документации и migration/compatibility при необходимости. Не менять только один файл, оставляя старые противоречащие требования.
-15. **Verify real compatibility.** Прежде чем добавить клиента в поддерживаемую матрицу, протестировать конкретную версию/режим и заявленные capabilities. Отсутствующий capability обозначать unsupported; недоступные сведения — unknown. Не обещать «работает со всеми» на основании одного MCP вызова.
+1. **Read before write.** Read the relevant approved docs, ADRs, task spec, actual repository tree, and existing interfaces and tests. Verify file structure, symbols, endpoints, commands, library versions, and provider capabilities before using them.
+2. **Evidence before claim.** Support every claim about an external API, SDK, quota, auth, lifecycle, license, or version with a primary source and, where necessary, a reproducible check. Verify URLs, commits, and methods before citing them. If access is unavailable, mark the claim `UNVERIFIED/BLOCKED`.
+3. **Fact vs proposal.** Distinguish a confirmed fact, selected decision, proposal, example, assumption, and TBD. Keep examples such as YAML and mocks separate from normative schemas and real integrations.
+4. **No silent design changes.** If contracts conflict, a dependency is missing, a requirement is unsafe, or there is another blocker, file an issue or ADR with options and impact. Wait for a decision before continuing affected work. Independent work can proceed. Adding features, abstractions, or stack components requires scope authorization.
+5. **No fake implementation.** Production flows must exclude hardcoded demo values, empty stubs with successful responses, fabricated telemetry, synthetic events presented as real, UI-only permissions, and simulated health checks. Do not suppress errors to make tests pass.
+6. **No fake tests.** Report “tests passed,” “CI green,” “build works,” or “verified” only after running the command and observing the result. Include the command, environment, exit status, and relevant log, CI run, or artifact. Mark skipped tests `NOT_RUN` with a reason. Label mock tests explicitly when they substitute for integration tests.
+7. **No fake actions.** Report commits, pushes, PRs, deployments, and migrations only when confirmed. Substantiate reviews, coverage, benchmarks, security guarantees, and completion percentages with evidence.
+8. **Minimal scope.** Change only declared files and modules and necessary approved dependencies. Preserve existing code when the only reason to rewrite it is style. Keep tests and safeguards in place, make contract changes explicit, and obtain authorization for merges and deployments.
+9. **Check the edges.** Each implementation verifies errors, concurrent requests, permission boundaries, restart and offline cases, stale data, retry and idempotency, and unknown outcomes where applicable. Report unsupported behavior accurately.
+10. **Source provenance.** Record the origin of the fragment or idea, its version and license, and how it was adapted. Compare the external code before claiming it is identical.
+11. **Review independently.** Independent review requires a Reviewer to inspect the diff, requirements, tests, and observed results. The Implementer's account alone is insufficient. Visual QA checks the actual UI as well as its requirements.
+12. **Report unfinished work.** Record what was done, which files actually changed, what was actually checked, blockers and known limitations, and work still pending. Surface outstanding TODOs and report completion accurately.
+13. **Use safe operations.** Keep secrets out of logs and chat, access only authorized credentials, respect ACLs, leases, and quotas, and require authorization for destructive Git or database operations.
+14. **Update contracts deliberately.** Changing an approved contract requires an ADR or change request, impact analysis, approval from the owners, updates to schemas, tests, and documentation, and migration and compatibility work if applicable. Update all affected files so contradictory requirements do not remain in force.
+15. **Verify real compatibility.** Before adding a client to the support matrix, test the specific version and mode and the claimed capabilities. Mark missing capabilities as unsupported and unavailable information as unknown. A single MCP call is insufficient evidence of universal compatibility.
 
-Рекомендуемый отчёт о задаче:
+Recommended task report format follows.
 
 ```text
 Requirement/task IDs:
@@ -901,110 +899,110 @@ Contract changes (approved only):
 Review / next action:
 ```
 
-## 50. План реализации по зависимостям
+## 50. Dependency-ordered implementation plan
 
-Этапы — рекомендуемый порядок поставки вертикальных срезов, не срок и не обещание готовности. Конкретную декомпозицию, параллелизм, модели и исполнителей определит `IMPLEMENTATION-ROADMAP.md` после утверждения стека. Каждая стадия включает тесты, безопасность, ошибки, документацию и integration checkpoints, а не откладывает это на финал.
+The stages provide delivery sequencing guidance for vertical slices without setting dates or making promises about readiness. `IMPLEMENTATION-ROADMAP.md` will define the exact decomposition, concurrency, models, and implementers after stack approval. Each stage includes tests, security, error handling, documentation, and integration checkpoints.
 
-| Stage | Результат / exit condition |
+| Stage | Outcome / exit condition |
 |---|---|
-| 0. Research & contracts | Стек, repo structure, core ADR, threat model, state/API/event contracts, proof-of-concept критичных интеграций, OSS evidence |
+| 0. Research & contracts | Stack, repository structure, core ADRs, threat model, state, API and event contracts, proof of concept for critical integrations, OSS evidence |
 | 1. Foundation | Repo, build, CI, configuration, storage/migrations, health, tests, auth baseline |
 | 2. Workspace & identity | Membership, project isolation, agent/session registry, scopes, lineage, permissions |
-| 3. Integration vertical slice | API/MCP/CLI, capability negotiation, минимум два независимых реальных клиента, registration-to-result smoke test |
+| 3. Integration vertical slice | API/MCP/CLI, capability negotiation, at least two independent real clients, registration-to-result smoke test |
 | 4. Task coordination | Task state machine, dependencies, atomic claims, Scheduler, resource ownership, locks |
 | 5. Reliability & events | Durable events, inbox, retries/idempotency, leases/fencing, checkpoints/recovery, failure tests |
-| 6. Knowledge & artifacts | Notes/decisions/specs и остальные заявленные types, storage/versioning, search/context, secure recovery packages |
-| 7. Usage & quotas | Pools, observations, freshness, tested provider adapter, budget/alerts/scheduler inputs |
-| 8. Git & reviews | Repo links, versioned review, provenance, safe integration/handoff |
-| 9. Human UI | Реальные end-to-end workflows, usage, conflicts, recovery, audit, all error/offline states |
-| 10. Dogfooding & integration | Два человека и разные harness работают в общем workspace; выявлены и закрыты критические issues |
+| 6. Knowledge & artifacts | Notes, decisions, specs, and all other declared types, storage and versioning, search and context, secure recovery packages |
+| 7. Usage & quotas | Pools, observations, freshness, tested provider adapter, budgets, alerts, Scheduler inputs |
+| 8. Git & reviews | Repo links, versioned review, provenance, safe integration and handoff |
+| 9. Human UI | Real end-to-end workflows, usage, conflicts, recovery, audit, and all error and offline states |
+| 10. Dogfooding & integration | Two people and different harnesses work in a shared workspace, with critical issues identified and resolved |
 | 11. Production validation | E2E, load/soak, security, migration, failure injection, backup/restore, operational runbooks, release gate |
 | 12. Release | Reproducible deployment, verified docs, compatibility matrix, limitations, rollback |
-| Later / optional | Дополнительные adapters/SDKs, lifecycle management, Agent Blame UI, project orchestrator, marketplace, semantic maintenance, analytics |
+| Later / optional | Additional adapters and SDKs, lifecycle management, Agent Blame UI, project orchestrator, marketplace, semantic maintenance, analytics |
 
-UI можно разрабатывать параллельно после согласованных contracts, не дожидаясь Stage 9; fixture-based UI тесты не заменяют интеграцию. Lease/atomic claim и authorization design должны быть готовы до выпуска соответствующих задач, даже если recovery UX появляется позже. Quota proof-of-concept следует сделать на Stage 0, чтобы не обнаружить недоступный источник в конце. Нельзя начать реализацию Stage 3 без минимального task contract для vertical slice: это может быть заранее утверждённая часть Stage 4, а не временная альтернативная архитектура.
+UI development can run in parallel after contract approval and before Stage 9. Fixture-based UI tests still require integration coverage. Lease and atomic claim design and authorization design must be ready before the corresponding tasks ship, even if recovery UX arrives later. Run the quota proof of concept in Stage 0 to find out early whether the source is available. Before implementing Stage 3, approve the minimum task contract needed for the vertical slice. It can come from approving part of Stage 4 early and must use the planned architecture.
 
 ---
 
-# X. Non-goals, открытые решения и критерии успеха
+# X. Non-goals, open decisions, and success criteria
 
-## 51. Чего не должно быть в продукте
+## 51. Product non-goals
 
-- Собственная LLM, обязательный model provider, принудительное использование Nexora, новая IDE или собственная VCS.
-- Полноценная замена GitHub, Linear/Jira, Notion, Slack; делать только функции, нужные для координации работы.
-- Новый proprietary agent-to-agent protocol ради самого протокола, когда достаточно существующих стандартов и доменного API. Не запрещается собственная схема доменных команд/events поверх стандартных transports.
-- Обязательный global AI orchestrator, автоматические LLM-вызовы на каждое действие, зависимость core от внешнего AI-сервиса.
-- Всеобщий доступ всех агентов, fake enforcement, eternal ownership, невалидируемые claims, отсутствие истории и защиты от устаревших записей.
-- Полный workspace context в каждой сессии, обязательная публикация приватных scratchpads, автоматическое утверждение гипотез, бесконтрольная рассылка событий и удаление истории.
-- Фиктивные usage numbers, ложное суммирование quota pools, хранение подписочных credentials в общем usage store, bypass лимитов, неразрешённый paid overage.
-- Неподтверждённые promises: автоматический запуск/kill любого harness, восстановление несохранённого кода, exactly-once любых внешних действий, отсутствие всех конфликтов и абсолютная совместимость с закрытыми клиентами.
-- 100 искусственных типов агентов, автономная экономика, избыточная graph/AI магия, distributed infrastructure без проверенной потребности.
-- Production mocks, заглушки с ложным успехом, придуманные тесты, API, метрики, сроки, лицензии и ссылки.
-- Дублирующаяся доменная логика в адаптерах/UI, несовместимые документы и изменения approved contracts без согласования.
+- An in-house LLM, a mandatory model provider, mandatory use of Nexora, a new IDE, or an in-house VCS.
+- A full replacement for GitHub, Linear/Jira, Notion, or Slack. Implement only functions needed for coordinating work.
+- A new proprietary agent-to-agent protocol when existing standards and the domain API suffice. Domain command and event schemas may use standard transports.
+- A mandatory global AI orchestrator, automatic LLM calls for every action, or a core dependency on an external AI service.
+- Unrestricted access for all agents, fake enforcement, permanent ownership, claims that cannot be validated, missing history, or missing safeguards against stale writes.
+- Full workspace context in every session, mandatory publication of private scratchpads, automatic approval of hypotheses, unchecked event broadcasting, or deletion of history.
+- Fabricated usage numbers, false aggregation of quota pools, storage of subscription credentials in a shared usage store, bypassing limits, or unauthorized paid overage.
+- Unverified promises of automatic launch or termination of any harness, recovery of unsaved code, exactly-once execution of every external action, elimination of all conflicts, or universal compatibility with closed clients.
+- One hundred artificial agent types, an autonomous economy, excessive graph or AI complexity, or distributed infrastructure without a demonstrated need.
+- Production mocks, stubs that falsely report success, and invented tests, APIs, metrics, timelines, licenses, or links.
+- Duplicate domain logic in adapters or the UI, incompatible documents, or unapproved changes to approved contracts.
 
-## 52. Открытые решения, которые нельзя угадывать
+## 52. Open decisions requiring explicit approval
 
-До реализации соответствующего пакета утвердить:
+Approve these details before implementing the corresponding package.
 
-| ID | Вопрос | Evidence / deliverable |
+| ID | Question | Evidence / deliverable |
 |---|---|---|
-| TBD-01 | Языки, frontend/backend, framework, версии, package manager | TECH-STACK ADR и runnable spike |
-| TBD-02 | DB/transactions/migrations, artifact storage, durable event mechanism | Concurrency/restart/restore spike, storage ADR |
-| TBD-03 | Deployment: local/self-hosted/hosted, ОС и topology | Threat model, install/runbook, capacity needs |
-| TBD-04 | Identity/auth flows, role matrix, token lifecycle | PERMISSIONS + auth test plan |
-| TBD-05 | Точные API/MCP tools/CLI commands/SDK contracts | Versioned schemas + compatibility tests |
-| TBD-06 | Provider-specific adapter sources, usage windows, reset semantics | Official docs + verified sample/test + matrix |
-| TBD-07 | Runner, lifecycle и scope enforcement | Verified capability tests per harness/OS |
-| TBD-08 | Lease/heartbeat/checkpoint settings, retries, event retention | Failure tests + SLO/RPO rationale |
-| TBD-09 | Resource path semantics, worktree, Git host integration | Conflict cases and Git proof-of-concept |
-| TBD-10 | Quota thresholds, budgets, mapping, scheduler defaults | USAGE spec, privacy policy, deterministic tests |
-| TBD-11 | Knowledge approval/versioning/context budget | Domain contract, ACL and stale-data tests |
-| TBD-12 | UI form factor, design system, layout, realtime | UI/UX spec + representative flows |
+| TBD-01 | Frameworks, specific Rust crates and frontend libraries, exact toolchain versions, and package managers for the approved Rust Hub backend, CLI, MCP server, and Local Runner and React and TypeScript web SPA. The Rust baseline includes native binaries for Windows, Linux, and macOS and a Hub server binary or container (DEC-006) | TECH-STACK ADR and runnable spike |
+| TBD-02 | Transaction and DDL design, migrations, artifact layout, outbox schema and retention, and dead-letter handling within the approved PostgreSQL, transactional outbox, `LISTEN/NOTIFY`, and content-addressed local filesystem baseline (DEC-007) | Concurrency, restart, and restore spike, storage ADR |
+| TBD-03 | Detailed host OS and topology, installation and runtime configuration, TLS and reverse proxy configuration, and environment separation for the approved self-hosted Team Hub on a VPS or in the team's Tailscale network with local clients and optional Local Runner (DEC-001, DEC-005) | Threat model, install and runbook, capacity needs |
+| TBD-04 | Role and permission matrix, exact auth stack and settings, token lifecycle settings, cookie and CSRF policy, and rate limits for the approved human session and scoped API token flows (DEC-008) | PERMISSIONS and auth test plan |
+| TBD-05 | Exact REST endpoints, wire schemas, error and event envelopes, MCP tools, CLI commands, and SDK contracts for the approved REST JSON/OpenAPI, SSE, local stdio MCP, and HTTP MCP baseline (DEC-010) | Versioned schemas and compatibility tests |
+| TBD-06 | Provider-specific adapter sources, usage windows, reset semantics | Official docs, verified sample or test, and matrix |
+| TBD-07 | Runner, lifecycle, and scope enforcement | Verified capability tests for each harness and OS |
+| TBD-08 | Lease, heartbeat, and checkpoint settings, retries, event retention | Failure tests and SLO/RPO rationale |
+| TBD-09 | Resource path semantics, worktree, Git host integration | Conflict cases and Git proof of concept |
+| TBD-10 | Quota thresholds, budgets, mapping, Scheduler defaults | Usage spec, privacy policy, deterministic tests |
+| TBD-11 | Knowledge approval, versioning, and context budget | Domain contract, ACL and stale-data tests |
+| TBD-12 | Design system, information architecture, layout, and realtime UX behavior for the approved web SPA (DEC-004, DEC-006) | UI/UX spec and representative flows |
 | TBD-13 | OSS references, dependencies, project license | Pinned evidence, license review |
 | TBD-14 | SLO, capacity, RPO/RTO, retention and privacy policies | Measured baseline, release targets |
 | TBD-15 | Public release scope of optional features and SDK languages | Approved release scope, actual integration status |
 
-Этот список — не разрешение оставлять фундаментальные вопросы нерешёнными до релиза. Это запрет выдавать их за уже принятые решения. У каждого TBD должен быть owner и зависимые задачи. Approved ADR закрывает TBD с evidence и датой, не требует переписывать исторические примеры.
+Resolve fundamental questions before release and treat open items as pending decisions until approval. Assign an owner and identify dependent tasks for each TBD. Close a TBD with an approved ADR that records its evidence and date. Historical examples can remain as recorded.
 
-## 53. Критерии успеха продукта
+## 53. Product success criteria
 
-Успешный сценарий: команда из нескольких людей работает над существующим репозиторием с независимыми агентами разных harness. Они подключаются через общий интерфейс, получают готовые задачи и минимальный актуальный контекст, избегают дублирующего claim и обнаруживают пересечение ресурсов. Субагенты оставляют долговечные результаты. При потере соединения или подтверждённом исчерпании квоты задача сохраняется, другой уполномоченный исполнитель безопасно продолжает её при наличии recovery data. Человек видит состояние, причины решений, quota pools, конфликты, evidence и историю, может вмешаться. Всё это работает без обязательного LLM-оркестратора.
+In a successful scenario, several people work on an existing repository with independent agents from different harnesses. They connect through a shared interface, receive ready tasks and the minimum current context, avoid duplicate claims, and detect overlapping resources. Subagents leave durable results. If the connection fails or quota exhaustion is confirmed, the task persists. Another authorized worker can safely resume it when recovery data is available. People can inspect status, decision rationale, quota pools, conflicts, evidence, and history, and can intervene. These workflows operate without a mandatory LLM orchestrator.
 
-Основные преимущества (целевые свойства, не заявление об уже реализованном продукте): multi-human, multi-agent, multi-harness, vendor neutrality, durable shared state, failure recovery, task graph, context routing, decision provenance, agent lineage, resource ownership, audit trail, quota-aware coordination, human control.
+The target properties are multi-human, multi-agent, and multi-harness operation, vendor neutrality, durable shared state, failure recovery, a task graph, context routing, decision provenance, agent lineage, resource ownership, an audit trail, quota-aware coordination, and human control.
 
-Проверять реальную ценность dogfooding и измеряемыми сценариями: время на передачу работы, дублированные claims, обнаруженные конфликты, полнота восстановления, объём контекста, ручные вмешательства, состояние квот и время простоя. Не публиковать маркетинговые проценты ускорения до сравнительного измерения по описанной методике.
+Evaluate actual value through dogfooding and measurable scenarios. Measure time spent handing off work, duplicate claims, detected conflicts, recovery completeness, context size, manual interventions, quota status, and downtime. Marketing claims about percentage speedups require comparative measurements using a documented method.
 
-## 54. Карта соответствия исходному концепту
+## 54. Traceability to the original concept
 
-Для проверки, что ни одна из 40 исходных секций не потеряна:
+The table traces all 40 original sections to Revision 2.
 
-| Исходные разделы | Где сохранены в редакции 2 |
+| Original sections | Where retained in Revision 2 |
 |---|---|
-| 1–3: идея, модель, структура | §§1–4, 9 |
-| 4–5: агенты, субагенты, registry | §§5–11 |
+| 1–3: idea, model, structure | §§1–4, 9 |
+| 4–5: agents, subagents, Registry | §§5–11 |
 | 6: Task Graph | §§12–14 |
 | 7: structured communication | §16 |
-| 8–9: notes и knowledge types | §§18, 20 |
-| 10: files/folders | §19 |
-| 11: context и память | §20 |
-| 12: mentions/subscriptions | §17 |
+| 8–9: notes and knowledge types | §§18, 20 |
+| 10: files and folders | §19 |
+| 11: context and memory | §20 |
+| 12: mentions and subscriptions | §17 |
 | 13: resource ownership | §15 |
 | 14–15: timeline, audit, Agent Blame | §§22–23 |
 | 16–19: failure, checkpoints, leases, recovery | §§24–27 |
-| 20: heartbeats/presence | §§10, 26 |
+| 20: heartbeats and presence | §§10, 26 |
 | 21–22: event bus, idempotency | §§28–29 |
 | 23–29: hybrid orchestration, Hub, direct workers | §§4, 14, 36, 41 |
 | 30: dynamic marketplace | §36 |
 | 31: human controls | §38 |
 | 32: permissions | §§6, 9, 39–40 |
 | 33: Git integration | §§22–23 |
-| 34–35: MVP и exclusions | §§44, 50–51; заменён production-first scope по новому требованию |
-| 36: возможные клиенты | §§5–8 |
+| 34–35: MVP and exclusions | §§44, 50–51 (the new requirement replaces the MVP with production-first scope) |
+| 36: potential clients | §§5–8 |
 | 37–40: moat, positioning, architecture, formula | §§1–4, 53, 55 |
-| Новые требования: quota management | §§30–35 |
-| Новые требования: разработка вдвоём, документация и запрет выдумок | §§45–50, 52 |
+| New requirements: quota management | §§30–35 |
+| New requirements: two-person development, documentation, and rules against fabrication | §§45–50, 52 |
 
-## 55. Итоговая формула
+## 55. Final formula
 
 ```text
 Deterministic Hub / durable shared state
@@ -1021,4 +1019,4 @@ Deterministic Hub / durable shared state
 = Agent Workspace / Multi-Agent Coordination OS
 ```
 
-LLMs — workers, planners, reviewers или optional assistants. Hub — система, координирующая работу и сохраняющая состояние. Git — источник истины для кода. Внешний провайдер — источник истины для своей квоты. Человек — владелец и контролирующий субъект. Никакой агент, адаптер, маркетинговое обещание или пример в документации не может отменить эти границы.
+LLMs act as workers, planners, reviewers, or optional assistants. The Hub coordinates work and preserves state. Git is the source of truth for code. The external provider is the source of truth for its quota. The human is the owner and controlling principal. Agents, adapters, marketing claims, and documentation examples cannot override these boundaries.
