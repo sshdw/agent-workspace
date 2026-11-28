@@ -53,7 +53,7 @@ The concept controls normative scope and scenario text. These rows identify a pr
 | 40 | Threat model and untrusted content | [Authorization and threat boundaries](../05-reliability-security/THREAT-MODEL.md) |
 | 41 | Hub and module boundaries | [Module ownership](../02-architecture/MODULE-BOUNDARIES.md) |
 | 42 | API, persistence, and networking contracts | [Wire contract](../03-contracts/API-SPEC.md) |
-| 43 | Deployment, observability, backups, and operations | [Operations and restoration](../05-reliability-security/BACKUP-RESTORE.md) |
+| 43 | Deployment, observability, backups, and operations | [Operations baseline](../08-operations/DEPLOYMENT.md) (see also [backup/restore](../05-reliability-security/BACKUP-RESTORE.md), [observability](../08-operations/OBSERVABILITY.md), [SLO](../08-operations/SLO-CAPACITY.md), [runbooks](../08-operations/RUNBOOKS.md), [release checklist](../08-operations/RELEASE-CHECKLIST.md), [incident response](../08-operations/INCIDENT-RESPONSE.md)) |
 | 44 | Production-ready definition of done and release gates | [First-release scope and all E2E gates](../01-product/RELEASE-SCOPE.md) |
 | 45 | Roles and order of work | [Handoff, documentation and delivery rules](../00-governance/DOC-INDEX.md) |
 | 46 | Documentation structure before implementation | [Handoff, documentation and delivery rules](../00-governance/DOC-INDEX.md) |

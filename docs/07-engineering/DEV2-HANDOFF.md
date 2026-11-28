@@ -1,0 +1,35 @@
+# Developer #2 handoff
+
+- Status: Stage 0 implementation handoff candidate
+- Owner: Product owner
+- Revision: 2
+- Date: 2026-11-28
+- Entry points: [Concept §§45–50](../../AGENT-WORKSPACE-CONCEPT.md), [AGENTS.md](../../AGENTS.md), [task registry](TASK-REGISTRY.md)
+
+Begin with the [canonical concept](../../AGENT-WORKSPACE-CONCEPT.md), [release scope](../01-product/RELEASE-SCOPE.md), [decision log](../../DECISION-LOG.md), [contract index](../00-governance/DOC-INDEX.md) and [module boundaries](../02-architecture/MODULE-BOUNDARIES.md). Confirm the exact accepted Stage 0 revision and package status before creating product code. The proposed first package is [TASK-01-FOUNDATION](tasks/TASK-01-FOUNDATION.md). The roadmap controls order and the early canonical Stage 3 task slice. [Implementation roadmap](IMPLEMENTATION-ROADMAP.md)
+
+## Evidence already available
+
+- Wave 1 supplied pinned [reference implementations](../04-integrations/REFERENCE-IMPLEMENTATIONS.md), the [approved stack](../02-architecture/ADR/ADR-0001-TECH-STACK.md), and isolated Rust, frontend, and provider evidence. Detailed versions and test limits are in the [stack evidence](../02-architecture/TECH-STACK.md).
+- The independently reviewed Wave 2 contract candidate passed its [Ubuntu PostgreSQL and document run](https://github.com/sshdw/agent-workspace/actions/runs/46159733108) on commit `1a5719abe4c6532f9e6342e87b65ee56121450c5`. This validates the tested schema constraints and documents. Product concurrency, recovery, auth and runtime acceptance remain pending.
+- The [Git primitive PoC](../../verification/git-worktree/README.md) verifies exact worktree identity, same-branch independent checkouts and portable patch application on the recorded environment. Product overlap policy and host connector evidence remain pending.
+- Codex remains a pilot MCP client. Live use of its experimental App Server established a verification result only. Production provider selection requires supported and observed source evidence for the promised windows. Keep OQ-007 open and implement honest unknown behavior. Antigravity CLI and Claude Code telemetry probes remain **`NOT_RUN`** until the owner executes them. [Provider evidence](../04-integrations/PROVIDER-COMPATIBILITY.md) · [Release checklist](../08-operations/RELEASE-CHECKLIST.md) · [TASK-07](tasks/TASK-07-USAGE.md) · [TASK-12](tasks/TASK-12-RELEASE.md)
+- Stage 0 operations baseline lives in [deployment](../08-operations/DEPLOYMENT.md), [observability](../08-operations/OBSERVABILITY.md), [SLO/capacity](../08-operations/SLO-CAPACITY.md), [runbooks](../08-operations/RUNBOOKS.md), [incident response](../08-operations/INCIDENT-RESPONSE.md). Product install and drill evidence is still `NOT_RUN`.
+- All twelve implementation packages are drafted under [tasks/](tasks/). Follow [TASK-REGISTRY.md](TASK-REGISTRY.md) for prerequisites; TASK-02 is the first package after Stage 0 owner approval and TASK-01 readiness.
+
+## Division of work
+
+Developer #1 guards the Stage 0 baseline, integration evidence, operations, review and acceptance. Developer #2 can author foundation and identity implementation slices after ownership is assigned and package prerequisites are satisfied. Start parallel work only on the independent lanes the roadmap identifies. Use separate branches or worktrees and explicit ownership. Do not let one person or agent independently approve its own changes.
+
+Start each pull request by checking task scope, package contract and actual file tree. Run the relevant exact commands and store non-secret evidence. Share a reproducible evidence summary via the pull request and the durable documentation when it changes a claim. The test strategy distinguishes current contracts, isolated PoCs and pending runtime acceptance. [Test strategy](TEST-STRATEGY.md) · [Review gates](REVIEW-GATES.md)
+
+## Highest-risk handoff points
+
+- Central authorization is checked at every mutation and protected transport handoff. Revoke under the appropriate authority and workspace fences.
+- Compare live lease generation, exact worker and revision before protected writes. Retained hold expiry cannot be extended.
+- Publish no external outcome until the responsible source verifies it. Unknown operations, quarantined resources and incomplete recovery have explicit states.
+- Preserve distinction between advisory coordination and tested process or filesystem enforcement.
+- Keep local provider secrets outside Hub and preserve the full v1.0 scope and 25 release scenarios.
+- Product readiness needs actual deployment, two-harness use, supported quota evidence, and a measured isolated restore. Advance only the gates with recorded evidence.
+
+[Permissions](../05-reliability-security/PERMISSIONS.md) · [Concurrency](../05-reliability-security/CONCURRENCY-SPEC.md) · [Release scope](../01-product/RELEASE-SCOPE.md) · [Pending E2E manifest](../../tests/pending/cases.json)

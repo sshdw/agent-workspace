@@ -1,0 +1,334 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workspace MCP v1 tool inputs",
+  "$defs": {
+    "aw.agents.children": {
+      "type": "object",
+      "description": "List accessible direct child agents",
+      "x-aw-operation-id": "listChildAgents",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}}, "additionalProperties": false}},
+      "required": ["workspace_id", "agent_id"],
+      "additionalProperties": false
+    },
+    "aw.agents.register": {
+      "type": "object",
+      "description": "Register a durable agent under approved scope",
+      "x-aw-operation-id": "registerAgent",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/AgentRegister"}},
+      "required": ["workspace_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.agents.register_child": {
+      "type": "object",
+      "description": "Register a child under bounded delegation without returning its credential to the parent",
+      "x-aw-operation-id": "registerChildAgent",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/AgentRegister"}},
+      "required": ["workspace_id", "agent_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.artifacts.create_upload": {
+      "type": "object",
+      "description": "Declare private staging with expected digest and byte length",
+      "x-aw-operation-id": "createArtifactUpload",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/UploadCreate"}},
+      "required": ["workspace_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.artifacts.get_version": {
+      "type": "object",
+      "description": "Get safe metadata for one authorized artifact version",
+      "x-aw-operation-id": "getArtifactVersion",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "artifact_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}},
+      "required": ["workspace_id", "artifact_id", "artifact_version_id"],
+      "additionalProperties": false
+    },
+    "aw.artifacts.publish": {
+      "type": "object",
+      "description": "Publish only durable verified bytes and preserve prior versions",
+      "x-aw-operation-id": "publishArtifact",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "upload_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/UploadPublish"}},
+      "required": ["workspace_id", "upload_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.capabilities.negotiate": {
+      "type": "object",
+      "description": "Select a compatible protocol and capability set for this authenticated client",
+      "x-aw-operation-id": "negotiateClient",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Negotiation"}},
+      "required": ["workspace_id", "body"],
+      "additionalProperties": false
+    },
+    "aw.events.snapshot": {
+      "type": "object",
+      "description": "Get a consistent immutable snapshot page and finally its replay cursor",
+      "x-aw-operation-id": "getEventSnapshot",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"projection": {"type": "string", "enum": ["workspace", "project", "task", "inbox"]}, "project_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "subscription_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}}, "additionalProperties": false, "required": ["projection"]}},
+      "required": ["workspace_id", "query"],
+      "additionalProperties": false
+    },
+    "aw.git.links": {
+      "type": "object",
+      "description": "List visible repository provenance and evidence status",
+      "x-aw-operation-id": "listGitLinks",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, "project_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}}, "additionalProperties": false}},
+      "required": ["workspace_id"],
+      "additionalProperties": false
+    },
+    "aw.git.report": {
+      "type": "object",
+      "description": "Report local metadata or a manual Git link as reported evidence",
+      "x-aw-operation-id": "reportGitLink",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/GitLinkInput"}},
+      "required": ["workspace_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.inbox.ack": {
+      "type": "object",
+      "description": "Acknowledge durable processing of one required event for this recipient",
+      "x-aw-operation-id": "ackInboxEvent",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "inbox_item_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/InboxAck"}},
+      "required": ["workspace_id", "inbox_item_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.inbox.delivered": {
+      "type": "object",
+      "description": "Record receipt of an addressed entry separately from reading or processing",
+      "x-aw-operation-id": "markInboxDelivered",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "inbox_item_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/InboxMark"}},
+      "required": ["workspace_id", "inbox_item_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.inbox.list": {
+      "type": "object",
+      "description": "List addressed entries for the authenticated recipient",
+      "x-aw-operation-id": "listInbox",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}}, "additionalProperties": false}},
+      "required": ["workspace_id"],
+      "additionalProperties": false
+    },
+    "aw.inbox.read": {
+      "type": "object",
+      "description": "Mark an addressed entry as read",
+      "x-aw-operation-id": "markInboxRead",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "inbox_item_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/InboxMark"}},
+      "required": ["workspace_id", "inbox_item_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.knowledge.get": {
+      "type": "object",
+      "description": "Get current accessible Knowledge version and supersession links",
+      "x-aw-operation-id": "getKnowledge",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "knowledge_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}},
+      "required": ["workspace_id", "knowledge_id"],
+      "additionalProperties": false
+    },
+    "aw.knowledge.propose": {
+      "type": "object",
+      "description": "Submit a draft for approval",
+      "x-aw-operation-id": "proposeKnowledge",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "knowledge_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/KnowledgeAction"}},
+      "required": ["workspace_id", "knowledge_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.messages.send": {
+      "type": "object",
+      "description": "Send text with structured routing and resolved accessible references",
+      "x-aw-operation-id": "sendMessage",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/MessageWrite"}},
+      "required": ["workspace_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.operations.get": {
+      "type": "object",
+      "description": "Read the current actor's safe Hub operation outcome by idempotency key",
+      "x-aw-operation-id": "getOperation",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "operation_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}},
+      "required": ["workspace_id", "operation_id"],
+      "additionalProperties": false
+    },
+    "aw.projects.list": {
+      "type": "object",
+      "description": "List accessible projects",
+      "x-aw-operation-id": "listProjects",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}}, "additionalProperties": false}},
+      "required": ["workspace_id"],
+      "additionalProperties": false
+    },
+    "aw.sessions.close": {
+      "type": "object",
+      "description": "Close the bound session and recover active work as appropriate",
+      "x-aw-operation-id": "closeAgentSession",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "session_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/RevisionReason"}},
+      "required": ["workspace_id", "agent_id", "session_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.sessions.get": {
+      "type": "object",
+      "description": "Read a session and negotiated capabilities",
+      "x-aw-operation-id": "getAgentSession",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "session_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}},
+      "required": ["workspace_id", "agent_id", "session_id"],
+      "additionalProperties": false
+    },
+    "aw.sessions.heartbeat": {
+      "type": "object",
+      "description": "Update observed presence without renewing leases",
+      "x-aw-operation-id": "heartbeatAgentSession",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "session_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/SessionHeartbeat"}},
+      "required": ["workspace_id", "agent_id", "session_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.sessions.open": {
+      "type": "object",
+      "description": "Open a session for the bound agent identity",
+      "x-aw-operation-id": "openAgentSession",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/SessionStart"}},
+      "required": ["workspace_id", "agent_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.check_context": {
+      "type": "object",
+      "description": "Validate task and context revisions for a dependent operation",
+      "x-aw-operation-id": "checkTaskContext",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/ContextCheck"}},
+      "required": ["workspace_id", "task_id", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.checkpoint": {
+      "type": "object",
+      "description": "Persist a checkpoint and verified accessible linked evidence",
+      "x-aw-operation-id": "saveTaskCheckpoint",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/CheckpointInput"}},
+      "required": ["workspace_id", "task_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.claim": {
+      "type": "object",
+      "description": "Atomically claim a new attempt with finite fenced ownership",
+      "x-aw-operation-id": "claimTask",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/ClaimInput"}},
+      "required": ["workspace_id", "task_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.complete": {
+      "type": "object",
+      "description": "Finish a current result after all applicable acceptance gates",
+      "x-aw-operation-id": "completeTask",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/TaskComplete"}},
+      "required": ["workspace_id", "task_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.context": {
+      "type": "object",
+      "description": "Read deterministic authorized task context and required resync material",
+      "x-aw-operation-id": "getTaskContext",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"byte_budget": {"type": "integer", "minimum": 1024, "maximum": 262144, "default": 65536}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}}, "additionalProperties": false}},
+      "required": ["workspace_id", "task_id"],
+      "additionalProperties": false
+    },
+    "aw.tasks.get": {
+      "type": "object",
+      "description": "Get current task and graph edges",
+      "x-aw-operation-id": "getTask",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}},
+      "required": ["workspace_id", "task_id"],
+      "additionalProperties": false
+    },
+    "aw.tasks.handoff": {
+      "type": "object",
+      "description": "Persist a checkpoint-backed handoff and end the current attempt ownership",
+      "x-aw-operation-id": "handoffTask",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Handoff"}},
+      "required": ["workspace_id", "task_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.list": {
+      "type": "object",
+      "description": "List authorized tasks and task summaries",
+      "x-aw-operation-id": "listTasks",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, "project_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "status": {"$ref": "./schemas/common.schema.json#/$defs/TaskState"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "sort": {"type": "string", "enum": ["default", "oldest"]}}, "additionalProperties": false}},
+      "required": ["workspace_id"],
+      "additionalProperties": false
+    },
+    "aw.tasks.ready": {
+      "type": "object",
+      "description": "List deterministic task readiness for this caller or authorized candidate",
+      "x-aw-operation-id": "listReadyTasks",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "query": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, "project_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}}, "additionalProperties": false}},
+      "required": ["workspace_id"],
+      "additionalProperties": false
+    },
+    "aw.tasks.recovery": {
+      "type": "object",
+      "description": "Read the current recovery package with permission-trimmed evidence",
+      "x-aw-operation-id": "getTaskRecovery",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "recovery_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}},
+      "required": ["workspace_id", "task_id", "recovery_id"],
+      "additionalProperties": false
+    },
+    "aw.tasks.release": {
+      "type": "object",
+      "description": "Relinquish execution and begin fenced recovery",
+      "x-aw-operation-id": "releaseTaskLease",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "lease_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/LeaseRelease"}},
+      "required": ["workspace_id", "task_id", "lease_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.renew": {
+      "type": "object",
+      "description": "Explicitly renew the authenticated session's current finite lease",
+      "x-aw-operation-id": "renewTaskLease",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "lease_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/LeaseRenew"}},
+      "required": ["workspace_id", "task_id", "lease_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.request_review": {
+      "type": "object",
+      "description": "Request review against the named current immutable result",
+      "x-aw-operation-id": "requestTaskReview",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/ReviewRequest"}},
+      "required": ["workspace_id", "task_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.result": {
+      "type": "object",
+      "description": "Publish a new immutable result version under current fence",
+      "x-aw-operation-id": "publishTaskResult",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/TaskResultInput"}},
+      "required": ["workspace_id", "task_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.tasks.start": {
+      "type": "object",
+      "description": "Start a claimed attempt under its current fence and context revision",
+      "x-aw-operation-id": "startTask",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "task_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/OwnedContext"}},
+      "required": ["workspace_id", "task_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.usage.agent": {
+      "type": "object",
+      "description": "Get the visible pools or explicit unknown mapping for an agent",
+      "x-aw-operation-id": "getAgentQuota",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "agent_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}},
+      "required": ["workspace_id", "agent_id"],
+      "additionalProperties": false
+    },
+    "aw.usage.report": {
+      "type": "object",
+      "description": "Ingest normalized, deduplicated source evidence without provider secrets",
+      "x-aw-operation-id": "reportQuotaObservation",
+      "properties": {"workspace_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "pool_id": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "idempotency_key": {"$ref": "../../03-contracts/schemas/common.schema.json#/$defs/Id"}, "body": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/QuotaObservationInput"}},
+      "required": ["workspace_id", "pool_id", "idempotency_key", "body"],
+      "additionalProperties": false
+    },
+    "aw.workspaces.list": {
+      "type": "object",
+      "description": "List accessible memberships and workspaces",
+      "x-aw-operation-id": "listWorkspaces",
+      "properties": {"query": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "page_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}}, "additionalProperties": false}},
+      "required": [],
+      "additionalProperties": false
+    }
+  }
+}

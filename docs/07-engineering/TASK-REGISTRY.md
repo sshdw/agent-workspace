@@ -1,0 +1,27 @@
+# Implementation task registry
+
+Status **Draft** · Owner **Engineering lead (Participant 1)** · Revision **1** · 2026-11-28  
+Requirements [Concept §§45–50](../../AGENT-WORKSPACE-CONCEPT.md#45-roles-and-order-of-work), [requirement trace](../00-governance/REQUIREMENT-TRACEABILITY.md), [roadmap](IMPLEMENTATION-ROADMAP.md).
+
+## Package readiness
+
+`draft → ready → in_progress → review → done`. Mark an affected path `blocked` with the missing evidence or decision, owner and downstream effects. Withdraw readiness when a prerequisite changes. The draft packages are implementation instructions for after Stage 0, subject to owner approval of the contracts they consume. TASK-01 is the first readiness candidate at that approval. A downstream package can enter preparation independently where its contract is approved and a reviewed fixture covers the boundary for development tests. Promote to `ready` for the declared scope only after verifying the approved contracts, ready dependencies or approved development-only substitutes, exact scoped files, traces, source provenance and observable checks. Live integrations and final product gates always require their real dependencies.
+
+The edges below are the hard merge and product execution order. All nodes inherit the Stage 0 approval prerequisite. A direct prerequisite also supplies its ancestors. Cross-cutting E2E execution dependencies are explicit in [acceptance](ACCEPTANCE-CRITERIA.md).
+
+| Package | Accountable human | Direct prerequisites | Status |
+| --- | --- | --- | --- |
+| [TASK-01-FOUNDATION](tasks/TASK-01-FOUNDATION.md) | Participant 1 | Stage 0 owner approval | Draft, first readiness candidate |
+| [TASK-02-IDENTITY](tasks/TASK-02-IDENTITY.md) | Participant 2 | TASK-01-FOUNDATION | Draft |
+| [TASK-03-GATEWAY](tasks/TASK-03-GATEWAY.md) | Participant 2 | TASK-02-IDENTITY | Draft |
+| [TASK-04-COORDINATION](tasks/TASK-04-COORDINATION.md) | Participant 1 | TASK-03-GATEWAY | Draft |
+| [TASK-05-RELIABILITY](tasks/TASK-05-RELIABILITY.md) | Participant 1 | TASK-04-COORDINATION | Draft |
+| [TASK-06-KNOWLEDGE-ARTIFACTS](tasks/TASK-06-KNOWLEDGE-ARTIFACTS.md) | Participant 2 | TASK-05-RELIABILITY | Draft |
+| [TASK-07-USAGE](tasks/TASK-07-USAGE.md) | Participant 1 | TASK-05-RELIABILITY | Draft for domain work. Verified provider slice blocked by OQ-007. |
+| [TASK-08-GIT-REVIEWS](tasks/TASK-08-GIT-REVIEWS.md) | Participant 2 | TASK-06-KNOWLEDGE-ARTIFACTS | Draft |
+| [TASK-09-HUMAN-UI](tasks/TASK-09-HUMAN-UI.md) | Participant 2 | TASK-07-USAGE, TASK-08-GIT-REVIEWS | Draft. Full product integration inherits the live Usage gate. |
+| [TASK-10-INTEGRATION](tasks/TASK-10-INTEGRATION.md) | Participant 1 | TASK-09-HUMAN-UI | Draft. Earlier dogfooding permitted by the roadmap. |
+| [TASK-11-PRODUCTION-VALIDATION](tasks/TASK-11-PRODUCTION-VALIDATION.md) | Participant 1 | TASK-10-INTEGRATION | Draft |
+| [TASK-12-RELEASE](tasks/TASK-12-RELEASE.md) | Participant 1 | TASK-11-PRODUCTION-VALIDATION | Draft; release execution blocked by OQ-007 and pending validation/authorization. |
+
+Integration consumers use the common type, wire and authorization contracts. When an implementation appears to require an unapproved choice, record it in [open questions](../00-governance/OPEN-QUESTIONS.md) and continue independent scope. [Review gates](REVIEW-GATES.md) define the evidence needed for `done`.

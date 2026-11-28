@@ -1489,6 +1489,8 @@ CREATE TABLE aw.usage_observations (
     provider_reference text,
     confidence text NOT NULL CHECK (confidence IN ('reported', 'verified', 'estimated', 'unknown')),
     availability text NOT NULL CHECK (availability IN ('available', 'near_limit', 'exhausted', 'unknown', 'unavailable_source')),
+    rate_limited boolean NOT NULL DEFAULT false,
+    attributable_increment aw.nonnegative_amount,
     used_amount aw.nonnegative_amount,
     limit_amount aw.nonnegative_amount,
     remaining_amount aw.nonnegative_amount,
@@ -1502,8 +1504,13 @@ CREATE TABLE aw.usage_observations (
     PRIMARY KEY (workspace_id, observation_id),
     UNIQUE (workspace_id, pool_id, observation_id),
     UNIQUE (workspace_id, pool_id, source_identity, source_event_key),
+    UNIQUE (workspace_id, pool_id, observation_id, source_identity, source_event_key, attributable_increment, observed_at),
     FOREIGN KEY (workspace_id, pool_id) REFERENCES aw.quota_pools (workspace_id, pool_id),
     FOREIGN KEY (workspace_id, reported_by_principal_id) REFERENCES aw.principals (workspace_id, principal_id),
+    CHECK (attributable_increment IS NULL OR (
+        confidence = 'verified' AND observed_at IS NOT NULL
+        AND source_kind IN ('official_api', 'documented_output', 'supported_adapter')
+    )),
     CHECK (fresh_until IS NULL OR observed_at IS NOT NULL),
     CHECK (fresh_until >= observed_at)
 );
@@ -1515,19 +1522,58 @@ CREATE TABLE aw.workspace_budgets (
     project_id uuid,
     pool_id uuid,
     owner_principal_id uuid NOT NULL,
-    metric text NOT NULL,
-    unit text NOT NULL,
-    window_kind text NOT NULL,
-    budget_limit aw.nonnegative_amount NOT NULL,
     revision aw.positive_revision NOT NULL DEFAULT 1,
-    effective_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL,
     retired_at timestamptz,
     PRIMARY KEY (workspace_id, budget_id),
     FOREIGN KEY (workspace_id, project_id) REFERENCES aw.projects (workspace_id, project_id),
     FOREIGN KEY (workspace_id, pool_id) REFERENCES aw.quota_pools (workspace_id, pool_id),
     FOREIGN KEY (workspace_id, owner_principal_id) REFERENCES aw.principals (workspace_id, principal_id),
-    CHECK (retired_at >= effective_at)
+    CHECK (retired_at >= created_at)
 );
+
+CREATE TABLE aw.workspace_budget_revisions (
+    workspace_id uuid NOT NULL,
+    budget_id uuid NOT NULL,
+    revision aw.positive_revision NOT NULL,
+    name text NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 200),
+    metric text NOT NULL,
+    unit text NOT NULL,
+    window_kind text NOT NULL,
+    window_semantics text NOT NULL CHECK (window_semantics IN ('fixed', 'rolling', 'unknown')),
+    window_duration_seconds aw.positive_revision,
+    reset_anchor timestamptz,
+    budget_limit aw.nonnegative_amount NOT NULL,
+    effective_at timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id, budget_id, revision),
+    FOREIGN KEY (workspace_id, budget_id) REFERENCES aw.workspace_budgets (workspace_id, budget_id),
+    CHECK (window_duration_seconds IS NULL OR window_duration_seconds <= 315576000),
+    CHECK (window_semantics = 'unknown' OR window_duration_seconds IS NOT NULL),
+    CHECK ((window_semantics = 'fixed') = (reset_anchor IS NOT NULL))
+);
+ALTER TABLE aw.workspace_budgets ADD FOREIGN KEY (workspace_id, budget_id, revision)
+    REFERENCES aw.workspace_budget_revisions (workspace_id, budget_id, revision) DEFERRABLE INITIALLY DEFERRED;
+
+CREATE TABLE aw.budget_usage_contributions (
+    workspace_id uuid NOT NULL,
+    budget_id uuid NOT NULL,
+    budget_revision aw.positive_revision NOT NULL,
+    source_pool_id uuid NOT NULL,
+    observation_id uuid NOT NULL,
+    source_identity text NOT NULL,
+    source_event_key text NOT NULL,
+    contributed_amount aw.nonnegative_amount NOT NULL,
+    occurred_at timestamptz NOT NULL,
+    booked_at timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id, budget_id, source_identity, source_event_key),
+    UNIQUE (workspace_id, budget_id, observation_id),
+    FOREIGN KEY (workspace_id, budget_id, budget_revision)
+        REFERENCES aw.workspace_budget_revisions (workspace_id, budget_id, revision),
+    FOREIGN KEY (workspace_id, source_pool_id, observation_id, source_identity, source_event_key, contributed_amount, occurred_at)
+        REFERENCES aw.usage_observations (workspace_id, pool_id, observation_id, source_identity, source_event_key, attributable_increment, observed_at),
+    CHECK (booked_at >= occurred_at)
+);
+CREATE INDEX budget_contributions_window_idx ON aw.budget_usage_contributions (workspace_id, budget_id, occurred_at);
 
 CREATE TABLE aw.quota_alert_rules (
     workspace_id uuid NOT NULL REFERENCES aw.workspaces (workspace_id),

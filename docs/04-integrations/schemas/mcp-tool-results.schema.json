@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workspace MCP v1 tool results",
+  "$defs": {
+    "aw.agents.children": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/AgentPage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.agents.register": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Agent"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.agents.register_child": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Agent"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.artifacts.create_upload": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Upload"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.artifacts.get_version": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/ArtifactVersion"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.artifacts.publish": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/ArtifactVersion"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.capabilities.negotiate": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Negotiated"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.events.snapshot": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/SnapshotPage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.git.links": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/GitLinkPage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.git.report": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/GitLink"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.inbox.ack": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/InboxItem"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.inbox.delivered": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/InboxItem"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.inbox.list": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/InboxItemPage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.inbox.read": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/InboxItem"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.knowledge.get": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/KnowledgeVersion"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.knowledge.propose": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/KnowledgeVersion"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.messages.send": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Message"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.operations.get": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Operation"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.projects.list": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/ProjectPage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.sessions.close": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Session"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.sessions.get": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Session"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.sessions.heartbeat": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Session"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.sessions.open": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Session"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.check_context": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Context"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.checkpoint": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Checkpoint"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.claim": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Claim"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.complete": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Task"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.context": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Context"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.get": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Task"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.handoff": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/HandoffResult"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.list": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/TaskPage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.ready": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/ReadinessPage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.recovery": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Recovery"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.release": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/HandoffResult"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.renew": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Lease"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.request_review": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Review"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.result": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/TaskResult"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.tasks.start": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/Task"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.usage.agent": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/AgentQuota"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.usage.report": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/QuotaObservation"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    },
+    "aw.workspaces.list": {
+      "type": "object",
+      "oneOf": [{"properties": {"data": {"$ref": "../../03-contracts/schemas/api.schema.json#/$defs/WorkspacePage"}}, "required": ["data"], "additionalProperties": false}, {"$ref": "../../03-contracts/schemas/error.schema.json#/$defs/Error"}]
+    }
+  }
+}

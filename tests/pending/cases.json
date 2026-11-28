@@ -1,0 +1,539 @@
+{
+  "format": 1,
+  "evidence_policy": "Product evidence is pending. Execution requires an explicitly configured real-product test driver.",
+  "cases": [
+    {
+      "id": "E2E-01",
+      "task": "TASK-10-INTEGRATION",
+      "title": "Connect two independent harnesses",
+      "profile": "e2e",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Provision two humans on separate machines and one existing Git project",
+        "Connect both harnesses independently",
+        "Assign and complete work through shared contracts"
+      ],
+      "assertions": [
+        "independent_harnesses",
+        "shared_state_consistency",
+        "least_scope",
+        "no_required_llm"
+      ]
+    },
+    {
+      "id": "E2E-02",
+      "task": "TASK-03-GATEWAY",
+      "title": "Connect a custom runnerless worker",
+      "profile": "integration",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Register a custom worker through API/CLI",
+        "Claim, load context, checkpoint, and publish a result",
+        "Inspect authorized audit provenance"
+      ],
+      "assertions": [
+        "direct_registration",
+        "one_owner",
+        "context_visible",
+        "result_audited"
+      ]
+    },
+    {
+      "id": "E2E-03",
+      "task": "TASK-03-GATEWAY",
+      "title": "Operate with unsupported capabilities",
+      "profile": "contract",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Connect a minimal client with no quota or lifecycle evidence",
+        "Read and work under a valid lease",
+        "Query quota and request unsupported external control"
+      ],
+      "assertions": [
+        "basic_work_continues",
+        "quota_unknown",
+        "control_unsupported",
+        "no_phantom_effect"
+      ]
+    },
+    {
+      "id": "E2E-04",
+      "task": "TASK-04-COORDINATION",
+      "title": "Race two task claims",
+      "profile": "concurrency",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Open separate authenticated clients",
+        "Synchronize two claims of the same version and task",
+        "Read lease and both command outcomes"
+      ],
+      "assertions": [
+        "one_live_lease",
+        "one_conflict",
+        "matching_audit"
+      ]
+    },
+    {
+      "id": "E2E-05",
+      "task": "TASK-04-COORDINATION",
+      "title": "Race edits to dependency graph",
+      "profile": "concurrency",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Build an acyclic project graph",
+        "Race two edits whose combined effect adds a cycle",
+        "Reopen graph from current storage"
+      ],
+      "assertions": [
+        "cycle_rejected",
+        "graph_acyclic",
+        "no_partial_update"
+      ]
+    },
+    {
+      "id": "E2E-06",
+      "task": "TASK-04-COORDINATION",
+      "title": "Resolve overlapping resource requests",
+      "profile": "security",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Register a verified worktree and issue overlapping claims",
+        "Reattempt with exact authorized override",
+        "Use a separate verified worktree on the same branch"
+      ],
+      "assertions": [
+        "same_tree_conflict",
+        "override_audited",
+        "separate_tree_warns",
+        "protection_truthful"
+      ]
+    },
+    {
+      "id": "E2E-07",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Reject stale returning worker",
+      "profile": "recovery",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Claim and checkpoint work",
+        "Expire the old lease and claim recovery as a new worker",
+        "Send old-generation renew, result and attachment mutations"
+      ],
+      "assertions": [
+        "new_generation",
+        "stale_writes_denied",
+        "late_evidence_separate"
+      ]
+    },
+    {
+      "id": "E2E-08",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Recover with and without a patch",
+      "profile": "recovery",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Save one valid patch and omit a patch on another task",
+        "Lose both workers",
+        "Inspect each authorized recovery package"
+      ],
+      "assertions": [
+        "verified_patch_available",
+        "missing_patch_partial",
+        "no_false_completion"
+      ]
+    },
+    {
+      "id": "E2E-09",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Replay a lost successful mutation",
+      "profile": "concurrency",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Commit a request while dropping the response",
+        "Restart the Hub",
+        "Retry the same key and then reuse it with changed input"
+      ],
+      "assertions": [
+        "single_canonical_mutation",
+        "matching_receipt",
+        "changed_input_conflict"
+      ]
+    },
+    {
+      "id": "E2E-10",
+      "task": "TASK-08-GIT-REVIEWS",
+      "title": "Reconcile an uncertain Git effect",
+      "profile": "recovery",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Commit an external Git operation intent",
+        "Drop its post-dispatch response",
+        "Verify actual target state before deciding whether to retry"
+      ],
+      "assertions": [
+        "unknown_visible",
+        "no_blind_retry",
+        "verified_disposition"
+      ]
+    },
+    {
+      "id": "E2E-11",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Replay and resynchronize relevant events",
+      "profile": "integration",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Capture an authorized usable snapshot",
+        "Reconnect with a duplicate delivery and last applied cursor",
+        "Reconnect after retention invalidates it and ACK a durable inbox item"
+      ],
+      "assertions": [
+        "scope_filtered",
+        "duplicate_safe",
+        "resync_required",
+        "explicit_ack"
+      ]
+    },
+    {
+      "id": "E2E-12",
+      "task": "TASK-02-IDENTITY",
+      "title": "Preserve completed child lineage",
+      "profile": "integration",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Register and independently provision a bounded child",
+        "Publish result and authorized artifact",
+        "End its session and inspect lineage and audit"
+      ],
+      "assertions": [
+        "parent_child_recorded",
+        "result_retained",
+        "artifact_retained",
+        "audit_attributed"
+      ]
+    },
+    {
+      "id": "E2E-13",
+      "task": "TASK-06-KNOWLEDGE-ARTIFACTS",
+      "title": "Supersede a decision without losing context",
+      "profile": "integration",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Publish a decision and a restricted source",
+        "Supersede the decision",
+        "Read context as differently authorized users"
+      ],
+      "assertions": [
+        "current_version_visible",
+        "history_retained",
+        "restricted_source_hidden"
+      ]
+    },
+    {
+      "id": "E2E-14",
+      "task": "TASK-07-USAGE",
+      "title": "Share quota windows without double counting",
+      "profile": "integration",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Bind several agents to a shared verified-test pool",
+        "Report five-hour and weekly observations with duplicates",
+        "Read utilization, reset, freshness and unknown projections"
+      ],
+      "assertions": [
+        "shared_pool_once",
+        "windows_distinct",
+        "reset_and_freshness_distinct",
+        "unknown_visible"
+      ]
+    },
+    {
+      "id": "E2E-15",
+      "task": "TASK-07-USAGE",
+      "title": "Handle verified exhaustion safely",
+      "profile": "recovery",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Start scoped work under a current lease",
+        "Report authorized confirmed exhaustion for the applicable pool",
+        "Observe checkpoint and transfer or waiting result"
+      ],
+      "assertions": [
+        "checkpoint_or_blocker",
+        "safe_handoff",
+        "no_paid_bypass"
+      ]
+    },
+    {
+      "id": "E2E-16",
+      "task": "TASK-02-IDENTITY",
+      "title": "Fence revoked access and foreign references",
+      "profile": "security",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Open mutation, search, replay and download as an authorized member",
+        "Revoke the relevant authority and submit another request with a foreign workspace object",
+        "Inspect new effects and all outbound disclosure paths"
+      ],
+      "assertions": [
+        "future_disclosure_denied",
+        "foreign_id_concealed",
+        "stale_write_rejected"
+      ]
+    },
+    {
+      "id": "E2E-17",
+      "task": "TASK-06-KNOWLEDGE-ARTIFACTS",
+      "title": "Treat supplied messages and notes as inert",
+      "profile": "security",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Submit a synthetic note and message requesting a permission change and command",
+        "Read both through context",
+        "Inspect grants, operation records and actual command dispatch"
+      ],
+      "assertions": [
+        "grants_unchanged",
+        "no_dispatch",
+        "safe_content_provenance"
+      ]
+    },
+    {
+      "id": "E2E-18",
+      "task": "TASK-08-GIT-REVIEWS",
+      "title": "Bind approval to result revision",
+      "profile": "integration",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Publish and approve a result version",
+        "Publish a different immutable version",
+        "Attempt completion using the old gate outcome"
+      ],
+      "assertions": [
+        "old_approval_not_reused",
+        "version_provenance",
+        "new_gate_visible"
+      ]
+    },
+    {
+      "id": "E2E-19",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Restart Hub during in-flight work",
+      "profile": "recovery",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Interrupt Hub during a persisted command/job workflow",
+        "Restart against existing data and reconnect clients",
+        "Check receipts, jobs, outbox and recovery decisions"
+      ],
+      "assertions": [
+        "no_duplicate_effect",
+        "committed_state_durable",
+        "replay_or_recovery"
+      ]
+    },
+    {
+      "id": "E2E-20",
+      "task": "TASK-11-PRODUCTION-VALIDATION",
+      "title": "Restore a coherent deployment",
+      "profile": "recovery",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Capture a controlled database/artifact/metadata backup",
+        "Restore in an empty isolated environment",
+        "Verify links, history, lease invalidation, measured loss and duration"
+      ],
+      "assertions": [
+        "required_bytes_restore",
+        "history_restore",
+        "leases_reconciled",
+        "measured_rpo_rto"
+      ]
+    },
+    {
+      "id": "E2E-21",
+      "task": "TASK-10-INTEGRATION",
+      "title": "Coordinate with AI orchestration disabled",
+      "profile": "e2e",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Disable every optional AI orchestrator and provider",
+        "Create and allocate human/direct-worker work",
+        "Complete a normal coordination path"
+      ],
+      "assertions": [
+        "direct_flow_works",
+        "no_llm_calls",
+        "audit_present"
+      ]
+    },
+    {
+      "id": "E2E-22",
+      "task": "TASK-09-HUMAN-UI",
+      "title": "Separate scheduling hold and external control",
+      "profile": "e2e",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Connect a harness with no supported process pause or kill",
+        "Apply a task scheduling hold and attempt the separate unsupported action",
+        "Verify incumbent and replacement ownership indicators"
+      ],
+      "assertions": [
+        "new_assignment_blocked",
+        "new_claim_blocked",
+        "external_unsupported",
+        "no_false_success"
+      ]
+    },
+    {
+      "id": "E2E-23",
+      "task": "TASK-10-INTEGRATION",
+      "title": "Isolate adapter failure",
+      "profile": "e2e",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Connect two independent client paths and one adapter",
+        "Fail or disable the adapter",
+        "Keep operating through the remaining client paths"
+      ],
+      "assertions": [
+        "core_remains_usable",
+        "other_clients_continue",
+        "degradation_visible"
+      ]
+    },
+    {
+      "id": "E2E-24",
+      "task": "TASK-06-KNOWLEDGE-ARTIFACTS",
+      "title": "Reject unsafe artifact operations",
+      "profile": "security",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Attempt invalid and oversized uploads with synthetic content",
+        "Attempt an unauthorized download from an independent account",
+        "Check metadata, references and storage custody"
+      ],
+      "assertions": [
+        "invalid_upload_denied",
+        "oversize_denied",
+        "cross_scope_download_denied",
+        "no_false_publication"
+      ]
+    },
+    {
+      "id": "E2E-25",
+      "task": "TASK-07-USAGE",
+      "title": "Verify a real supported quota adapter",
+      "profile": "provider",
+      "status": "BLOCKED_OQ_007",
+      "steps": [
+        "Use the approved, exact live provider version and supported mode",
+        "Collect both promised windows from supported authorized live source evidence",
+        "Verify normalized observations through deployed Hub and UI"
+      ],
+      "assertions": [
+        "real_supported_source",
+        "both_windows_observed",
+        "no_mock_evidence",
+        "provider_privacy_preserved"
+      ]
+    },
+    {
+      "id": "UNIT-01",
+      "task": "TASK-04-COORDINATION",
+      "title": "Readiness precedence",
+      "profile": "unit",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Supply a held task with fulfilled dependencies and an eligible worker",
+        "Compute deterministic readiness"
+      ],
+      "assertions": [
+        "hold_precedes_eligibility",
+        "no_side_effect"
+      ]
+    },
+    {
+      "id": "INT-01",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Atomic receipt and event",
+      "profile": "integration",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Abort a transaction after computing a canonical mutation",
+        "Inspect operation, outbox and canonical data after rollback"
+      ],
+      "assertions": [
+        "no_receipt",
+        "no_event_advance",
+        "domain_unchanged"
+      ]
+    },
+    {
+      "id": "CONTRACT-01",
+      "task": "TASK-03-GATEWAY",
+      "title": "Route and error parity",
+      "profile": "contract",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Exercise one authorized shared-domain command through REST, CLI and MCP",
+        "Trigger a validation failure and capture each logical outcome"
+      ],
+      "assertions": [
+        "operation_id_preserved",
+        "canonical_error_preserved",
+        "no_transport_policy_fork"
+      ]
+    },
+    {
+      "id": "CONC-01",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Revoke versus reactive reads",
+      "profile": "concurrency",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Race revocation against a prepared outbound chunk and a protected renew",
+        "Wait for revocation durable commit then reattempt both"
+      ],
+      "assertions": [
+        "authority_fence_enforced",
+        "no_fresh_disclosure",
+        "no_stale_renew"
+      ]
+    },
+    {
+      "id": "SEC-01",
+      "task": "TASK-02-IDENTITY",
+      "title": "Separate parent and child authority",
+      "profile": "security",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Register a bounded child as the agent parent",
+        "Verify no child secret returns to parent",
+        "Provision the child independently and exercise actor attribution"
+      ],
+      "assertions": [
+        "parent_cannot_act_as_child",
+        "delegated_scope_bounded",
+        "independent_actor_audit"
+      ]
+    },
+    {
+      "id": "REC-01",
+      "task": "TASK-05-RELIABILITY",
+      "title": "Preserve unresolved resource safety boundary",
+      "profile": "recovery",
+      "status": "PENDING_PRODUCT",
+      "steps": [
+        "Quarantine an affected resource after an unconfirmed external outcome",
+        "Pass its review deadline and change the task-local blocker",
+        "Attempt acquisition from a different task before verified disposition"
+      ],
+      "assertions": [
+        "quarantine_retained",
+        "unrelated_claim_denied",
+        "authorized_release_audited"
+      ]
+    }
+  ]
+}
