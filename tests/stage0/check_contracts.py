@@ -163,8 +163,39 @@ def check_task_states():
     print(f"Task state parity verified across concept, OpenAPI vocabulary and DDL ({len(wire_states)} states)")
 
 
+def check_pending_inventory():
+    trace = (ROOT / "docs/00-governance/REQUIREMENT-TRACEABILITY.md").read_text(encoding="utf-8")
+    expected = dict(re.findall(r"^\| (E2E-\d+) \| [^|]+ \| (TASK-[A-Z0-9-]+) \|", trace, re.MULTILINE))
+    source = ROOT / "tests/pending/cases.json"
+    manifest = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+    if manifest["format"] != 1:
+        raise ValueError("Unsupported pending case manifest format")
+    case_ids = set()
+    actual = {}
+    profiles = set()
+    for case in manifest["cases"]:
+        case_id = case["id"]
+        if case_id in case_ids or not case["steps"] or not case["assertions"]:
+            raise ValueError(f"Missing steps/assertions or duplicate case {case_id}")
+        if len(set(case["assertions"])) != len(case["assertions"]):
+            raise ValueError(f"Duplicate pending assertions in {case_id}")
+        case_ids.add(case_id)
+        profiles.add(case["profile"])
+        expected_status = "BLOCKED_OQ_007" if case_id == "E2E-25" else "PENDING_PRODUCT"
+        if case["status"] != expected_status:
+            raise ValueError(f"Invalid product evidence state for {case_id}")
+        if case_id.startswith("E2E-"):
+            actual[case_id] = case["task"]
+    if len(expected) != 25 or actual != expected:
+        raise ValueError("Pending E2E case task ownership differs from the canonical trace")
+    if not {"unit", "integration", "contract", "concurrency", "security", "recovery", "provider"} <= profiles:
+        raise ValueError("Pending case inventory is missing a required behavior profile")
+    print(f"Verified {len(case_ids)} pending case definitions and their declared evidence states")
+
+
 if __name__ == "__main__":
     check_wire()
     check_wire_examples()
     check_trace()
     check_task_states()
+    check_pending_inventory()

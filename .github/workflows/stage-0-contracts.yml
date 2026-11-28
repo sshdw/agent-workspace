@@ -8,6 +8,7 @@ on:
       - AGENT-WORKSPACE-CONCEPT.md
       - docs/00-governance/REQUIREMENT-TRACEABILITY.md
       - docs/03-contracts/**
+      - tests/pending/cases.json
       - tests/stage0/**
   workflow_dispatch:
 

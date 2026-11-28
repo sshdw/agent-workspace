@@ -1,0 +1,26 @@
+# Adapter and SDK contract
+
+- Status `draft` · revision 1 · 2026-11-28
+- Owner Stage 0 integration gateway owner
+- Requirements [Concept §§5–8, 24–29, 33 and 44](../../AGENT-WORKSPACE-CONCEPT.md), [DEC-003/005/008/010](../../DECISION-LOG.md)
+- Contracts [OpenAPI](../03-contracts/openapi.yaml), [versioning](../03-contracts/VERSIONING-COMPATIBILITY.md), [capabilities](CAPABILITIES.md), [agent integration](AGENT-INTEGRATION-SPEC.md), [usage](USAGE-QUOTA-SPEC.md)
+
+## Public SDK boundary
+
+The versioned contract is OpenAPI plus SSE framing, typed errors and capability negotiation. A wrapper may generate its models and methods directly from the OpenAPI registry. Supported SDK functions cover scoped bearer input via a user-owned provider, authenticated transport, `negotiateClient`, operation dispatch by known ID, paging, stable idempotency/revisions, `getOperation` reconciliation, and a scoped replay consumer. SDKs use separate values for opaque cursors, credential proofs, IDs, revisions, quantities and dates. Preserve exact decimal and integer-string fields without rounding. Return errors as status/code/request ID and allowlisted details. Unknown compatible events cause refresh when the current decoder cannot apply them safely. Keep exact wire version behavior under the compatibility contract. SDK releases in specific languages require separate approval and actual runtime tests.
+
+Persist the last safely applied replay cursor and deduplicate by event UUID with the projection update. Apply reset/expiration through the authorized snapshot and continue only from its complete boundary. Keep Inbox acknowledgments explicit. On credential revocation or scope change, abandon prior projection and reconnect under current authorization. Preserve caller control over retry limits and deadlines. Retry one safe logical mutation with its original UUID and canonical body only where eligible. After a new deployment incarnation freeze pending writes until reviewed. Externally dispatched effects still require verified reconciliation. SDK cancellation and network failure cannot imply server rollback. [Event contract](../03-contracts/EVENT-SCHEMA.md), [error contract](../03-contracts/ERROR-CONTRACT.md)
+
+## Adapter lifecycle and call sequence
+
+| Flow | Shared entry point and boundary |
+| --- | --- |
+| Onboard | An authorized steward uses `registerIntegration`/`updateIntegration` and provisions a least-privilege Hub principal. Optionally register versioned, approved source or Runner profiles with scope and evidence. No generic extension is loaded into Hub. Negotiate using `negotiateClient` with `client_kind=adapter` and `adapter_id`. |
+| Report health and capability | `reportIntegration` sends the current typed `IntegrationReport`, exact integration ID and expected revision. Bind identity to the authenticated scoped reporter. Registry owns derived capability status and independent readiness. |
+| Observe | Normalize supported native signals locally into allowlisted typed reports, using `heartbeatAgentSession`, `reportQuotaObservation`, `reportGitLink` or the applicable authorized operation. Preserve unknowns and safe provenance. Raw provider responses, user text, unrelated environment/current working directories, Git and subscription credentials remain local. |
+| Deliver control or external effects | Retrieve exact authorized pending control or external intent, verify binding and current deadline, then dispatch only supported fixed actions. Persist dispatch ambiguity before any external effect. Use `reportAgentControl` or authorized external reconciliation for exact evidence. Presence/receipt is a different observation. Parent/child provisioning follows the trusted human delivery path. |
+| Contain degradation | Disable one integration via authorized configuration. Stop new polls, processing, and dispatch for that integration. Re-evaluate affected sessions and capabilities at the domain fence, preserve safe history and reconciliation, and keep independently authorized core features and adapters operating. Bound CPU, request concurrency, buffered work and retries. Shed nonessential observations on overflow and reflect unknown data where appropriate. |
+
+Local provider collectors use documented routes and an approved local official sign-in, bounded poll/push, and a separately scoped Hub report token. No subscription OAuth is transmitted or retained by Hub. Webhooks, if approved for a specific connector, authenticate source and audience, reject repeated/stale deliveries, map explicitly registered repository or pool scope, and submit the same shared domain action. Report text and references confer no privilege. A connector may be replaced without recreating durable identity or task state.
+
+Build standalone unit fixtures for malformed, unknown and partial provider data, disabled adapter, duplicate snapshots, delayed reports, transport interruption, source authorization and revocation. Keep fixtures isolated from live trust profiles. Verify exact runtime, source/reader mode, OS and credential permissions before publishing support. Core workload and replay must continue after adapter failure. E2E-01, E2E-03, E2E-22, E2E-23 and E2E-25 remain product gates.

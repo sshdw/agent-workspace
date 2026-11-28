@@ -3124,6 +3124,7 @@
         },
         "availability": {"$ref": "./common.schema.json#/$defs/QuotaAvailability"},
         "rate_limited": {"type": "boolean"},
+        "attributable_increment": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$"},
         "model": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]},
         "overage_basis": {"type": "string", "minLength": 1, "maxLength": 1000},
         "source_observation_id": {"type": "string", "minLength": 1, "maxLength": 200}
@@ -3148,6 +3149,16 @@
         {
           "if": {"properties": {"source_kind": {"enum": ["manual", "estimate"]}}},
           "then": {"properties": {"availability": {"not": {"const": "exhausted"}}}}
+        },
+        {
+          "if": {"required": ["attributable_increment"]},
+          "then": {
+            "required": ["source_observation_id"],
+            "properties": {
+              "source_kind": {"enum": ["official_api", "documented_output", "supported_adapter"]},
+              "observed_at": {"not": {"type": "null"}}
+            }
+          }
         }
       ],
       "additionalProperties": false

@@ -1,0 +1,9 @@
+# Pending product acceptance
+
+Run `python -B tests/pending/run_acceptance.py` to list the staged cases and their `NOT_RUN` states. This inventory mode exercises no Hub, CLI, Git host, browser, provider or production database. It never contributes a passing product assertion.
+
+`cases.json` defines the steps and observable assertions for E2E-01 through E2E-25, plus focused unit, integration, contract, concurrency, security and recovery cases. Link new driver code to its named task, then run in an isolated environment with `--driver` set to the reviewed executable. Use repeated `--case` flags for a subset. Live provider execution requires separate authorization, supported evidence and `--include-provider`.
+
+The driver receives one JSON object on stdin with `format`, `run_id` and `case`. A successful transport exit returns one JSON object with exact `case_id` and `run_id`, `evidence_kind`, an independently verifiable `evidence_ref` and an `assertions` object with exactly the named assertions and Boolean results. The required evidence kind is `real_product` or `real_provider_integration` for the provider case. Use synthetic inputs to exercise the real product where appropriate. Keep private data and credential values out of reports. The runner verifies evidence shape and labels any positive outcome as driver-reported pending review. Failed assertions, a wrong run ID, a driver error or a deadline failure exit nonzero.
+
+Product tests need the actual product runtime, exact environment and independent evidence. No driver is supplied in Stage 0. The [Stage 0 executable checks](../stage0/README.md) and the [isolated lab PoCs](../../verification/tech-stack/README.md) have separate scopes and reporting. [Requirement and task trace](../../docs/00-governance/REQUIREMENT-TRACEABILITY.md)

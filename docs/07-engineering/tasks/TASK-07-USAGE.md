@@ -1,0 +1,20 @@
+# TASK-07-USAGE — Quota pools, observations and scheduler integration
+
+Status **Draft** · Owner **Participant 1 (Usage lead)** · Revision **1** · 2026-11-28  
+Stage **7** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
+
+- **Requirements** — REQ-05, REQ-11, REQ-13 · [Concept §§30–35](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-002/003/008 · E2E-14/15/25
+- **Dependencies** — [TASK-05-RELIABILITY](TASK-05-RELIABILITY.md); [Usage quota spec](../../04-integrations/USAGE-QUOTA-SPEC.md), [provider evidence](../../04-integrations/PROVIDER-COMPATIBILITY.md), [adapter SDK](../../04-integrations/ADAPTER-SDK.md), [ADR-0005](../../02-architecture/ADR/ADR-0005-QUOTA-EVIDENCE-AND-BUDGETS.md), [privacy](../../05-reliability-security/PRIVACY-TELEMETRY.md).
+- **Objective** — Ingest normalized quota observations, expose honest pool state, and integrate deterministic scheduler eligibility without Hub-stored provider secrets.
+- **Scope** — Pool CRUD, observation ingest and deduplication, freshness evaluation, scheduler hooks in claim path, threshold notifications, budget projections, and local adapter bridge contracts. Usage Human UI wiring is TASK-09.
+- **Non-goals** — Reverse engineering private provider APIs; storing subscription OAuth in Hub; claiming production adapter approval before OQ-007 live evidence.
+- **Target files** — Planned under the [verified repository layout](../../02-architecture/REPOSITORY-STRUCTURE.md), pending product creation. `crates/domain/src/{quota.rs,budget.rs}`, `crates/application/src/{quota.rs,scheduler_quota.rs}`, `crates/persistence/src/quota.rs`, `crates/persistence/migrations/0007_usage.sql`, `crates/hub/src/quota.rs`, `crates/hub/tests/quota.rs`, `crates/aw/src/quota_report.rs`, `adapters/quota/` (local-only probe binaries per ADAPTER-SDK).
+- **Inputs / outputs** — `createQuotaPool`, `updateQuotaPool`, `setQuotaPoolMembers`, `reportQuotaObservation`, `listQuotaObservations`, `getQuotaDashboard` projections; scheduler reads eligibility inside the same transaction as `claimTask`. Adapters emit `QuotaObservationInput` only.
+- **References** — Pattern for decimal-safe aggregates from [rust_decimal 1.39](https://docs.rs/rust_decimal/1.39.0/rust_decimal/) (MIT/Apache-2.0). Reject floating-point balances for enforced decisions. [Reference implementations § Usage](../../04-integrations/REFERENCE-IMPLEMENTATIONS.md).
+- **Implementation plan** — Model pools and observations in domain; persist deduplicated history; wire freshness and `unknown`/`stale` classes; extend TASK-04 scheduler predicate; add local adapter samples with redacted fixtures; gate production adapter registration on verified evidence table.
+- **Edge cases** — Contradictory stable observation IDs, null measurement time, overlapping windows, shared pools, rate_limited without limit, disputed concurrent verified reports, consent revocation mid-collection, scheduler race at reset boundary.
+- **Tests** — Proposed product commands; `NOT_RUN` in Stage 0. `cargo test --manifest-path crates/hub/Cargo.toml --locked --test quota`. Fixture observations for both window kinds; property tests for dedupe and freshness; scheduler deferral on stale/exhausted; separate harness with permanently `unknown` quota (E2E-14/15 design). **E2E-25 blocked until OQ-007 live run.**
+- **Acceptance** — E2E-14 passes on fixtures plus honest degradation; E2E-15 handoff without bypass on confirmed exhaustion; E2E-25 requires owner-approved live adapter evidence — until then mark `BLOCKED` in release evidence, not silently skipped.
+- **Review** — Inspect transaction coupling with claim, no float math on limits, secret boundaries, and that missing windows surface as limitation in UI/API contracts.
+- **Evidence** — Wave 1 Codex probe documented as non-production; Antigravity/Claude Code **`NOT_RUN`**. Product adapter tests `NOT_RUN`.
+- **Open questions** — **OQ-007 remains open.** Do not close without redacted reproducible live evidence per RELEASE-CHECKLIST. Schema follow-through for `rate_limited` and budget windows per USAGE-QUOTA-SPEC §Evidence.
