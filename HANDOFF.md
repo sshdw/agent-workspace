@@ -1,8 +1,8 @@
 # Repository handoff
 
-- Status: Stage 0 preparation and evidence
+- Status: Stage 0 complete — implementation handoff to Developer #2
 - Owner: Product owner
-- Revision: 2
+- Revision: 3
 - Date: 2026-11-28
 
 The English [Concept, Revision 2](AGENT-WORKSPACE-CONCEPT.md) is the normative product specification. The Russian reference provides a translation. [DEC-001–011](DECISION-LOG.md) retain their approval and precedence. [AGENTS.md](AGENTS.md) governs all contributors. This handoff points to each authority and does not amend it.
@@ -11,11 +11,11 @@ The English [Concept, Revision 2](AGENT-WORKSPACE-CONCEPT.md) is the normative p
 
 Use the [documentation index](docs/00-governance/DOC-INDEX.md) and [Developer #2 handoff](docs/07-engineering/DEV2-HANDOFF.md). Consult the [roadmap](docs/07-engineering/IMPLEMENTATION-ROADMAP.md), [task registry](docs/07-engineering/TASK-REGISTRY.md) and [requirement traceability](docs/00-governance/REQUIREMENT-TRACEABILITY.md) before choosing work.
 
-The owner approved the technology baseline, same-worktree overlap/override policy and scheduling hold model. The detailed Stage 0 contracts and proposed packages require the applicable review and final acceptance before product changes. OQ-007 remains an evidence gate for production provider adapter selection. [ADR-0001](docs/02-architecture/ADR/ADR-0001-TECH-STACK.md) · [ADR-0004](docs/02-architecture/ADR/ADR-0004-DOMAIN-BOUNDARIES.md) · [Open questions](docs/00-governance/OPEN-QUESTIONS.md)
+The owner approved the technology baseline, same-worktree overlap/override policy and scheduling hold model. **Stage 0 implementation readiness is complete** (Waves 0–5 on `main`, PR #3 merged). **Product implementation starts with Developer #2 at TASK-01** per [DEV2 handoff](docs/07-engineering/DEV2-HANDOFF.md). **OQ-007** is partially satisfied for Antigravity live window observation; it remains an evidence gate for **v1.0 production** adapter approval and E2E-25. [ADR-0001](docs/02-architecture/ADR/ADR-0001-TECH-STACK.md) · [ADR-0004](docs/02-architecture/ADR/ADR-0004-DOMAIN-BOUNDARIES.md) · [Open questions](docs/00-governance/OPEN-QUESTIONS.md) · [Provider evidence](docs/04-integrations/PROVIDER-COMPATIBILITY.md)
 
 Run the executable Stage 0 checks separately from verification PoCs and pending product acceptance. Preserve audited tool versions and exact outcomes. A PoC or validation pass does not establish product or provider readiness. [Stage 0 checks](tests/stage0/README.md) · [Pending product suite](tests/pending/README.md)
 
-Wave 3–5 readiness authoring on branch `task/0-wave-3-5-readiness` adds `docs/04-integrations/*`, `docs/06-frontend/*`, `docs/07-engineering/*` (including `TASK-01`–`TASK-12`), `docs/08-operations/*`, and extended validators. **Stage 0 implementation readiness** is distinct from v1.0 **production readiness**. OQ-007 stays open until supported live quota evidence exists; [RELEASE-CHECKLIST](docs/08-operations/RELEASE-CHECKLIST.md) records the blocker explicitly.
+Waves 3–5 landed in [PR #3](https://github.com/sshdw/agent-workspace/pull/3). Antigravity live quota evidence (2026-11-28) is recorded in [provider compatibility](docs/04-integrations/PROVIDER-COMPATIBILITY.md). **Stage 0 implementation readiness** is distinct from v1.0 **production readiness**; see [RELEASE-CHECKLIST](docs/08-operations/RELEASE-CHECKLIST.md) for remaining OQ-007 product gates.
 
 ## Contribution boundaries
 

@@ -17,7 +17,7 @@ The edges below are the hard merge and product execution order. All nodes inheri
 | [TASK-04-COORDINATION](tasks/TASK-04-COORDINATION.md) | Participant 1 | TASK-03-GATEWAY | Draft |
 | [TASK-05-RELIABILITY](tasks/TASK-05-RELIABILITY.md) | Participant 1 | TASK-04-COORDINATION | Draft |
 | [TASK-06-KNOWLEDGE-ARTIFACTS](tasks/TASK-06-KNOWLEDGE-ARTIFACTS.md) | Participant 2 | TASK-05-RELIABILITY | Draft |
-| [TASK-07-USAGE](tasks/TASK-07-USAGE.md) | Participant 1 | TASK-05-RELIABILITY | Draft for domain work. Verified provider slice blocked by OQ-007. |
+| [TASK-07-USAGE](tasks/TASK-07-USAGE.md) | Participant 1 | TASK-05-RELIABILITY | Draft. Antigravity live windows observed; Hub adapter still blocked until TASK-07/E2E-25. |
 | [TASK-08-GIT-REVIEWS](tasks/TASK-08-GIT-REVIEWS.md) | Participant 2 | TASK-06-KNOWLEDGE-ARTIFACTS | Draft |
 | [TASK-09-HUMAN-UI](tasks/TASK-09-HUMAN-UI.md) | Participant 2 | TASK-07-USAGE, TASK-08-GIT-REVIEWS | Draft. Full product integration inherits the live Usage gate. |
 | [TASK-10-INTEGRATION](tasks/TASK-10-INTEGRATION.md) | Participant 1 | TASK-09-HUMAN-UI | Draft. Earlier dogfooding permitted by the roadmap. |

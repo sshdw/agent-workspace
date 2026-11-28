@@ -2,7 +2,7 @@
 
 - Status: Stage 0 implementation handoff candidate
 - Owner: Product owner
-- Revision: 2
+- Revision: 3
 - Date: 2026-11-28
 - Entry points: [Concept §§45–50](../../AGENT-WORKSPACE-CONCEPT.md), [AGENTS.md](../../AGENTS.md), [task registry](TASK-REGISTRY.md)
 
@@ -13,7 +13,8 @@ Begin with the [canonical concept](../../AGENT-WORKSPACE-CONCEPT.md), [release s
 - Wave 1 supplied pinned [reference implementations](../04-integrations/REFERENCE-IMPLEMENTATIONS.md), the [approved stack](../02-architecture/ADR/ADR-0001-TECH-STACK.md), and isolated Rust, frontend, and provider evidence. Detailed versions and test limits are in the [stack evidence](../02-architecture/TECH-STACK.md).
 - The independently reviewed Wave 2 contract candidate passed its [Ubuntu PostgreSQL and document run](https://github.com/sshdw/agent-workspace/actions/runs/46159733108) on commit `1a5719abe4c6532f9e6342e87b65ee56121450c5`. This validates the tested schema constraints and documents. Product concurrency, recovery, auth and runtime acceptance remain pending.
 - The [Git primitive PoC](../../verification/git-worktree/README.md) verifies exact worktree identity, same-branch independent checkouts and portable patch application on the recorded environment. Product overlap policy and host connector evidence remain pending.
-- Codex remains a pilot MCP client. Live use of its experimental App Server established a verification result only. Production provider selection requires supported and observed source evidence for the promised windows. Keep OQ-007 open and implement honest unknown behavior. Antigravity CLI and Claude Code telemetry probes remain **`NOT_RUN`** until the owner executes them. [Provider evidence](../04-integrations/PROVIDER-COMPATIBILITY.md) · [Release checklist](../08-operations/RELEASE-CHECKLIST.md) · [TASK-07](tasks/TASK-07-USAGE.md) · [TASK-12](tasks/TASK-12-RELEASE.md)
+- Codex remains a pilot MCP client. Its App Server quota read is **research only** (not a production telemetry source). **Antigravity CLI 1.5.19** has **live** Five Hour and Weekly rows via owner-executed `agy -p "/usage"` (2026-11-28); reproduce with `verification/provider-quota/check-antigravity.ps1`. **Claude Code** status-line probe remains `NOT_RUN`. **OQ-007** is **partially closed** for Stage 0; it stays open for TASK-07 Hub adapter, E2E-25, and release sign-off. Implement honest `unknown`/`stale` everywhere else. [Provider evidence](../04-integrations/PROVIDER-COMPATIBILITY.md) · [Release checklist](../08-operations/RELEASE-CHECKLIST.md) · [TASK-07](tasks/TASK-07-USAGE.md) · [TASK-12](tasks/TASK-12-RELEASE.md)
+- **Stage 0 is complete** after merge of the Antigravity evidence update. **Do not start product code here.** Developer #2 begins at [TASK-01-FOUNDATION](tasks/TASK-01-FOUNDATION.md) on a dedicated branch after reading this handoff and confirming package prerequisites.
 - Stage 0 operations baseline lives in [deployment](../08-operations/DEPLOYMENT.md), [observability](../08-operations/OBSERVABILITY.md), [SLO/capacity](../08-operations/SLO-CAPACITY.md), [runbooks](../08-operations/RUNBOOKS.md), [incident response](../08-operations/INCIDENT-RESPONSE.md). Product install and drill evidence is still `NOT_RUN`.
 - All twelve implementation packages are drafted under [tasks/](tasks/). Follow [TASK-REGISTRY.md](TASK-REGISTRY.md) for prerequisites; TASK-02 is the first package after Stage 0 owner approval and TASK-01 readiness.
 
