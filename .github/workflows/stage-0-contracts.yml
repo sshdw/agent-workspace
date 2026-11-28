@@ -1,0 +1,47 @@
+name: Stage 0 contracts
+
+on:
+  push:
+    branches: [main, 'task/0-*']
+    paths:
+      - .github/workflows/stage-0-contracts.yml
+      - AGENT-WORKSPACE-CONCEPT.md
+      - docs/00-governance/REQUIREMENT-TRACEABILITY.md
+      - docs/03-contracts/**
+      - tests/stage0/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        env:
+          POSTGRES_USER: aw_stage0
+          POSTGRES_DB: aw_stage0_contracts
+          POSTGRES_PASSWORD: stage0-synthetic-password
+        options: >-
+          --health-cmd "pg_isready -U aw_stage0 -d aw_stage0_contracts"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate contract documents and requirements trace
+        run: |
+          python3 -m venv "$RUNNER_TEMP/stage0-venv"
+          "$RUNNER_TEMP/stage0-venv/bin/python" -m pip --disable-pip-version-check --no-cache-dir install -r tests/stage0/requirements.txt
+          "$RUNNER_TEMP/stage0-venv/bin/python" -B tests/stage0/check_contracts.py
+      - name: Load and check the candidate DDL
+        env:
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          docker exec -i "$PG_SERVICE" psql -X --single-transaction --set ON_ERROR_STOP=1 --username aw_stage0 --dbname aw_stage0_contracts --file - < docs/03-contracts/postgresql/schema.sql
+          docker exec -i "$PG_SERVICE" psql -X --set ON_ERROR_STOP=1 --username aw_stage0 --dbname aw_stage0_contracts --file - < tests/stage0/schema-smoke.sql

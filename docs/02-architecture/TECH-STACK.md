@@ -1,11 +1,11 @@
 # Technology stack
 
-- Status **Proposed**, pending owner approval and independent review
+- Status **Approved dependency baseline**
 - Evidence date 2026-11-27
 - Decision record [ADR-0001](ADR/ADR-0001-TECH-STACK.md)
 - Scope [Concept §§41–43 and 52](../../AGENT-WORKSPACE-CONCEPT.md), [DEC-001 and DEC-004–010](../../DECISION-LOG.md), and [Stage 0 preflight](../00-governance/STAGE-0-PREFLIGHT.md)
 
-The approved baseline is Rust for the Hub and local tools, React and TypeScript for the SPA, PostgreSQL for canonical state and durable events, and content-addressed local filesystem storage for artifacts. DEC-010 requires REST/OpenAPI, SSE, stdio MCP, and HTTP MCP. The versions and feature selections here are proposals backed by the [isolated compatibility spike](../../verification/tech-stack/README.md).
+The approved baseline is Rust for the Hub and local tools, React and TypeScript for the SPA, PostgreSQL for canonical state and durable events, and content-addressed local filesystem storage for artifacts. DEC-010 requires REST/OpenAPI, SSE, stdio MCP, and HTTP MCP. The versions and feature selections in approved ADR-0001 are backed by the [isolated compatibility spike](../../verification/tech-stack/README.md).
 
 ## Toolchains
 
@@ -75,4 +75,4 @@ The direct dependency sources are the exact crate and npm releases linked above.
 
 The owner approved Apache-2.0 for Agent Workspace. The resolved direct Rust archives had `LICENSE` or named license files in the archive roots. The installed direct npm packages had `LICENSE`, `LICENSE.md`, or `LICENSE.txt` in the package roots. TypeScript also ships `ThirdPartyNoticeText.txt`. Review the resolved graph and applicable third-party notices before distribution, including the MIT transition terms in rmcp's pinned license. [Project license](../../LICENSE), [rmcp archive license](https://docs.rs/crate/rmcp/3.12.0/source/LICENSE), [reference implementations](../04-integrations/REFERENCE-IMPLEMENTATIONS.md)
 
-Owner approval of ADR-0001 is required to adopt these pins. TBD-02 through TBD-05 retain their schema, security, deployment, and wire-contract acceptance criteria. Native Linux and macOS local-client builds, real browser execution, independent MCP clients, product security checks, and release compatibility are `NOT_RUN`.
+The owner approved ADR-0001 and its dependency pins on 2026-11-27. TBD-02 through TBD-05 retain their schema, security, deployment, and wire-contract acceptance criteria. Native Linux and macOS local-client builds, real browser execution, independent MCP clients, product security checks, and release compatibility are `NOT_RUN`.
