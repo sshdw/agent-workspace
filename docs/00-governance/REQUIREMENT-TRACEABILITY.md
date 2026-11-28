@@ -97,4 +97,4 @@ Stage 0 does not assert product acceptance. Package IDs below are reserved for t
 | E2E-22 | REQ-03, REQ-14 | TASK-09-HUMAN-UI | Pending product execution |
 | E2E-23 | REQ-04, REQ-16 | TASK-10-INTEGRATION | Pending product execution |
 | E2E-24 | REQ-09, REQ-16 | TASK-06-KNOWLEDGE-ARTIFACTS | Pending product execution |
-| E2E-25 | REQ-13 | TASK-07-USAGE | Blocked by unverified supported live provider evidence (OQ-007) |
+| E2E-25 | REQ-13 | TASK-07-USAGE | Blocked on product path (OQ-007 product gates); Antigravity live windows observed Stage 0 only |

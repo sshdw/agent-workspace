@@ -11,7 +11,7 @@ Distinguish **Stage 0 implementation readiness** (contracts, task packages, exec
 | --- | --- | --- | --- |
 | 1 | All TASK-01–TASK-12 packages `done` with independent review | Engineering leads | Packages draft at Stage 0 |
 | 2 | E2E-01–E2E-25 executed per [pending manifest](../../tests/pending/cases.json) | Per-case owner in [requirement trace](../00-governance/REQUIREMENT-TRACEABILITY.md) | `Pending product execution` (E2E-25 blocked by OQ-007) |
-| 3 | **OQ-007** — supported live quota windows for promised adapters | Provider evidence owner | **`UNVERIFIED` — Antigravity CLI and Claude Code telemetry `NOT_RUN`**; Codex App Server probe is non-production |
+| 3 | **OQ-007** — supported live quota windows for promised adapters | Provider evidence owner; TASK-07 for Hub path | **Antigravity CLI 1.5.19: `OBSERVED` both windows via live `/usage` (2026-11-28).** Claude Code `NOT_RUN`. Hub adapter + E2E-25 still **blocked**. Codex App Server non-production |
 | 4 | PostgreSQL 18.7 migration and schema on production topology | TASK-01 | CI Ubuntu smoke only so far |
 | 5 | Isolated timed backup/restore drill with measured RPO/RTO | TASK-11 | Contract `UNVERIFIED` |
 | 6 | Threat-model negative tests (authz, SSRF, XSS, tenant isolation) | TASK-11 | Specified; `NOT_RUN` |
