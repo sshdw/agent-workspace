@@ -1,0 +1,476 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workspace v1 canonical outbox and recipient SSE events",
+  "$defs": {
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "workspace.updated",
+        "membership.changed",
+        "invitation.changed",
+        "group.changed",
+        "project.changed",
+        "repository.changed",
+        "agent.changed",
+        "session.changed",
+        "task.changed",
+        "task.ready",
+        "task.hold_changed",
+        "lease.claimed",
+        "lease.released",
+        "lease.expired",
+        "lease.revoked",
+        "task.worker_lost",
+        "recovery.changed",
+        "resource_lock.changed",
+        "conflict.changed",
+        "checkpoint.saved",
+        "result.published",
+        "review.requested",
+        "review.changed",
+        "message.created",
+        "inbox.changed",
+        "subscription.changed",
+        "knowledge.changed",
+        "decision.superseded",
+        "folder.changed",
+        "artifact.published",
+        "artifact.changed",
+        "git_link.changed",
+        "external_operation.changed",
+        "quota_pool.changed",
+        "quota.observed",
+        "budget.changed",
+        "quota.alert",
+        "integration.changed",
+        "control.changed",
+        "credential.changed",
+        "audit.recorded",
+        "api.schema_updated"
+      ]
+    },
+    "Event": {
+      "type": "object",
+      "properties": {
+        "event_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "schema_version": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"},
+        "type": {"$ref": "#/$defs/EventType"},
+        "workspace_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "occurred_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "aggregate": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id", "revision"],
+          "additionalProperties": false
+        },
+        "payload": {
+          "type": "object",
+          "properties": {"change": {"type": "string", "enum": ["created", "updated", "removed", "invalidated"]}},
+          "required": ["change"],
+          "additionalProperties": false
+        },
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "actor": {"$ref": "./api.schema.json#/$defs/Actor"},
+        "correlation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "causation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "operation_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["event_id", "schema_version", "type", "workspace_id", "occurred_at", "aggregate", "payload"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"const": "workspace.updated"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "workspace"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "membership.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "membership"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "invitation.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "invitation"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "group.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "group"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "project.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "project"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "repository.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "repository"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "agent.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "agent"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "session.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "session"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.ready"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.hold_changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.claimed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.released"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.expired"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.revoked"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.worker_lost"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "recovery.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "recovery"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "resource_lock.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "resource_lock"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "conflict.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "conflict"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "checkpoint.saved"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "checkpoint"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "result.published"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "result"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "review.requested"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "review"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "review.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "review"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "message.created"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "message"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "inbox.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "inbox_item"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "subscription.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "subscription"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "knowledge.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "knowledge"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "decision.superseded"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "knowledge"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "folder.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "folder"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "artifact.published"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "artifact"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "artifact.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "artifact"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "git_link.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "git_link"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "external_operation.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "external_operation"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "quota_pool.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "quota_pool"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "quota.observed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "quota_observation"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "budget.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "budget"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "quota.alert"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "quota_pool"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "integration.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "integration"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "control.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "control"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "credential.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "credential"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "audit.recorded"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "audit"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "api.schema_updated"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "workspace"}}}}}
+        }
+      ]
+    },
+    "CommittedEvent": {
+      "type": "object",
+      "properties": {
+        "event_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "schema_version": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"},
+        "type": {"$ref": "#/$defs/EventType"},
+        "workspace_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "occurred_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "aggregate": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id", "revision"],
+          "additionalProperties": false
+        },
+        "payload": {
+          "type": "object",
+          "properties": {"change": {"type": "string", "enum": ["created", "updated", "removed", "invalidated"]}},
+          "required": ["change"],
+          "additionalProperties": false
+        },
+        "event_position": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "actor": {"$ref": "./api.schema.json#/$defs/Actor"},
+        "correlation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "causation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "operation_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["event_id", "schema_version", "type", "workspace_id", "occurred_at", "aggregate", "payload", "event_position"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"const": "workspace.updated"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "workspace"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "membership.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "membership"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "invitation.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "invitation"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "group.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "group"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "project.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "project"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "repository.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "repository"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "agent.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "agent"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "session.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "session"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.ready"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.hold_changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.claimed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.released"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.expired"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.revoked"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "task.worker_lost"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "task"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "recovery.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "recovery"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "resource_lock.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "resource_lock"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "conflict.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "conflict"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "checkpoint.saved"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "checkpoint"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "result.published"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "result"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "review.requested"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "review"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "review.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "review"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "message.created"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "message"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "inbox.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "inbox_item"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "subscription.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "subscription"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "knowledge.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "knowledge"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "decision.superseded"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "knowledge"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "folder.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "folder"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "artifact.published"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "artifact"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "artifact.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "artifact"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "git_link.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "git_link"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "external_operation.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "external_operation"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "quota_pool.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "quota_pool"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "quota.observed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "quota_observation"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "budget.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "budget"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "quota.alert"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "quota_pool"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "integration.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "integration"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "control.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "control"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "credential.changed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "credential"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "audit.recorded"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "audit"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "api.schema_updated"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "workspace"}}}}}
+        }
+      ]
+    },
+    "StreamReset": {
+      "type": "object",
+      "properties": {
+        "reason": {"type": "string", "enum": ["scope_changed", "cursor_expired", "server_draining", "slow_consumer"]},
+        "resync_required": {"type": "boolean"}
+      },
+      "required": ["reason", "resync_required"],
+      "additionalProperties": false
+    },
+    "StreamCursor": {
+      "type": "object",
+      "properties": {"resume_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}},
+      "required": ["resume_cursor"],
+      "additionalProperties": false
+    }
+  },
+  "$ref": "#/$defs/Event"
+}

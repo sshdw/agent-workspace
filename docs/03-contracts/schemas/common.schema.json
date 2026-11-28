@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workspace v1 shared wire types",
+  "$defs": {
+    "Id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "Revision": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$", "description": "Positive canonical decimal, maximum 9223372036854775807."},
+    "Position": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,18})$",
+      "description": "Unsigned canonical decimal in the signed PostgreSQL bigint range. A semantic range check rejects values over 9223372036854775807."
+    },
+    "Timestamp": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$"},
+    "Cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"},
+    "CapabilityId": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+    "ContractVersion": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"},
+    "Sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "TaskState": {
+      "type": "string",
+      "enum": [
+        "todo",
+        "waiting_dependency",
+        "claimed",
+        "working",
+        "blocked",
+        "review",
+        "done",
+        "failed",
+        "cancelled",
+        "worker_lost",
+        "available_for_recovery"
+      ]
+    },
+    "LeaseState": {"type": "string", "enum": ["active", "released", "expired", "revoked"]},
+    "MemberRole": {"type": "string", "enum": ["owner", "admin", "member", "viewer"]},
+    "SessionPresence": {"type": "string", "enum": ["online", "offline", "unknown"]},
+    "WorkState": {"type": "string", "enum": ["idle", "working", "blocked", "waiting", "reviewing", "unknown"]},
+    "Lifecycle": {"type": "string", "enum": ["active", "stopped", "failed", "expired"]},
+    "Availability": {"type": "string", "enum": ["available", "busy", "unavailable", "unknown"]},
+    "KnowledgeKind": {
+      "type": "string",
+      "enum": ["note", "decision", "research", "spec", "known_issue", "runbook", "incident", "review", "artifact", "contract"]
+    },
+    "KnowledgeStatus": {"type": "string", "enum": ["draft", "proposed", "active", "superseded", "rejected"]},
+    "ReviewVerdict": {"type": "string", "enum": ["approved", "changes_requested", "rejected"]},
+    "ReviewKind": {"type": "string", "enum": ["human", "agent", "ci"]},
+    "EvidenceStatus": {"type": "string", "enum": ["reported", "verified", "not_run", "failed", "unknown"]},
+    "ControlState": {"type": "string", "enum": ["requested", "acknowledged", "confirmed", "failed", "unknown"]},
+    "ExternalState": {"type": "string", "enum": ["intent", "submitted", "confirmed", "failed", "unknown"]},
+    "Completeness": {"type": "string", "enum": ["complete", "partial", "unknown"]},
+    "WindowKind": {"type": "string", "enum": ["five_hour", "weekly", "daily", "monthly", "rolling", "fixed", "custom"]},
+    "WindowSemantics": {"type": "string", "enum": ["rolling", "fixed", "unknown"]},
+    "QuotaAvailability": {"type": "string", "enum": ["available", "near_limit", "exhausted", "unknown", "unavailable_source"]},
+    "QuotaFreshness": {"type": "string", "enum": ["fresh", "stale", "unknown"]},
+    "Protection": {"type": "string", "enum": ["advisory", "enforced"]},
+    "ResourceKind": {"type": "string", "enum": ["file", "directory", "migration", "contract", "logical"]},
+    "EntityType": {
+      "type": "string",
+      "enum": [
+        "workspace",
+        "membership",
+        "invitation",
+        "group",
+        "project",
+        "repository",
+        "agent",
+        "session",
+        "task",
+        "lease",
+        "resource_lock",
+        "conflict",
+        "checkpoint",
+        "recovery",
+        "result",
+        "review",
+        "message",
+        "inbox_item",
+        "subscription",
+        "knowledge",
+        "folder",
+        "artifact",
+        "git_link",
+        "external_operation",
+        "quota_pool",
+        "quota_observation",
+        "budget",
+        "integration",
+        "control",
+        "credential",
+        "audit"
+      ]
+    }
+  }
+}

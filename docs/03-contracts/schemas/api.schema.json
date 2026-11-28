@@ -1,0 +1,4269 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workspace v1 REST representations",
+  "$defs": {
+    "Actor": {
+      "type": "object",
+      "properties": {
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+        "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["principal_id", "kind"],
+      "additionalProperties": false
+    },
+    "EntityRef": {
+      "type": "object",
+      "properties": {
+        "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+        "id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["kind", "id"],
+      "additionalProperties": false
+    },
+    "OwnershipProof": {
+      "type": "object",
+      "properties": {
+        "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["attempt_id", "lease_id", "generation"],
+      "additionalProperties": false
+    },
+    "ArtifactVersionRef": {
+      "type": "object",
+      "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+      "required": ["artifact_id", "artifact_version_id"],
+      "additionalProperties": false
+    },
+    "CapabilityStatus": {
+      "type": "object",
+      "properties": {
+        "status": {"type": "string", "enum": ["available", "unsupported", "unknown", "disabled"]},
+        "permitted": {"type": "boolean"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "evidence_ref": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"}
+      },
+      "required": ["status", "permitted"],
+      "additionalProperties": false
+    },
+    "ReviewPolicy": {
+      "type": "object",
+      "properties": {
+        "require_review": {"type": "boolean"},
+        "allowed_reviewer_kinds": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/ReviewKind"}, "maxItems": 3, "uniqueItems": true},
+        "required_check_ids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "critical": {"type": "boolean"}
+      },
+      "required": ["require_review", "allowed_reviewer_kinds", "required_check_ids", "critical"],
+      "additionalProperties": false
+    },
+    "Health": {
+      "type": "object",
+      "properties": {"status": {"type": "string", "enum": ["up", "ready", "unavailable"]}},
+      "required": ["status"],
+      "additionalProperties": false
+    },
+    "Identity": {
+      "type": "object",
+      "properties": {
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "csrf_token": {"type": "string", "minLength": 32, "maxLength": 512},
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "deployment_incarnation": {"$ref": "./common.schema.json#/$defs/Id"},
+        "web_session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["principal_id", "display_name", "csrf_token", "expires_at", "deployment_incarnation", "web_session_id"],
+      "additionalProperties": false
+    },
+    "Setup": {
+      "type": "object",
+      "properties": {
+        "setup_secret": {"type": "string", "minLength": 32, "maxLength": 512, "writeOnly": true},
+        "email": {"type": "string", "format": "email", "maxLength": 254},
+        "password": {"type": "string", "minLength": 15, "maxLength": 128, "writeOnly": true},
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "workspace_name": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": ["setup_secret", "email", "password", "display_name", "workspace_name"],
+      "additionalProperties": false
+    },
+    "SignIn": {
+      "type": "object",
+      "properties": {
+        "email": {"type": "string", "format": "email", "maxLength": 254},
+        "password": {"type": "string", "minLength": 1, "maxLength": 128, "writeOnly": true}
+      },
+      "required": ["email", "password"],
+      "additionalProperties": false
+    },
+    "AcceptInvite": {
+      "type": "object",
+      "properties": {
+        "invite_secret": {"type": "string", "minLength": 32, "maxLength": 512, "writeOnly": true},
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "password": {"type": "string", "minLength": 15, "maxLength": 128, "writeOnly": true},
+        "email": {"type": "string", "format": "email", "maxLength": 254}
+      },
+      "required": ["invite_secret"],
+      "additionalProperties": false
+    },
+    "BootstrapResult": {
+      "type": "object",
+      "properties": {"identity": {"$ref": "#/$defs/Identity"}, "workspace": {"$ref": "#/$defs/Workspace"}},
+      "required": ["identity", "workspace"],
+      "additionalProperties": false
+    },
+    "Workspace": {
+      "type": "object",
+      "properties": {
+        "workspace_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "role": {"anyOf": [{"$ref": "./common.schema.json#/$defs/MemberRole"}, {"type": "null"}]},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["workspace_id", "name", "revision", "role", "created_at"],
+      "additionalProperties": false
+    },
+    "WorkspaceCreate": {
+      "type": "object",
+      "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 200}},
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "WorkspaceEdit": {
+      "type": "object",
+      "properties": {"expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"}, "name": {"type": "string", "minLength": 1, "maxLength": 200}},
+      "required": ["expected_revision", "name"],
+      "additionalProperties": false
+    },
+    "Invitation": {
+      "type": "object",
+      "properties": {
+        "invitation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "role": {"$ref": "./common.schema.json#/$defs/MemberRole"},
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "status": {"type": "string", "enum": ["pending", "accepted", "revoked", "expired"]},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["invitation_id", "role", "expires_at", "status", "revision"],
+      "additionalProperties": false
+    },
+    "InvitationCreate": {
+      "type": "object",
+      "properties": {"email": {"type": "string", "format": "email", "maxLength": 254}, "role": {"$ref": "./common.schema.json#/$defs/MemberRole"}},
+      "required": ["email", "role"],
+      "additionalProperties": false
+    },
+    "InvitationIssued": {
+      "type": "object",
+      "properties": {"invitation": {"$ref": "#/$defs/Invitation"}, "invite_secret": {"type": "string", "minLength": 32, "maxLength": 512}},
+      "required": ["invitation", "invite_secret"],
+      "additionalProperties": false
+    },
+    "Membership": {
+      "type": "object",
+      "properties": {
+        "membership_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "role": {"$ref": "./common.schema.json#/$defs/MemberRole"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"type": "string", "enum": ["active", "revoked"]}
+      },
+      "required": ["membership_id", "principal_id", "display_name", "role", "revision", "status"],
+      "additionalProperties": false
+    },
+    "MemberEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "role": {"$ref": "./common.schema.json#/$defs/MemberRole"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "role"],
+      "additionalProperties": false
+    },
+    "RevisionReason": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "reason"],
+      "additionalProperties": false
+    },
+    "Reason": {
+      "type": "object",
+      "properties": {"reason": {"type": "string", "minLength": 1, "maxLength": 1000}},
+      "required": ["reason"],
+      "additionalProperties": false
+    },
+    "Project": {
+      "type": "object",
+      "properties": {
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "review_policy": {
+          "type": "object",
+          "properties": {
+            "require_review": {"type": "boolean"},
+            "allowed_reviewer_kinds": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/ReviewKind"}, "maxItems": 3, "uniqueItems": true},
+            "required_check_ids": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "critical": {"type": "boolean"}
+          },
+          "required": ["require_review", "allowed_reviewer_kinds", "required_check_ids", "critical"],
+          "additionalProperties": false
+        },
+        "description": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "visibility": {"type": "string", "enum": ["workspace", "restricted"]},
+        "allow_cross_project_dependencies": {"type": "boolean"}
+      },
+      "required": ["project_id", "name", "revision", "created_at", "review_policy", "visibility"],
+      "additionalProperties": false
+    },
+    "ProjectCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "review_policy": {
+          "type": "object",
+          "properties": {
+            "require_review": {"type": "boolean"},
+            "allowed_reviewer_kinds": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/ReviewKind"}, "maxItems": 3, "uniqueItems": true},
+            "required_check_ids": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "critical": {"type": "boolean"}
+          },
+          "required": ["require_review", "allowed_reviewer_kinds", "required_check_ids", "critical"],
+          "additionalProperties": false
+        },
+        "description": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "visibility": {"type": "string", "enum": ["workspace", "restricted"]},
+        "allow_cross_project_dependencies": {"type": "boolean"}
+      },
+      "required": ["name", "review_policy"],
+      "additionalProperties": false
+    },
+    "ProjectEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "description": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "review_policy": {
+          "type": "object",
+          "properties": {
+            "require_review": {"type": "boolean"},
+            "allowed_reviewer_kinds": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/ReviewKind"}, "maxItems": 3, "uniqueItems": true},
+            "required_check_ids": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "critical": {"type": "boolean"}
+          },
+          "required": ["require_review", "allowed_reviewer_kinds", "required_check_ids", "critical"],
+          "additionalProperties": false
+        },
+        "visibility": {"type": "string", "enum": ["workspace", "restricted"]},
+        "allow_cross_project_dependencies": {"type": "boolean"}
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "Repository": {
+      "type": "object",
+      "properties": {
+        "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"type": "string", "enum": ["active", "archived"]},
+        "remote_url": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"}
+      },
+      "required": ["repository_id", "project_id", "name", "revision", "status"],
+      "additionalProperties": false
+    },
+    "RepositoryConnect": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "remote_url": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"}
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "Credentials": {
+      "type": "object",
+      "properties": {
+        "credential_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        },
+        "status": {"type": "string", "enum": ["active", "revoked", "expired"]}
+      },
+      "required": ["credential_id", "principal_id", "revision", "expires_at", "authority", "status"],
+      "additionalProperties": false
+    },
+    "CredentialCreate": {
+      "type": "object",
+      "properties": {
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        },
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["principal_id", "authority", "expires_at"],
+      "additionalProperties": false
+    },
+    "CredentialIssued": {
+      "type": "object",
+      "properties": {"credential": {"$ref": "#/$defs/Credentials"}, "token": {"type": "string", "minLength": 32, "maxLength": 1024}},
+      "required": ["credential", "token"],
+      "additionalProperties": false
+    },
+    "Negotiation": {
+      "type": "object",
+      "properties": {
+        "client_kind": {"type": "string", "enum": ["api", "cli", "mcp_stdio", "mcp_http", "runner", "adapter"]},
+        "client_version": {"type": "string", "minLength": 1, "maxLength": 200},
+        "versions": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"},
+          "maxItems": 20,
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "harness": {"type": "string", "minLength": 1, "maxLength": 200},
+        "adapter_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["client_kind", "client_version", "versions", "capabilities"],
+      "additionalProperties": false
+    },
+    "Negotiated": {
+      "type": "object",
+      "properties": {
+        "selected_version": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"},
+        "capabilities": {
+          "type": "object",
+          "propertyNames": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "status": {"type": "string", "enum": ["available", "unsupported", "unknown", "disabled"]},
+              "permitted": {"type": "boolean"},
+              "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+              "evidence_ref": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"}
+            },
+            "required": ["status", "permitted"],
+            "additionalProperties": false
+          },
+          "maxProperties": 100
+        },
+        "deployment_incarnation": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["selected_version", "capabilities", "deployment_incarnation"],
+      "additionalProperties": false
+    },
+    "Agent": {
+      "type": "object",
+      "properties": {
+        "agent_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "presence": {"$ref": "./common.schema.json#/$defs/SessionPresence"},
+        "work_state": {"$ref": "./common.schema.json#/$defs/WorkState"},
+        "lifecycle": {"$ref": "./common.schema.json#/$defs/Lifecycle"},
+        "availability": {"$ref": "./common.schema.json#/$defs/Availability"},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "parent_agent_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "harness": {"type": "string", "minLength": 1, "maxLength": 200},
+        "harness_version": {"type": "string", "minLength": 1, "maxLength": 200},
+        "provider": {"type": "string", "minLength": 1, "maxLength": 200},
+        "model": {"type": "string", "minLength": 1, "maxLength": 200},
+        "last_activity_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "lifetime_expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "quota_pool_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+      },
+      "required": [
+        "agent_id",
+        "display_name",
+        "owner_id",
+        "revision",
+        "presence",
+        "work_state",
+        "lifecycle",
+        "availability",
+        "authority",
+        "capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "AgentRegister": {
+      "type": "object",
+      "properties": {
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        },
+        "harness": {"type": "string", "minLength": 1, "maxLength": 200},
+        "harness_version": {"type": "string", "minLength": 1, "maxLength": 200},
+        "provider": {"type": "string", "minLength": 1, "maxLength": 200},
+        "model": {"type": "string", "minLength": 1, "maxLength": 200},
+        "lifetime_expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["display_name", "authority"],
+      "additionalProperties": false
+    },
+    "AgentEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        },
+        "lifetime_expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "Session": {
+      "type": "object",
+      "properties": {
+        "session_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "agent_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "presence": {"$ref": "./common.schema.json#/$defs/SessionPresence"},
+        "lifecycle": {"$ref": "./common.schema.json#/$defs/Lifecycle"},
+        "capabilities": {"$ref": "#/$defs/Negotiated"},
+        "last_seen_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "ended_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "cause": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["session_id", "agent_id", "revision", "presence", "lifecycle", "capabilities", "last_seen_at"],
+      "additionalProperties": false
+    },
+    "SessionStart": {
+      "type": "object",
+      "properties": {
+        "negotiation": {
+          "type": "object",
+          "properties": {
+            "client_kind": {"type": "string", "enum": ["api", "cli", "mcp_stdio", "mcp_http", "runner", "adapter"]},
+            "client_version": {"type": "string", "minLength": 1, "maxLength": 200},
+            "versions": {
+              "type": "array",
+              "items": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"},
+              "maxItems": 20,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "capabilities": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "harness": {"type": "string", "minLength": 1, "maxLength": 200},
+            "adapter_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["client_kind", "client_version", "versions", "capabilities"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["negotiation"],
+      "additionalProperties": false
+    },
+    "SessionHeartbeat": {
+      "type": "object",
+      "properties": {
+        "work_state": {"$ref": "./common.schema.json#/$defs/WorkState"},
+        "active_task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+        "active_operation_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+      },
+      "required": ["work_state"],
+      "additionalProperties": false
+    },
+    "Hold": {
+      "type": "object",
+      "properties": {
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "placed_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "placed_by": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "lease_disposition": {"type": "string", "enum": ["retain", "release_for_recovery"]},
+        "retain_until": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["reason", "placed_at", "placed_by", "lease_disposition"],
+      "additionalProperties": false
+    },
+    "Task": {
+      "type": "object",
+      "properties": {
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"$ref": "./common.schema.json#/$defs/TaskState"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "description": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "priority": {"type": "integer", "minimum": 0, "maximum": 100},
+        "author": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "updated_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "required_capabilities": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "acceptance_criteria": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "dependency_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+        "hold": {"anyOf": [{"$ref": "#/$defs/Hold"}, {"type": "null"}]},
+        "assigned_principal_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "active_lease_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "resource_requirements": {"type": "array", "items": {"$ref": "#/$defs/ResourceDeclaration"}, "maxItems": 100},
+        "input_artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "parent_task_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "review_policy": {
+          "type": "object",
+          "properties": {
+            "require_review": {"type": "boolean"},
+            "allowed_reviewer_kinds": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/ReviewKind"}, "maxItems": 3, "uniqueItems": true},
+            "required_check_ids": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "critical": {"type": "boolean"}
+          },
+          "required": ["require_review", "allowed_reviewer_kinds", "required_check_ids", "critical"],
+          "additionalProperties": false
+        },
+        "blockers": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1000}, "maxItems": 100},
+        "result_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "archived_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "current_recovery_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": [
+        "task_id",
+        "project_id",
+        "revision",
+        "status",
+        "title",
+        "description",
+        "priority",
+        "author",
+        "updated_at",
+        "created_at",
+        "required_capabilities",
+        "acceptance_criteria",
+        "dependency_ids",
+        "hold",
+        "assigned_principal_id",
+        "active_lease_id"
+      ],
+      "additionalProperties": false
+    },
+    "TaskCreate": {
+      "type": "object",
+      "properties": {
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "description": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "priority": {"type": "integer", "minimum": 0, "maximum": 100},
+        "acceptance_criteria": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30, "minItems": 1},
+        "resource_requirements": {"type": "array", "items": {"$ref": "#/$defs/ResourceDeclaration"}, "maxItems": 100},
+        "required_capabilities": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "input_artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "parent_task_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "review_policy": {
+          "type": "object",
+          "properties": {
+            "require_review": {"type": "boolean"},
+            "allowed_reviewer_kinds": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/ReviewKind"}, "maxItems": 3, "uniqueItems": true},
+            "required_check_ids": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "critical": {"type": "boolean"}
+          },
+          "required": ["require_review", "allowed_reviewer_kinds", "required_check_ids", "critical"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["project_id", "title", "description", "priority", "acceptance_criteria"],
+      "additionalProperties": false
+    },
+    "TaskEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "resource_requirements": {"type": "array", "items": {"$ref": "#/$defs/ResourceDeclaration"}, "maxItems": 100},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "description": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "priority": {"type": "integer", "minimum": 0, "maximum": 100},
+        "required_capabilities": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "acceptance_criteria": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "input_artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "parent_task_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "review_policy": {
+          "type": "object",
+          "properties": {
+            "require_review": {"type": "boolean"},
+            "allowed_reviewer_kinds": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/ReviewKind"}, "maxItems": 3, "uniqueItems": true},
+            "required_check_ids": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "critical": {"type": "boolean"}
+          },
+          "required": ["require_review", "allowed_reviewer_kinds", "required_check_ids", "critical"],
+          "additionalProperties": false
+        },
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "TaskDependencies": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "predecessor_task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+      },
+      "required": ["expected_revision", "predecessor_task_ids"],
+      "additionalProperties": false
+    },
+    "TaskAssign": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "assignee_principal_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "assignee_principal_id"],
+      "additionalProperties": false
+    },
+    "Readiness": {
+      "type": "object",
+      "properties": {
+        "task": {"$ref": "#/$defs/Task"},
+        "eligible": {"type": "boolean"},
+        "reasons": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}, "maxItems": 100},
+        "warnings": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}, "maxItems": 100}
+      },
+      "required": ["task", "eligible", "reasons", "warnings"],
+      "additionalProperties": false
+    },
+    "TaskHold": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "lease_disposition": {"type": "string", "enum": ["retain", "release_for_recovery"]}
+      },
+      "required": ["expected_revision", "reason", "lease_disposition"],
+      "additionalProperties": false
+    },
+    "ClaimInput": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "session_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "resource_set": {"type": "array", "items": {"$ref": "#/$defs/ResourceDeclaration"}, "maxItems": 100},
+        "recovery_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "override_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "context_version": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "Lease": {
+      "type": "object",
+      "properties": {
+        "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "agent_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "session_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "generation": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"$ref": "./common.schema.json#/$defs/LeaseState"},
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "ended_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "owner": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        }
+      },
+      "required": ["lease_id", "attempt_id", "task_id", "agent_id", "session_id", "generation", "revision", "status", "expires_at", "owner"],
+      "additionalProperties": false
+    },
+    "Claim": {
+      "type": "object",
+      "properties": {
+        "task": {"$ref": "#/$defs/Task"},
+        "lease": {"$ref": "#/$defs/Lease"},
+        "server_time": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "warnings": {"type": "array", "items": {"$ref": "#/$defs/Conflict"}, "maxItems": 100}
+      },
+      "required": ["task", "lease", "server_time", "warnings"],
+      "additionalProperties": false
+    },
+    "LeaseRenew": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_lease_revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["ownership", "expected_lease_revision"],
+      "additionalProperties": false
+    },
+    "OwnedRevision": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["ownership", "expected_revision"],
+      "additionalProperties": false
+    },
+    "OwnedBlock": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "release_for_recovery": {"type": "boolean"}
+      },
+      "required": ["ownership", "expected_revision", "reason"],
+      "additionalProperties": false
+    },
+    "TaskComplete": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "result_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "context_version": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}
+      },
+      "required": ["expected_revision", "result_id", "context_version"],
+      "additionalProperties": false
+    },
+    "TaskRetry": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "recovery_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["expected_revision", "reason"],
+      "additionalProperties": false
+    },
+    "Handoff": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "checkpoint_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "reason": {"type": "string", "enum": ["requested", "quota", "stopping", "other"]},
+        "recipient_principal_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["ownership", "expected_revision", "checkpoint_id", "reason"],
+      "additionalProperties": false
+    },
+    "HandoffResult": {
+      "type": "object",
+      "properties": {"task": {"$ref": "#/$defs/Task"}, "recovery": {"$ref": "#/$defs/Recovery"}},
+      "required": ["task", "recovery"],
+      "additionalProperties": false
+    },
+    "ResourceDeclaration": {
+      "type": "object",
+      "properties": {
+        "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "kind": {"$ref": "./common.schema.json#/$defs/ResourceKind"},
+        "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "access": {"type": "string", "enum": ["shared", "exclusive"]},
+        "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+        "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["repository_id", "kind", "path", "access"],
+      "additionalProperties": false
+    },
+    "ResourceAcquire": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "resources": {"type": "array", "items": {"$ref": "#/$defs/ResourceDeclaration"}, "maxItems": 100, "minItems": 1},
+        "override_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["ownership", "expected_revision", "resources"],
+      "additionalProperties": false
+    },
+    "ResourceLock": {
+      "type": "object",
+      "properties": {
+        "resource_lock_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "resource": {"$ref": "#/$defs/ResourceDeclaration"},
+        "protection": {"$ref": "./common.schema.json#/$defs/Protection"},
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "status": {"type": "string", "enum": ["active", "released", "expired"]}
+      },
+      "required": ["resource_lock_id", "task_id", "lease_id", "revision", "resource", "protection", "expires_at", "status"],
+      "additionalProperties": false
+    },
+    "ResourceAcquisition": {
+      "type": "object",
+      "properties": {
+        "locks": {"type": "array", "items": {"$ref": "#/$defs/ResourceLock"}, "maxItems": 100},
+        "warnings": {"type": "array", "items": {"$ref": "#/$defs/Conflict"}, "maxItems": 100}
+      },
+      "required": ["locks", "warnings"],
+      "additionalProperties": false
+    },
+    "Conflict": {
+      "type": "object",
+      "properties": {
+        "conflict_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "state": {"type": "string", "enum": ["warning", "blocked", "overridden", "resolved"]},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "protection": {"$ref": "./common.schema.json#/$defs/Protection"},
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["conflict_id", "state", "reason", "revision", "protection"],
+      "additionalProperties": false
+    },
+    "ConflictOverride": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["expected_revision", "reason", "task_id"],
+      "additionalProperties": false
+    },
+    "ConflictOverrideResult": {
+      "type": "object",
+      "properties": {
+        "override_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "conflict": {"$ref": "#/$defs/Conflict"},
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["override_id", "conflict", "expires_at"],
+      "additionalProperties": false
+    },
+    "CheckpointInput": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "completed": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "current": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "remaining": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "dirty_state": {"type": "string", "enum": ["clean", "portable", "unavailable", "unknown"]},
+        "blocker": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1000}, {"type": "null"}]},
+        "git": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+                "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+                "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+                "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["repository_id"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "patch": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+              "required": ["artifact_id", "artifact_version_id"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "context_refs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "unfinished_external_operation_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+      },
+      "required": ["ownership", "expected_revision", "completed", "current", "remaining", "dirty_state"],
+      "additionalProperties": false
+    },
+    "Checkpoint": {
+      "type": "object",
+      "properties": {
+        "checkpoint_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "generation": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "author": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "completeness": {"$ref": "./common.schema.json#/$defs/Completeness"},
+        "completed": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "current": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "remaining": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "blocker": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1000}, {"type": "null"}]},
+        "git": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+                "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+                "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+                "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["repository_id"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "patch": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+              "required": ["artifact_id", "artifact_version_id"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "dirty_state": {"type": "string", "enum": ["clean", "portable", "unavailable", "unknown"]},
+        "context_refs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "unfinished_external_operation_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+      },
+      "required": ["checkpoint_id", "task_id", "attempt_id", "generation", "revision", "author", "created_at", "completeness"],
+      "additionalProperties": false
+    },
+    "Recovery": {
+      "type": "object",
+      "properties": {
+        "recovery_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"type": "string", "enum": ["preparing", "ready", "blocked", "claimed", "closed"]},
+        "completeness": {"$ref": "./common.schema.json#/$defs/Completeness"},
+        "cause": {"type": "string", "enum": ["lease_expired", "revoked", "released", "quota", "confirmed_stop", "unknown"]},
+        "missing": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1000}, "maxItems": 100},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "checkpoint_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "prior_agent_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "prior_session_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "git": {
+          "type": "object",
+          "properties": {
+            "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+            "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+            "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+            "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["repository_id"],
+          "additionalProperties": false
+        },
+        "unresolved_operations": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "context": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "requirements": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}, "maxItems": 100},
+        "components": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "status": {"type": "string", "enum": ["verified", "reported", "missing", "unavailable", "unknown"]},
+              "ref": {
+                "type": "object",
+                "properties": {
+                  "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+                  "id": {"$ref": "./common.schema.json#/$defs/Id"},
+                  "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                  "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+                },
+                "required": ["kind", "id"],
+                "additionalProperties": false
+              },
+              "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+            },
+            "required": ["kind", "status"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "prior_owner": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        }
+      },
+      "required": ["recovery_id", "task_id", "attempt_id", "revision", "status", "completeness", "cause", "missing", "created_at"],
+      "additionalProperties": false
+    },
+    "Salvage": {
+      "type": "object",
+      "properties": {
+        "recovery_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "patch_or_snapshot": {
+          "type": "object",
+          "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+          "required": ["artifact_id", "artifact_version_id"],
+          "additionalProperties": false
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "git": {
+          "type": "object",
+          "properties": {
+            "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+            "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+            "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+            "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["repository_id"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["recovery_id", "patch_or_snapshot", "reason"],
+      "additionalProperties": false
+    },
+    "SalvageResult": {
+      "type": "object",
+      "properties": {
+        "salvage_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "recovery_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"type": "string", "enum": ["proposed", "accepted", "rejected"]}
+      },
+      "required": ["salvage_id", "recovery_id", "revision", "status"],
+      "additionalProperties": false
+    },
+    "SalvageDecision": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "expected_recovery_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "decision": {"type": "string", "enum": ["accepted", "rejected"]},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "expected_recovery_revision", "decision", "reason"],
+      "additionalProperties": false
+    },
+    "TaskResultInput": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "git": {
+          "type": "object",
+          "properties": {
+            "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+            "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+            "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+            "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["repository_id"],
+          "additionalProperties": false
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "context_version": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}
+      },
+      "required": ["ownership", "expected_revision", "summary", "context_version"],
+      "additionalProperties": false
+    },
+    "TaskResult": {
+      "type": "object",
+      "properties": {
+        "result_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "author": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+            "required": ["artifact_id", "artifact_version_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "git": {
+          "type": "object",
+          "properties": {
+            "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+            "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+            "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+            "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["repository_id"],
+          "additionalProperties": false
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["result_id", "task_id", "attempt_id", "revision", "summary", "author", "created_at"],
+      "additionalProperties": false
+    },
+    "ReviewRequest": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "result_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "reviewer_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "criteria_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}, "maxItems": 100},
+        "context_version": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}
+      },
+      "required": ["expected_revision", "result_id", "context_version"],
+      "additionalProperties": false
+    },
+    "TestEvidence": {
+      "type": "object",
+      "properties": {
+        "check_id": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "status": {"$ref": "./common.schema.json#/$defs/EvidenceStatus"},
+        "link": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "explanation": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["check_id", "status"],
+      "additionalProperties": false
+    },
+    "Review": {
+      "type": "object",
+      "properties": {
+        "review_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "result_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"type": "string", "enum": ["requested", "completed", "cancelled"]},
+        "criteria_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}, "maxItems": 100},
+        "requested_by": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "validity": {"type": "string", "enum": ["current", "obsolete"]},
+        "author": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "reviewer_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "kind": {"$ref": "./common.schema.json#/$defs/ReviewKind"},
+        "reviewed_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "verdict": {"$ref": "./common.schema.json#/$defs/ReviewVerdict"},
+        "findings": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/TestEvidence"}, "maxItems": 100}
+      },
+      "required": ["review_id", "task_id", "result_id", "revision", "status", "criteria_ids", "requested_by", "created_at", "validity"],
+      "additionalProperties": false
+    },
+    "ReviewSubmit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "expected_task_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "result_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "verdict": {"$ref": "./common.schema.json#/$defs/ReviewVerdict"},
+        "findings": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/TestEvidence"}, "maxItems": 100}
+      },
+      "required": ["expected_revision", "expected_task_revision", "result_id", "verdict", "findings"],
+      "additionalProperties": false
+    },
+    "MessageWrite": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "object",
+          "properties": {
+            "kind": {"type": "string", "enum": ["workspace", "project", "task", "direct"]},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "recipient_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "group_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+          },
+          "required": ["kind"],
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {"properties": {"kind": {"const": "project"}}},
+              "then": {
+                "required": ["project_id"],
+                "not": {"anyOf": [{"required": ["task_id"]}, {"required": ["recipient_ids"]}, {"required": ["group_ids"]}]}
+              }
+            },
+            {
+              "if": {"properties": {"kind": {"const": "task"}}},
+              "then": {"required": ["task_id"], "not": {"anyOf": [{"required": ["recipient_ids"]}, {"required": ["group_ids"]}]}}
+            },
+            {
+              "if": {"properties": {"kind": {"const": "direct"}}},
+              "then": {
+                "anyOf": [
+                  {"required": ["recipient_ids"], "properties": {"recipient_ids": {"minItems": 1}}},
+                  {"required": ["group_ids"], "properties": {"group_ids": {"minItems": 1}}}
+                ],
+                "not": {"anyOf": [{"required": ["task_id"]}, {"required": ["project_id"]}]}
+              }
+            },
+            {
+              "if": {"properties": {"kind": {"const": "workspace"}}},
+              "then": {
+                "not": {"anyOf": [{"required": ["project_id"]}, {"required": ["task_id"]}, {"required": ["recipient_ids"]}, {"required": ["group_ids"]}]}
+              }
+            }
+          ]
+        },
+        "kind": {"type": "string", "enum": ["text", "request", "notice"]},
+        "body": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "reply_to_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "mentions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["scope", "kind", "body"],
+      "additionalProperties": false
+    },
+    "Message": {
+      "type": "object",
+      "properties": {
+        "message_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "scope": {
+          "type": "object",
+          "properties": {
+            "kind": {"type": "string", "enum": ["workspace", "project", "task", "direct"]},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "recipient_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "group_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+          },
+          "required": ["kind"],
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {"properties": {"kind": {"const": "project"}}},
+              "then": {
+                "required": ["project_id"],
+                "not": {"anyOf": [{"required": ["task_id"]}, {"required": ["recipient_ids"]}, {"required": ["group_ids"]}]}
+              }
+            },
+            {
+              "if": {"properties": {"kind": {"const": "task"}}},
+              "then": {"required": ["task_id"], "not": {"anyOf": [{"required": ["recipient_ids"]}, {"required": ["group_ids"]}]}}
+            },
+            {
+              "if": {"properties": {"kind": {"const": "direct"}}},
+              "then": {
+                "anyOf": [
+                  {"required": ["recipient_ids"], "properties": {"recipient_ids": {"minItems": 1}}},
+                  {"required": ["group_ids"], "properties": {"group_ids": {"minItems": 1}}}
+                ],
+                "not": {"anyOf": [{"required": ["task_id"]}, {"required": ["project_id"]}]}
+              }
+            },
+            {
+              "if": {"properties": {"kind": {"const": "workspace"}}},
+              "then": {
+                "not": {"anyOf": [{"required": ["project_id"]}, {"required": ["task_id"]}, {"required": ["recipient_ids"]}, {"required": ["group_ids"]}]}
+              }
+            }
+          ]
+        },
+        "kind": {"type": "string", "enum": ["text", "request", "notice"]},
+        "body": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "author": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "reply_to_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "mentions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["message_id", "scope", "kind", "body", "created_at", "author"],
+      "additionalProperties": false
+    },
+    "InboxItem": {
+      "type": "object",
+      "properties": {
+        "inbox_item_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "kind": {"type": "string", "enum": ["message", "request", "handoff", "mention", "notification", "event"]},
+        "linked_entity": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "requires_ack": {"type": "boolean"},
+        "delivery_status": {"type": "string", "enum": ["pending", "delivered"]},
+        "read_status": {"type": "string", "enum": ["unread", "read"]},
+        "processing_status": {"type": "string", "enum": ["not_required", "pending", "acknowledged", "expired"]},
+        "event_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "delivered_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "read_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "acknowledged_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "processing_expired_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": [
+        "inbox_item_id",
+        "revision",
+        "kind",
+        "linked_entity",
+        "created_at",
+        "requires_ack",
+        "delivery_status",
+        "read_status",
+        "processing_status"
+      ],
+      "additionalProperties": false
+    },
+    "InboxMark": {
+      "type": "object",
+      "properties": {"expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"}},
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "InboxAck": {
+      "type": "object",
+      "properties": {"expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"}, "event_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+      "required": ["expected_revision", "event_id"],
+      "additionalProperties": false
+    },
+    "SubscriptionInput": {
+      "type": "object",
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "event_types": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "event_scope": {"type": "string", "enum": ["selected", "all_authorized"]}
+      },
+      "required": ["targets", "event_types"],
+      "additionalProperties": false
+    },
+    "Subscription": {
+      "type": "object",
+      "properties": {
+        "subscription_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "event_types": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "event_scope": {"type": "string", "enum": ["selected", "all_authorized"]}
+      },
+      "required": ["subscription_id", "revision", "targets", "event_types", "event_scope"],
+      "additionalProperties": false
+    },
+    "KnowledgeCreate": {
+      "type": "object",
+      "properties": {
+        "kind": {"$ref": "./common.schema.json#/$defs/KnowledgeKind"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "body": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "artifact": {
+          "type": "object",
+          "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+          "required": ["artifact_id", "artifact_version_id"],
+          "additionalProperties": false
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "sources": {"type": "array", "items": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"}, "maxItems": 100},
+        "constraints": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "affected_resources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "approvals_required": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["kind", "title", "reason"],
+      "additionalProperties": false
+    },
+    "KnowledgeEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "body": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "artifact": {
+          "type": "object",
+          "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+          "required": ["artifact_id", "artifact_version_id"],
+          "additionalProperties": false
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "sources": {"type": "array", "items": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"}, "maxItems": 100},
+        "constraints": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "affected_resources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "approvals_required": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "KnowledgeVersion": {
+      "type": "object",
+      "properties": {
+        "knowledge_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "knowledge_version_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "kind": {"$ref": "./common.schema.json#/$defs/KnowledgeKind"},
+        "status": {"$ref": "./common.schema.json#/$defs/KnowledgeStatus"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "author": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "current": {"type": "boolean"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "replaced_by": {"$ref": "./common.schema.json#/$defs/Id"},
+        "supersession_reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "body": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "artifact": {
+          "type": "object",
+          "properties": {"artifact_id": {"$ref": "./common.schema.json#/$defs/Id"}, "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"}},
+          "required": ["artifact_id", "artifact_version_id"],
+          "additionalProperties": false
+        },
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "sources": {"type": "array", "items": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"}, "maxItems": 100},
+        "constraints": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16000}, "maxItems": 30},
+        "affected_resources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "approvals_required": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["knowledge_id", "knowledge_version_id", "revision", "kind", "status", "title", "reason", "author", "created_at", "current"],
+      "additionalProperties": false
+    },
+    "KnowledgeAction": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "knowledge_version_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "knowledge_version_id", "reason"],
+      "additionalProperties": false
+    },
+    "KnowledgeSupersede": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "knowledge_version_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "replacement_knowledge_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "replacement_version_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "expected_replacement_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": [
+        "expected_revision",
+        "knowledge_version_id",
+        "replacement_knowledge_id",
+        "replacement_version_id",
+        "expected_replacement_revision",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "ContextItem": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "current": {"type": "boolean"},
+        "required": {"type": "boolean"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "text": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "version_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["ref", "current", "required"],
+      "additionalProperties": false
+    },
+    "Context": {
+      "type": "object",
+      "properties": {
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "context_version": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"},
+        "complete": {"type": "boolean"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ContextItem"}, "maxItems": 100},
+        "missing_required": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1000}, "maxItems": 100},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]},
+        "generated_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["task_id", "task_revision", "context_version", "complete", "items", "missing_required", "next_cursor", "generated_at"],
+      "additionalProperties": false
+    },
+    "ContextCheck": {
+      "type": "object",
+      "properties": {
+        "context_version": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"},
+        "task_revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["context_version", "task_revision"],
+      "additionalProperties": false
+    },
+    "Folder": {
+      "type": "object",
+      "properties": {
+        "folder_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "parent_folder_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "archived_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["folder_id", "name", "revision", "created_at", "parent_folder_id"],
+      "additionalProperties": false
+    },
+    "FolderCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "parent_folder_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "FolderEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "parent_folder_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "UploadCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 255},
+        "media_type": {"type": "string", "minLength": 1, "maxLength": 127},
+        "size_bytes": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$",
+          "description": "Unsigned canonical decimal in the signed PostgreSQL bigint range. A semantic range check rejects values over 9223372036854775807."
+        },
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "artifact_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "expected_artifact_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "folder_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_task_revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["name", "media_type", "size_bytes", "sha256"],
+      "additionalProperties": false,
+      "dependentRequired": {
+        "task_id": ["ownership", "expected_task_revision"],
+        "ownership": ["task_id", "expected_task_revision"],
+        "artifact_id": ["expected_artifact_revision"],
+        "expected_artifact_revision": ["artifact_id"]
+      }
+    },
+    "Upload": {
+      "type": "object",
+      "properties": {
+        "upload_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "status": {"type": "string", "enum": ["awaiting_bytes", "staged", "published", "aborted", "expired"]},
+        "expected_size_bytes": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$",
+          "description": "Unsigned canonical decimal in the signed PostgreSQL bigint range. A semantic range check rejects values over 9223372036854775807."
+        },
+        "expected_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      },
+      "required": ["upload_id", "expires_at", "status", "expected_size_bytes", "expected_sha256"],
+      "additionalProperties": false
+    },
+    "Artifact": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "current_version_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 255},
+        "status": {"type": "string", "enum": ["published", "archived"]},
+        "owner": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "folder_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["artifact_id", "revision", "current_version_id", "name", "status", "owner"],
+      "additionalProperties": false
+    },
+    "ArtifactVersion": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "artifact_version_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 255},
+        "media_type": {"type": "string", "minLength": 1, "maxLength": 127},
+        "size_bytes": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$",
+          "description": "Unsigned canonical decimal in the signed PostgreSQL bigint range. A semantic range check rejects values over 9223372036854775807."
+        },
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "author": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "supersedes": {"$ref": "./common.schema.json#/$defs/Id"},
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "tombstoned_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["artifact_id", "artifact_version_id", "revision", "name", "media_type", "size_bytes", "sha256", "created_at", "author"],
+      "additionalProperties": false
+    },
+    "ArtifactEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "folder_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "GitLinkInput": {
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string", "enum": ["branch", "commit", "diff", "pull_request", "review", "ci", "merge", "worktree"]},
+        "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 200},
+        "url": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"},
+        "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+        "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+        "worktree": {
+          "type": "object",
+          "properties": {
+            "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+            "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+            "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+            "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["repository_id"],
+          "additionalProperties": false
+        },
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["kind", "repository_id", "summary"],
+      "additionalProperties": false
+    },
+    "GitLink": {
+      "type": "object",
+      "properties": {
+        "git_link_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "kind": {"type": "string", "enum": ["branch", "commit", "diff", "pull_request", "review", "ci", "merge", "worktree"]},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "state": {"$ref": "./common.schema.json#/$defs/EvidenceStatus"},
+        "reported_by": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "reported_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "url": {"type": "string", "format": "uri", "maxLength": 2048, "pattern": "^https://"},
+        "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+        "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+        "worktree": {
+          "type": "object",
+          "properties": {
+            "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "worktree_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+            "commit": {"type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"},
+            "dirty_paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100},
+            "evidence_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["repository_id"],
+          "additionalProperties": false
+        },
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "verified_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["git_link_id", "repository_id", "kind", "revision", "state", "reported_by", "reported_at"],
+      "additionalProperties": false
+    },
+    "ExternalIntent": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "create_branch",
+            "create_worktree",
+            "create_pull_request",
+            "merge",
+            "rebase",
+            "force_push",
+            "reset",
+            "delete_branch",
+            "deploy",
+            "revert"
+          ]
+        },
+        "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "target_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+        "confirmation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "checkpoint_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "related": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["action", "repository_id", "reason"],
+      "additionalProperties": false,
+      "dependentRequired": {"ownership": ["task_id", "expected_revision", "checkpoint_id"]},
+      "allOf": [
+        {
+          "if": {"properties": {"action": {"enum": ["merge", "force_push", "reset", "delete_branch", "deploy", "revert"]}}},
+          "then": {"required": ["confirmation_id", "target_ref"]}
+        }
+      ]
+    },
+    "ExternalEvidence": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "outcome": {"type": "string", "enum": ["confirmed", "failed", "unknown"]},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["expected_revision", "outcome", "reason"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"outcome": {"const": "confirmed"}}},
+          "then": {"required": ["evidence"], "properties": {"evidence": {"minItems": 1}}}
+        }
+      ]
+    },
+    "ExternalOperation": {
+      "type": "object",
+      "properties": {
+        "external_operation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "state": {"$ref": "./common.schema.json#/$defs/ExternalState"},
+        "action": {
+          "type": "string",
+          "enum": [
+            "create_branch",
+            "create_worktree",
+            "create_pull_request",
+            "merge",
+            "rebase",
+            "force_push",
+            "reset",
+            "delete_branch",
+            "deploy",
+            "revert"
+          ]
+        },
+        "repository_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "actor": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "reconciled_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["external_operation_id", "revision", "state", "action", "repository_id", "created_at", "actor"],
+      "additionalProperties": false
+    },
+    "Integration": {
+      "type": "object",
+      "properties": {
+        "integration_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "kind": {"type": "string", "enum": ["runner", "adapter", "git_connector"]},
+        "status": {"type": "string", "enum": ["active", "degraded", "disabled", "unknown"]},
+        "capabilities": {"$ref": "#/$defs/Negotiated"},
+        "version": {"type": "string", "minLength": 1, "maxLength": 200},
+        "last_seen_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["integration_id", "name", "revision", "kind", "status", "capabilities"],
+      "additionalProperties": false
+    },
+    "IntegrationCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "kind": {"type": "string", "enum": ["runner", "adapter", "git_connector"]},
+        "version": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": ["name", "kind"],
+      "additionalProperties": false
+    },
+    "IntegrationEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "enabled": {"type": "boolean"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "enabled", "reason"],
+      "additionalProperties": false
+    },
+    "IntegrationReport": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"type": "string", "enum": ["active", "degraded", "unknown"]},
+        "negotiation": {
+          "type": "object",
+          "properties": {
+            "client_kind": {"type": "string", "enum": ["api", "cli", "mcp_stdio", "mcp_http", "runner", "adapter"]},
+            "client_version": {"type": "string", "minLength": 1, "maxLength": 200},
+            "versions": {
+              "type": "array",
+              "items": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"},
+              "maxItems": 20,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "capabilities": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "harness": {"type": "string", "minLength": 1, "maxLength": 200},
+            "adapter_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["client_kind", "client_version", "versions", "capabilities"],
+          "additionalProperties": false
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "status", "negotiation"],
+      "additionalProperties": false
+    },
+    "ControlRequest": {
+      "type": "object",
+      "properties": {
+        "action": {"type": "string", "enum": ["launch", "pause", "resume", "stop", "kill"]},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "session_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "integration_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["action", "reason"],
+      "allOf": [
+        {
+          "if": {"properties": {"action": {"const": "launch"}}},
+          "then": {"required": ["integration_id"]},
+          "else": {"required": ["session_id"]}
+        }
+      ],
+      "additionalProperties": false
+    },
+    "ControlBinding": {
+      "type": "object",
+      "properties": {
+        "runner_principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "session_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "process_instance_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "command_generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["runner_principal_id", "process_instance_id", "command_generation"],
+      "additionalProperties": false
+    },
+    "ControlEvidence": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "state": {"type": "string", "enum": ["acknowledged", "confirmed", "failed", "unknown"]},
+        "binding": {"$ref": "#/$defs/ControlBinding"},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "state", "binding"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"state": {"const": "confirmed"}}},
+          "then": {
+            "required": ["evidence"],
+            "properties": {"evidence": {"minItems": 1}, "binding": {"required": ["session_id"]}}
+          }
+        }
+      ]
+    },
+    "Control": {
+      "type": "object",
+      "properties": {
+        "control_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "agent_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "action": {"type": "string", "enum": ["launch", "pause", "resume", "stop", "kill"]},
+        "state": {"$ref": "./common.schema.json#/$defs/ControlState"},
+        "requested_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "binding": {"$ref": "#/$defs/ControlBinding"},
+        "session_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "integration_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        }
+      },
+      "required": ["control_id", "agent_id", "revision", "action", "state", "requested_at", "binding"],
+      "additionalProperties": false
+    },
+    "QuotaPoolCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "provider": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "safe_provider_reference": {"type": "string", "minLength": 1, "maxLength": 200},
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "visibility": {"type": "string", "enum": ["private", "workspace_availability", "workspace_detail"]},
+        "model": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": ["name", "provider", "safe_provider_reference", "metric", "unit", "window", "visibility"],
+      "additionalProperties": false
+    },
+    "QuotaPoolEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "visibility": {"type": "string", "enum": ["private", "workspace_availability", "workspace_detail"]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": ["expected_revision", "visibility"],
+      "additionalProperties": false
+    },
+    "QuotaMembership": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "agent_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "agent_ids", "reason"],
+      "additionalProperties": false
+    },
+    "QuotaPool": {
+      "type": "object",
+      "properties": {
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "availability": {"$ref": "./common.schema.json#/$defs/QuotaAvailability"},
+        "freshness": {"$ref": "./common.schema.json#/$defs/QuotaFreshness"},
+        "mapping": {"type": "string", "enum": ["confirmed", "pool_mapping_unknown"]},
+        "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "model": {"type": "string", "minLength": 1, "maxLength": 200},
+        "provider": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "safe_provider_reference": {"type": "string", "minLength": 1, "maxLength": 200},
+        "agent_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+        "latest_observation": {"$ref": "#/$defs/QuotaObservation"}
+      },
+      "required": ["pool_id", "name", "revision", "metric", "unit", "window", "availability", "freshness", "mapping"],
+      "additionalProperties": false
+    },
+    "QuotaObservationInput": {
+      "type": "object",
+      "properties": {
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "observed_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]},
+        "source_kind": {"type": "string", "enum": ["official_api", "documented_output", "supported_adapter", "manual", "estimate"]},
+        "source_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+        "confidence": {"type": "string", "enum": ["reported", "estimated", "unknown"]},
+        "used": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "remaining": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "utilization": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "availability": {"$ref": "./common.schema.json#/$defs/QuotaAvailability"},
+        "rate_limited": {"type": "boolean"},
+        "model": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]},
+        "overage_basis": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "source_observation_id": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": [
+        "pool_id",
+        "metric",
+        "unit",
+        "window",
+        "observed_at",
+        "source_kind",
+        "source_ref",
+        "confidence",
+        "used",
+        "limit",
+        "remaining",
+        "utilization",
+        "availability",
+        "rate_limited"
+      ],
+      "allOf": [
+        {
+          "if": {"properties": {"source_kind": {"enum": ["manual", "estimate"]}}},
+          "then": {"properties": {"availability": {"not": {"const": "exhausted"}}}}
+        }
+      ],
+      "additionalProperties": false
+    },
+    "QuotaObservation": {
+      "type": "object",
+      "properties": {
+        "observation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "received_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "freshness": {"$ref": "./common.schema.json#/$defs/QuotaFreshness"},
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "observed_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]},
+        "source_kind": {"type": "string", "enum": ["official_api", "documented_output", "supported_adapter", "manual", "estimate"]},
+        "source_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+        "confidence": {"type": "string", "enum": ["reported", "verified", "estimated", "unknown"]},
+        "used": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "remaining": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "utilization": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        },
+        "availability": {"$ref": "./common.schema.json#/$defs/QuotaAvailability"},
+        "rate_limited": {"type": "boolean"},
+        "model": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]},
+        "overage_basis": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "source_observation_id": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": [
+        "observation_id",
+        "received_at",
+        "freshness",
+        "pool_id",
+        "metric",
+        "unit",
+        "window",
+        "observed_at",
+        "source_kind",
+        "source_ref",
+        "confidence",
+        "used",
+        "limit",
+        "remaining",
+        "utilization",
+        "availability",
+        "rate_limited"
+      ],
+      "additionalProperties": false
+    },
+    "AgentQuota": {
+      "type": "object",
+      "properties": {
+        "agent_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "mapping": {"type": "string", "enum": ["confirmed", "pool_mapping_unknown"]},
+        "availability": {"$ref": "./common.schema.json#/$defs/QuotaAvailability"},
+        "pools": {"type": "array", "items": {"$ref": "#/$defs/QuotaPool"}, "maxItems": 100}
+      },
+      "required": ["agent_id", "mapping", "availability", "pools"],
+      "additionalProperties": false
+    },
+    "BudgetInput": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "limit": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+          "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["name", "metric", "unit", "window", "limit", "expected_revision"],
+      "additionalProperties": false
+    },
+    "Budget": {
+      "type": "object",
+      "properties": {
+        "budget_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "limit": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+          "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+        },
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "used": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+              "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+            },
+            {"type": "null"}
+          ]
+        }
+      },
+      "required": ["budget_id", "name", "revision", "metric", "unit", "window", "limit"],
+      "additionalProperties": false
+    },
+    "QuotaAlertInput": {
+      "type": "object",
+      "properties": {
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "threshold": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+          "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+        },
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "enabled": {"type": "boolean"},
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["pool_id", "threshold", "metric", "enabled", "expected_revision"],
+      "additionalProperties": false
+    },
+    "QuotaAlertRule": {
+      "type": "object",
+      "properties": {
+        "rule_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "threshold": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+          "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+        },
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "enabled": {"type": "boolean"}
+      },
+      "required": ["rule_id", "revision", "pool_id", "threshold", "metric", "enabled"],
+      "additionalProperties": false
+    },
+    "QuotaAlert": {
+      "type": "object",
+      "properties": {
+        "alert_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "rule_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "availability": {"$ref": "./common.schema.json#/$defs/QuotaAvailability"},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["alert_id", "pool_id", "rule_id", "window", "availability", "created_at"],
+      "additionalProperties": false
+    },
+    "AuditRecord": {
+      "type": "object",
+      "properties": {
+        "audit_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "actor": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "action": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "result": {"type": "string", "enum": ["succeeded", "denied", "failed"]},
+        "request_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "workspace_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "operation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "source": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "correlation_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["audit_id", "at", "actor", "action", "result", "request_id"],
+      "additionalProperties": false
+    },
+    "SearchHit": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "snippet": {"type": "string", "maxLength": 500}
+      },
+      "required": ["ref", "title"],
+      "additionalProperties": false
+    },
+    "Operation": {
+      "type": "object",
+      "properties": {
+        "operation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "operation_type": {"type": "string", "pattern": "^[a-z][A-Za-z0-9]{0,100}$"},
+        "status": {"type": "string", "enum": ["pending", "committed", "rejected", "unknown"]},
+        "created_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "outcome_code": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}
+      },
+      "required": ["operation_id", "operation_type", "status", "created_at"],
+      "additionalProperties": false
+    },
+    "DeadLetter": {
+      "type": "object",
+      "properties": {
+        "dead_letter_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "event_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "attempts": {"type": "integer", "minimum": 1},
+        "safe_reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "recorded_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "status": {"type": "string", "enum": ["dead", "redrive_queued", "resolved"]}
+      },
+      "required": ["dead_letter_id", "revision", "event_id", "attempts", "safe_reason", "recorded_at", "status"],
+      "additionalProperties": false
+    },
+    "ServicePrincipal": {
+      "type": "object",
+      "properties": {
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "status": {"type": "string", "enum": ["active", "revoked"]},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["principal_id", "name", "revision", "status", "authority"],
+      "additionalProperties": false
+    },
+    "ServiceCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["name", "authority"],
+      "additionalProperties": false
+    },
+    "ResourceRelease": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["expected_revision", "reason"],
+      "additionalProperties": false
+    },
+    "UploadPublish": {
+      "type": "object",
+      "properties": {
+        "expected_artifact_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_task_revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "additionalProperties": false
+    },
+    "LeaseRelease": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "checkpoint_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["ownership", "expected_revision", "reason"],
+      "additionalProperties": false
+    },
+    "ExternalSubmit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_task_revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "OwnedContext": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "context_version": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["ownership", "expected_revision", "context_version"],
+      "additionalProperties": false
+    },
+    "ControlSubmission": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "state": {"type": "string", "enum": ["acknowledged", "confirmed", "failed", "unknown"]},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+              "id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+              "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+          },
+          "maxItems": 100
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["expected_revision", "state"],
+      "additionalProperties": false
+    },
+    "Projection": {
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string", "enum": ["workspace", "project", "task", "inbox"]},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "task_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "subscription_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["kind"],
+      "additionalProperties": false,
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "project"}}}, "then": {"required": ["project_id"], "not": {"required": ["task_id"]}}},
+        {"if": {"properties": {"kind": {"const": "task"}}}, "then": {"required": ["task_id"], "not": {"required": ["project_id"]}}},
+        {
+          "if": {"properties": {"kind": {"enum": ["workspace", "inbox"]}}},
+          "then": {"not": {"anyOf": [{"required": ["project_id"]}, {"required": ["task_id"]}]}}
+        }
+      ]
+    },
+    "SnapshotObject": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "scope": {"const": "visible"},
+        "value": {"type": "object"}
+      },
+      "required": ["ref", "scope", "value"],
+      "oneOf": [
+        {"properties": {"ref": {"properties": {"kind": {"const": "workspace"}}}, "value": {"$ref": "#/$defs/Workspace"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "project"}}}, "value": {"$ref": "#/$defs/Project"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "repository"}}}, "value": {"$ref": "#/$defs/Repository"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "agent"}}}, "value": {"$ref": "#/$defs/Agent"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "session"}}}, "value": {"$ref": "#/$defs/Session"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "task"}}}, "value": {"$ref": "#/$defs/Task"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "lease"}}}, "value": {"$ref": "#/$defs/Lease"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "resource_lock"}}}, "value": {"$ref": "#/$defs/ResourceLock"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "conflict"}}}, "value": {"$ref": "#/$defs/Conflict"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "checkpoint"}}}, "value": {"$ref": "#/$defs/Checkpoint"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "recovery"}}}, "value": {"$ref": "#/$defs/Recovery"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "result"}}}, "value": {"$ref": "#/$defs/TaskResult"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "review"}}}, "value": {"$ref": "#/$defs/Review"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "message"}}}, "value": {"$ref": "#/$defs/Message"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "inbox_item"}}}, "value": {"$ref": "#/$defs/InboxItem"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "knowledge"}}}, "value": {"$ref": "#/$defs/KnowledgeVersion"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "folder"}}}, "value": {"$ref": "#/$defs/Folder"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "artifact"}}}, "value": {"$ref": "#/$defs/Artifact"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "git_link"}}}, "value": {"$ref": "#/$defs/GitLink"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "external_operation"}}}, "value": {"$ref": "#/$defs/ExternalOperation"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "quota_pool"}}}, "value": {"$ref": "#/$defs/QuotaPool"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "budget"}}}, "value": {"$ref": "#/$defs/Budget"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "integration"}}}, "value": {"$ref": "#/$defs/Integration"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "control"}}}, "value": {"$ref": "#/$defs/Control"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "subscription"}}}, "value": {"$ref": "#/$defs/Subscription"}}},
+        {"properties": {"ref": {"properties": {"kind": {"const": "group"}}}, "value": {"$ref": "#/$defs/Group"}}}
+      ],
+      "additionalProperties": false
+    },
+    "SnapshotPage": {
+      "type": "object",
+      "properties": {
+        "snapshot_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "projection": {"$ref": "#/$defs/Projection"},
+        "as_of": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/SnapshotObject"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]},
+        "resume_cursor": {"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}
+      },
+      "required": ["snapshot_id", "projection", "as_of", "items", "next_cursor"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"next_cursor": {"type": "null"}}},
+          "then": {"required": ["resume_cursor"]},
+          "else": {"not": {"required": ["resume_cursor"]}}
+        }
+      ]
+    },
+    "JsonRpcRequest": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "method": {"type": "string", "minLength": 1, "maxLength": 200},
+        "id": {"type": ["string", "integer"]},
+        "params": {"type": "object"}
+      },
+      "required": ["jsonrpc", "method"],
+      "additionalProperties": false
+    },
+    "JsonRpcResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"jsonrpc": {"const": "2.0"}, "id": {"type": ["string", "integer"]}, "result": {"type": "object"}},
+          "required": ["jsonrpc", "id", "result"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {"const": "2.0"},
+            "id": {"type": ["string", "integer", "null"]},
+            "error": {
+              "type": "object",
+              "properties": {"code": {"type": "integer"}, "message": {"type": "string", "minLength": 1, "maxLength": 1000}, "data": {}},
+              "required": ["code", "message"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["jsonrpc", "id", "error"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Group": {
+      "type": "object",
+      "properties": {
+        "group_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "member_principal_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+        "archived_at": {"$ref": "./common.schema.json#/$defs/Timestamp"}
+      },
+      "required": ["group_id", "name", "revision"],
+      "additionalProperties": false
+    },
+    "GroupCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "member_principal_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "GroupEdit": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "member_principal_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true}
+      },
+      "required": ["expected_revision"],
+      "additionalProperties": false
+    },
+    "ProjectAccess": {
+      "type": "object",
+      "properties": {
+        "project_grant_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        },
+        "status": {"type": "string", "enum": ["active", "revoked"]}
+      },
+      "required": ["project_grant_id", "project_id", "principal_id", "revision", "authority", "status"],
+      "additionalProperties": false
+    },
+    "ProjectAccessCreate": {
+      "type": "object",
+      "properties": {
+        "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "authority": {
+          "type": "object",
+          "properties": {
+            "scopes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "project_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "task_ids": {"type": "array", "items": {"$ref": "./common.schema.json#/$defs/Id"}, "maxItems": 100, "uniqueItems": true},
+            "resource_prefixes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 100}
+          },
+          "required": ["scopes"],
+          "additionalProperties": false
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["principal_id", "authority", "reason"],
+      "additionalProperties": false
+    },
+    "TaskFailure": {
+      "type": "object",
+      "properties": {
+        "ownership": {
+          "type": "object",
+          "properties": {
+            "attempt_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "lease_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "generation": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["attempt_id", "lease_id", "generation"],
+          "additionalProperties": false
+        },
+        "expected_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "checkpoint_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["ownership", "expected_revision", "reason"],
+      "additionalProperties": false
+    },
+    "BudgetCreate": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "window": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/WindowKind"},
+            "semantics": {"$ref": "./common.schema.json#/$defs/WindowSemantics"},
+            "duration_seconds": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 315576000}, {"type": "null"}]},
+            "reset_at": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Timestamp"}, {"type": "null"}]}
+          },
+          "required": ["kind", "semantics", "duration_seconds", "reset_at"],
+          "additionalProperties": false
+        },
+        "limit": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+          "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+        },
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["name", "metric", "unit", "window", "limit"],
+      "additionalProperties": false
+    },
+    "QuotaAlertRuleCreate": {
+      "type": "object",
+      "properties": {
+        "pool_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "threshold": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,23})(\\.[0-9]{1,12})?$",
+          "description": "Nonnegative decimal quantity. Unit and source determine scale, precision and valid overage."
+        },
+        "metric": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "enabled": {"type": "boolean"}
+      },
+      "required": ["pool_id", "threshold", "metric", "enabled"],
+      "additionalProperties": false
+    },
+    "WorkspacePage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Workspace"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "InvitationPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Invitation"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "MembershipPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Membership"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ProjectPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Project"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "RepositoryPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Repository"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "CredentialsPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Credentials"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "AgentPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Agent"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "SessionPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Session"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "TaskPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Task"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ReadinessPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Readiness"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "LeasePage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Lease"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ResourceLockPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ResourceLock"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ConflictPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Conflict"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "CheckpointPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Checkpoint"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "TaskResultPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/TaskResult"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ReviewPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Review"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "MessagePage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Message"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "InboxItemPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/InboxItem"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "SubscriptionPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Subscription"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "KnowledgeVersionPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/KnowledgeVersion"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "FolderPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Folder"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ArtifactPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Artifact"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ArtifactVersionPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ArtifactVersion"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "GitLinkPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/GitLink"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ExternalOperationPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ExternalOperation"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "IntegrationPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Integration"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ControlPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Control"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "QuotaPoolPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/QuotaPool"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "QuotaObservationPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/QuotaObservation"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "BudgetPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Budget"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "QuotaAlertRulePage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/QuotaAlertRule"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "QuotaAlertPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/QuotaAlert"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "AuditRecordPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/AuditRecord"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "SearchHitPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/SearchHit"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "DeadLetterPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/DeadLetter"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "ProjectAccessPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ProjectAccess"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "RecoveryPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Recovery"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "GroupPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Group"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    }
+  }
+}

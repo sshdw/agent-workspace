@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workspace v1 structured error",
+  "$defs": {
+    "Code": {
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "cursor_invalid",
+        "version_invalid",
+        "authentication_required",
+        "invalid_credential",
+        "permission_denied",
+        "csrf_failed",
+        "origin_rejected",
+        "not_found",
+        "version_unsupported",
+        "revision_conflict",
+        "invalid_transition",
+        "dependency_cycle",
+        "dependency_incomplete",
+        "claim_conflict",
+        "stale_fence",
+        "scheduling_held",
+        "resource_conflict",
+        "last_owner",
+        "context_stale",
+        "review_required",
+        "idempotency_conflict",
+        "operation_pending",
+        "external_outcome_unknown",
+        "scope_changed",
+        "upload_state_conflict",
+        "quota_blocked",
+        "cursor_expired",
+        "snapshot_expired",
+        "idempotency_expired",
+        "secret_already_issued",
+        "precondition_required",
+        "payload_too_large",
+        "snapshot_too_large",
+        "media_type_unsupported",
+        "invalid_reference",
+        "integrity_mismatch",
+        "capability_unsupported",
+        "capability_unavailable",
+        "recovery_blocked",
+        "rate_limited",
+        "service_unavailable"
+      ]
+    },
+    "FieldViolation": {
+      "type": "object",
+      "properties": {
+        "pointer": {"type": "string", "maxLength": 500},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}
+      },
+      "required": ["pointer", "reason"],
+      "additionalProperties": false
+    },
+    "Details": {
+      "type": "object",
+      "properties": {
+        "field_violations": {"type": "array", "items": {"$ref": "#/$defs/FieldViolation"}, "maxItems": 30},
+        "current_revision": {"$ref": "./common.schema.json#/$defs/Revision"},
+        "retry_after_seconds": {"type": "integer", "minimum": 1},
+        "supported_versions": {"type": "array", "items": {"type": "string", "pattern": "^1\\.(0|[1-9][0-9]{0,5})$"}, "maxItems": 20},
+        "conflict_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "operation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "external_operation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "resync_required": {"type": "boolean"},
+        "capability": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "reasons": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"}, "maxItems": 30}
+      },
+      "additionalProperties": false
+    },
+    "Error": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {"$ref": "#/$defs/Code"},
+            "message": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "request_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "details": {"$ref": "#/$defs/Details"}
+          },
+          "required": ["code", "message", "request_id"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["error"],
+      "additionalProperties": false
+    }
+  },
+  "$ref": "#/$defs/Error"
+}

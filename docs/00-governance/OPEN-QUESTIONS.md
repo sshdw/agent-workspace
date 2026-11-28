@@ -22,6 +22,8 @@ Implementation details remain open under TBD-01–05 and TBD-12. The English con
 
 ### OQ-002 — Define ownership for a basic or manual client
 
+**Wave 2 design disposition.** The selected conservative design is recorded in [ADR-0003](../02-architecture/ADR/ADR-0003-SECURITY-AND-RECOVERY.md). Independent foundation review and the observed runtime evidence below remain separate gates.
+
 **Contract gap.** Concept §6 allows a bridge or explicitly manual assignment for clients without background heartbeat. Sections 13–14 require a lease for `claimed` and `working` and distinguish assignment from exclusive ownership. Section 26 allows an explicit renew operation. These can coexist, but the sources do not define what a client that cannot renew may do with an assignment or what happens when it attempts a protected mutation after disconnect. DEC-005 requires access without a Runner. [Concept §§6–7, 13–14, 24, 26, 36, 44 E2E-02–04/07/21][concept] · [DEC-005][decisions]
 
 **Blocking impact.** Stage 3 client workflows and the task, auth, lease, and recovery contracts need the same definition of who can execute and publish work. An unresolved interpretation can silently bypass fencing or make Basic support depend on a Runner.
@@ -32,25 +34,31 @@ Implementation details remain open under TBD-01–05 and TBD-12. The English con
 
 ### OQ-003 — Decide precedence for overlapping paths in different worktrees on the same branch
 
+**Owner decision approved on 2026-11-27.** See [ADR-0004](../02-architecture/ADR/ADR-0004-DOMAIN-BOUNDARIES.md) for the binding policy. Detailed contracts and verification remain tracked below.
+
 **Policy ambiguity.** DEC-011 specifies a block or audited override in the same `worktree/branch` and a warning in different worktrees. Those descriptions overlap when worktree identities differ and the declared branch identity matches, such as observations from separate clones or hosts. Section 15 separates local-access collision from integration risk and leaves identity and policy to the contract. The sources leave precedence in this case unresolved. [Concept §§12, 15, 22, 26, 44 E2E-06][concept] · [DEC-009, DEC-011][decisions]
 
 **Blocking impact.** Resource overlap, exact Git/worktree semantics, lock enforcement, conflict warnings, and override UI have different behavior depending on which rule wins.
 
-**Options for owner review.** Give same-worktree collision precedence and treat same-branch overlap across verified independent worktrees as integration risk. Alternatively, let a matching canonical branch require a block or authorized override across worktrees. In either case, define missing, detached, stale, or untrusted Git metadata behavior explicitly. Hub policy controls its own locks and claims, while physical write restrictions require a verified enforcement mechanism.
+**Contract follow-through.** Define missing, detached, stale, and untrusted Git metadata behavior in the resource and Git contracts. Preserve the distinction between advisory Hub coordination and verified physical enforcement.
 
 **Owner and closure.** Product owner with the Git and resource contract owner, Wave 2 policy decision and Wave 3 integration evidence. Approve a repository/worktree/branch identity and overlap matrix covering same and different path scopes, hosts, case and symlinks, stale or missing evidence, authorized override, and lease release. Verify representative same-worktree and cross-worktree cases with real Git before attesting integration behavior.
 
 ### OQ-004 — Specify task pause and external process control
 
+**Owner decision approved on 2026-11-27.** See [ADR-0004](../02-architecture/ADR/ADR-0004-DOMAIN-BOUNDARIES.md) for the binding policy. Detailed contracts and verification remain tracked below.
+
 **Contract gap.** Concept §38 exposes a task pause action and separate capability-gated external pause/stop/kill/launch. Section 13 has no `paused` state or pause transition. Section 24 describes behavior when a managed runner's authorization expires without supplying a task-pause contract. Acknowledgment of a process-control request is distinct from evidence of process state. [Concept §§6–7, 13, 24, 26–27, 38, 44 E2E-22][concept] · [DEC-005][decisions]
 
 **Blocking impact.** `STATE-MACHINES.md`, the API, permissions, Runner behavior, and the Human UI need consistent lease and resume semantics. Unsupported process control must still leave a usable coordination action.
 
-**Options to evaluate.** Add an explicit pausable task state with defined transitions and finite lease treatment, or express pause as a scheduling hold with an existing blocked or recovery transition when current ownership changes. Choose independently whether each managed integration can confirm a process control request and how its outcome is reported.
+**Contract follow-through.** Specify the authorized hold transition, the incumbent lease operations, and the recovery or release path. Verify process control independently for each managed client.
 
 **Owner and closure.** Product owner with the task contract owner, Wave 2 semantics and Wave 3 capability mapping. Approve task pause/resume authority, effects on leases, generations, locks, assignments and checkpoints, the behavior on reconnect and concurrent cancel/expiry, and the separate requested/acknowledged/confirmed/failed/unknown lifecycle states. Acceptance includes a supported and an unsupported process-control path, and demonstrates the allowed coordination action in the unsupported case.
 
 ### OQ-005 — Define the replay and snapshot boundary
+
+**Wave 2 design disposition.** The selected conservative design is recorded in [ADR-0003](../02-architecture/ADR/ADR-0003-SECURITY-AND-RECOVERY.md). Independent foundation review and the observed runtime evidence below remain separate gates.
 
 **Contract gap.** DEC-010 selects SSE and cursor replay over the durable outbox. Section 28 also requires explicit snapshot/resync after cursor retention expires, at-least-once deduplication, a bounded ordering guarantee, permission-aware delivery, and a contract for ACK. Neither source fixes the atomic relationship between the snapshot and the resume position, nor the corresponding authorization and protocol behavior. [Concept §§16–17, 23–24, 28–29, 39, 42, 44 E2E-11/16/19][concept] · [DEC-007, DEC-010][decisions]
 
@@ -61,6 +69,8 @@ Implementation details remain open under TBD-01–05 and TBD-12. The English con
 **Owner and closure.** Events contract owner, Wave 2 protocol and transaction rules with Wave 3 consumer behavior. Approve compatible `EVENT-SCHEMA.md`, `API-SPEC.md`, `CONCURRENCY-SPEC.md`, and retention rules. Require tests for connected and disconnected clients, a concurrent commit during snapshot, cursor expiry, duplicate delivery, revoked access, and Hub restart, with no silent gap or unauthorized disclosure.
 
 ### OQ-006 — Bind revocation, fencing, and recovery
+
+**Wave 2 design disposition.** The selected conservative design is recorded in [ADR-0003](../02-architecture/ADR/ADR-0003-SECURITY-AND-RECOVERY.md). Independent foundation review and the observed runtime evidence below remain separate gates.
 
 **Contract gap.** DEC-008 requires instant agent API-token revocation. Section 9 requires halting new grants, invalidating affected credentials and leases by policy, preserving audit, and offering recovery. Sections 26–29 specify fenced writes and reconciliation for ambiguous external effects. The sources leave the invalidation boundary for in-flight operations, multiple credentials and sessions, delegated identities, and connected streams to contract design. [Concept §§9–11, 17, 24, 26–29, 39, 43, 44 E2E-07/10/16/19–20][concept] · [DEC-005, DEC-008][decisions]
 
