@@ -22,7 +22,7 @@ const MIGRATION_TIMEOUT: Duration = Duration::from_secs(60);
 // Digest of the catalog projection below after applying the canonical migration to a
 // disposable PostgreSQL 18.7 database with these same deparser settings.
 const FOUNDATION_CATALOG_SHA256: &str =
-    "f0d3305001f50501885d4c400a888d266e7c11768534de2656c057f2f8fb4619";
+    "0a12eb1b098adc719a65cde3e1118036cabf290053cd424b2b819dbf405fbd2e";
 const CATALOG_SETTINGS: [(&str, &str); 5] = [
     ("search_path", "pg_catalog,pg_temp"),
     ("quote_all_identifiers", "off"),
@@ -153,11 +153,16 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
             .connect()
             .await
             .map_err(|_| MigrationError::Unavailable)?;
-        let version: String = sqlx::query_scalar("SHOW server_version_num")
-            .fetch_one(&mut connection)
-            .await
-            .map_err(|_| MigrationError::Unavailable)?;
-        if version != POSTGRES_VERSION {
+        let compatible: bool = sqlx::query_scalar(
+            "SELECT current_setting('server_version_num') = $1
+                AND current_setting('session_replication_role') IN ('origin', 'local')
+                AND current_setting('transaction_read_only') = 'off'",
+        )
+        .bind(POSTGRES_VERSION)
+        .fetch_one(&mut connection)
+        .await
+        .map_err(|_| MigrationError::Unavailable)?;
+        if !compatible {
             return Err(MigrationError::Incompatible);
         }
         migrator()
@@ -188,12 +193,18 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
 // Catalog OIDs are join keys only. The projection carries no owners, ACLs or tenant rows.
 const SCHEMA_QUERY: &str = r#"
 WITH aw_schema AS MATERIALIZED (
-    SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'aw'
+    SELECT oid, nspowner FROM pg_catalog.pg_namespace WHERE nspname = 'aw'
 ), relations AS MATERIALIZED (
     SELECT c.* FROM pg_catalog.pg_class c JOIN aw_schema s ON s.oid = c.relnamespace
 ), domains AS MATERIALIZED (
     SELECT t.* FROM pg_catalog.pg_type t JOIN aw_schema s ON s.oid = t.typnamespace
     WHERE t.typtype = 'd'
+), object_owners(owner) AS (
+    SELECT nspowner FROM aw_schema
+    UNION SELECT relowner FROM relations
+    UNION SELECT typowner FROM domains
+    UNION SELECT relowner FROM pg_catalog.pg_class
+          WHERE oid = to_regclass('public._sqlx_migrations')
 ), catalog_rows(entry) AS (
     SELECT jsonb_build_array('relation', r.relname, r.relkind, r.relpersistence,
                              r.relrowsecurity, r.relforcerowsecurity, r.relispartition,
@@ -227,6 +238,18 @@ WITH aw_schema AS MATERIALIZED (
     SELECT jsonb_build_array('index', r.relname, i.indisvalid, i.indisready, i.indislive,
                              pg_get_indexdef(r.oid, 0, false))::text
     FROM relations r JOIN pg_catalog.pg_index i ON i.indexrelid = r.oid
+    UNION ALL
+    -- Internal FK trigger names embed OIDs. The constraint, event and function identify them.
+    SELECT jsonb_build_array('trigger', r.relname, cn.nspname, cr.relname, c.conname,
+                             CASE WHEN NOT t.tgisinternal THEN t.tgname END,
+                             pn.nspname, p.proname, t.tgtype, t.tgenabled, t.tgisinternal,
+                             t.tgdeferrable, t.tginitdeferred)::text
+    FROM relations r JOIN pg_catalog.pg_trigger t ON t.tgrelid = r.oid
+    JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
+    LEFT JOIN pg_catalog.pg_constraint c ON c.oid = t.tgconstraint
+    LEFT JOIN pg_catalog.pg_class cr ON cr.oid = c.conrelid
+    LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = c.connamespace
 ), bounded AS MATERIALIZED (
     SELECT CASE WHEN octet_length(entry) <= 4096 THEN entry END AS entry
     FROM catalog_rows LIMIT 4097
@@ -237,6 +260,8 @@ WITH aw_schema AS MATERIALIZED (
     FROM bounded
 )
 SELECT current_setting('server_version_num') = $1
+    AND current_setting('session_replication_role') IN ('origin', 'local')
+    AND current_setting('transaction_read_only') = 'off'
     AND has_schema_privilege('aw', 'USAGE')
     AND (SELECT count(*) = 1 AND bool_and(version = $2 AND success AND checksum = $3)
          FROM public._sqlx_migrations)
@@ -247,11 +272,17 @@ SELECT current_setting('server_version_num') = $1
                OR pg_has_role(session_user, r.oid, 'SET')
                OR pg_has_role(session_user, r.oid, 'MEMBER WITH ADMIN OPTION'))
           AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls
+               OR has_parameter_privilege(r.oid, 'session_replication_role', 'SET')
                OR has_schema_privilege(r.oid, 'aw', 'CREATE')
                OR has_table_privilege(
                    r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER'
                )
-               OR has_any_column_privilege(r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE'))
+               OR has_any_column_privilege(r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE')
+               OR EXISTS (SELECT FROM object_owners o WHERE pg_has_role(r.oid, o.owner, 'USAGE'))
+               OR EXISTS (
+                   SELECT FROM relations rel WHERE rel.relkind IN ('r', 'p')
+                     AND has_table_privilege(r.oid, rel.oid, 'TRIGGER')
+               ))
     ))
 "#;
 

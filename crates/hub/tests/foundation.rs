@@ -473,6 +473,145 @@ async fn check_schema_rejected(hub: &Hub, migration_url: &str) {
     );
 }
 
+async fn check_foreign_key_trigger_attestation(admin: &PgPool, hub: &Hub, migration_url: &str) {
+    admin_sql(admin, "ALTER TABLE aw.web_sessions DISABLE TRIGGER ALL").await;
+    let metadata_drift: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_constraint c ON c.oid = t.tgconstraint
+            WHERE t.tgrelid = 'aw.web_sessions'::regclass AND t.tgisinternal AND t.tgenabled = 'D'
+              AND c.contype = 'f' AND c.convalidated AND c.conenforced
+        )",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    assert!(metadata_drift);
+    check_schema_rejected(hub, migration_url).await;
+    admin_sql(admin, "ALTER TABLE aw.web_sessions ENABLE TRIGGER ALL").await;
+    check_health(hub.ready().await, "ready").await;
+    assert_migrated(migration_process(migration_url).finish().await);
+}
+
+async fn check_runtime_ddl_attestation(admin: &PgPool, runtime_url: &str, migration_url: &str) {
+    let hub = Hub::launch(runtime_url).await;
+    // These ownership changes revoke ordinary ACLs so they must be detected independently.
+    for (drift, restore) in [
+        (
+            "ALTER TABLE aw.human_users OWNER TO aw_foundation_runtime;
+             REVOKE ALL ON TABLE aw.human_users FROM aw_foundation_runtime;",
+            "ALTER TABLE aw.human_users OWNER TO aw_foundation_migration;",
+        ),
+        (
+            "ALTER SCHEMA aw OWNER TO aw_foundation_runtime;
+             REVOKE CREATE ON SCHEMA aw FROM aw_foundation_runtime;",
+            "ALTER SCHEMA aw OWNER TO aw_foundation_migration;
+             GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;",
+        ),
+        (
+            "ALTER TABLE public._sqlx_migrations OWNER TO aw_foundation_runtime;
+             REVOKE ALL ON TABLE public._sqlx_migrations FROM aw_foundation_runtime;
+             GRANT SELECT ON TABLE public._sqlx_migrations TO aw_foundation_runtime;",
+            "ALTER TABLE public._sqlx_migrations OWNER TO aw_foundation_migration;
+             GRANT SELECT ON TABLE public._sqlx_migrations TO aw_foundation_runtime;",
+        ),
+    ] {
+        admin_sql(admin, drift).await;
+        let ordinary_acl_elevation: bool = sqlx::query_scalar(
+            "SELECT has_schema_privilege('aw_foundation_runtime', 'aw', 'CREATE')
+                 OR has_table_privilege('aw_foundation_runtime', 'aw.human_users', 'TRIGGER')
+                 OR has_table_privilege('aw_foundation_runtime', 'public._sqlx_migrations',
+                                        'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')",
+        )
+        .fetch_one(admin)
+        .await
+        .unwrap();
+        assert!(!ordinary_acl_elevation);
+        check_unavailable(hub.ready().await).await;
+        admin_sql(admin, restore).await;
+        check_health(hub.ready().await, "ready").await;
+    }
+    admin_sql(
+        admin,
+        "CREATE ROLE aw_foundation_domain_owner NOLOGIN;
+         ALTER DOMAIN aw.positive_revision OWNER TO aw_foundation_domain_owner;",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+    assert_migrated(migration_process(migration_url).finish().await);
+    admin_sql(
+        admin,
+        "GRANT aw_foundation_domain_owner TO aw_foundation_runtime WITH INHERIT FALSE, SET TRUE;",
+    )
+    .await;
+    check_unavailable(hub.ready().await).await;
+    admin_sql(
+        admin,
+        "ALTER DOMAIN aw.positive_revision OWNER TO aw_foundation_migration;
+         REVOKE aw_foundation_domain_owner FROM aw_foundation_runtime;",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+
+    admin_sql(
+        admin,
+        "GRANT TRIGGER ON TABLE aw.human_users TO aw_foundation_runtime",
+    )
+    .await;
+    check_unavailable(hub.ready().await).await;
+    admin_sql(
+        admin,
+        "REVOKE TRIGGER ON TABLE aw.human_users FROM aw_foundation_runtime",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+}
+
+async fn check_database_session_attestation(
+    admin: &PgPool,
+    runtime_url: &str,
+    migration_url: &str,
+) {
+    let hub = Hub::launch(runtime_url).await;
+    check_health(hub.ready().await, "ready").await;
+    admin_sql(
+        admin,
+        "GRANT SET ON PARAMETER session_replication_role TO aw_foundation_runtime",
+    )
+    .await;
+    check_unavailable(hub.ready().await).await;
+    admin_sql(
+        admin,
+        "REVOKE SET ON PARAMETER session_replication_role FROM aw_foundation_runtime",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+
+    for (drift, restore) in [
+        (
+            "ALTER ROLE aw_foundation_runtime SET session_replication_role = replica;
+             ALTER ROLE aw_foundation_migration SET session_replication_role = replica;",
+            "ALTER ROLE aw_foundation_runtime RESET session_replication_role;
+             ALTER ROLE aw_foundation_migration RESET session_replication_role;",
+        ),
+        (
+            "ALTER ROLE aw_foundation_runtime SET default_transaction_read_only = on;
+             ALTER ROLE aw_foundation_migration SET default_transaction_read_only = on;",
+            "ALTER ROLE aw_foundation_runtime RESET default_transaction_read_only;
+             ALTER ROLE aw_foundation_migration RESET default_transaction_read_only;",
+        ),
+    ] {
+        admin_sql(admin, drift).await;
+        let configured_hub = Hub::launch(runtime_url).await;
+        check_schema_rejected(&configured_hub, migration_url).await;
+        check_health(configured_hub.live().await, "up").await;
+        drop(configured_hub);
+        admin_sql(admin, restore).await;
+        let restored_hub = Hub::launch(runtime_url).await;
+        check_health(restored_hub.ready().await, "ready").await;
+        assert_migrated(migration_process(migration_url).finish().await);
+    }
+}
+
 async fn interrupt_during_ddl(admin: &PgPool, migration_url: &str) {
     admin_sql(admin, "
         CREATE FUNCTION public.aw_fixture_pause() RETURNS event_trigger LANGUAGE plpgsql AS $fixture$
@@ -787,6 +926,10 @@ async fn postgres_foundation_lifecycle() {
     )
     .await;
     check_health(hub.ready().await, "ready").await;
+
+    check_foreign_key_trigger_attestation(&admin, &hub, migration_url.as_str()).await;
+    check_runtime_ddl_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
+    check_database_session_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
 
     admin.close().await;
     let mut maintenance_url = url;
