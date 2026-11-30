@@ -19,6 +19,18 @@ const POSTGRES_VERSION: &str = "180007";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(60);
 
+// Digest of the catalog projection below after applying the canonical migration to a
+// disposable PostgreSQL 18.7 database with these same deparser settings.
+const FOUNDATION_CATALOG_SHA256: &str =
+    "f0d3305001f50501885d4c400a888d266e7c11768534de2656c057f2f8fb4619";
+const CATALOG_SETTINGS: [(&str, &str); 5] = [
+    ("search_path", "pg_catalog,pg_temp"),
+    ("quote_all_identifiers", "off"),
+    ("standard_conforming_strings", "on"),
+    ("DateStyle", "ISO,YMD"),
+    ("IntervalStyle", "postgres"),
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidDatabaseOptions;
 
@@ -96,7 +108,7 @@ impl DatabaseOptions {
             options
                 .ssl_mode(mode)
                 .disable_statement_logging()
-                .options([("search_path", "pg_catalog,pg_temp")]),
+                .options(CATALOG_SETTINGS),
         ))
     }
 }
@@ -157,7 +169,10 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
                 | sqlx::migrate::MigrateError::VersionMismatch(_) => MigrationError::Incompatible,
                 _ => MigrationError::ApplyFailed,
             })?;
-        if !schema_is_current(&mut connection).await.unwrap_or(false) {
+        if !schema_is_current(&mut connection, false)
+            .await
+            .unwrap_or(false)
+        {
             return Err(MigrationError::Incompatible);
         }
         connection
@@ -169,62 +184,93 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
     .map_err(|_| MigrationError::TimedOut)?
 }
 
-fn names_in_ddl(prefix: &str) -> impl Iterator<Item = &'static str> {
-    DDL.lines().filter_map(move |line| {
-        line.strip_prefix(prefix)
-            .and_then(|declaration| declaration.split_ascii_whitespace().next())
-    })
-}
+// Deparse names, types and expressions under a fixed search path, then sort by bytes.
+// Catalog OIDs are join keys only. The projection carries no owners, ACLs or tenant rows.
+const SCHEMA_QUERY: &str = r#"
+WITH aw_schema AS MATERIALIZED (
+    SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'aw'
+), relations AS MATERIALIZED (
+    SELECT c.* FROM pg_catalog.pg_class c JOIN aw_schema s ON s.oid = c.relnamespace
+), domains AS MATERIALIZED (
+    SELECT t.* FROM pg_catalog.pg_type t JOIN aw_schema s ON s.oid = t.typnamespace
+    WHERE t.typtype = 'd'
+), catalog_rows(entry) AS (
+    SELECT jsonb_build_array('relation', r.relname, r.relkind, r.relpersistence,
+                             r.relrowsecurity, r.relforcerowsecurity, r.relispartition,
+                             am.amname)::text
+    FROM relations r LEFT JOIN pg_catalog.pg_am am ON am.oid = r.relam
+    UNION ALL
+    SELECT jsonb_build_array('column', r.relname, a.attnum, a.attname,
+                             format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                             a.attidentity, a.attgenerated, n.nspname, lc.collname,
+                             pg_get_expr(d.adbin, d.adrelid, false))::text
+    FROM relations r JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid
+    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = r.oid AND d.adnum = a.attnum
+    LEFT JOIN pg_catalog.pg_collation lc ON lc.oid = a.attcollation
+    LEFT JOIN pg_catalog.pg_namespace n ON n.oid = lc.collnamespace
+    WHERE r.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT jsonb_build_array('domain', t.typname, format_type(t.typbasetype, t.typtypmod),
+                             t.typnotnull, n.nspname, lc.collname,
+                             pg_get_expr(t.typdefaultbin, 0, false))::text
+    FROM domains t
+    LEFT JOIN pg_catalog.pg_collation lc ON lc.oid = t.typcollation
+    LEFT JOIN pg_catalog.pg_namespace n ON n.oid = lc.collnamespace
+    UNION ALL
+    SELECT jsonb_build_array('constraint', r.relname, t.typname, c.conname, c.contype,
+                             c.conenforced, c.convalidated, c.condeferrable, c.condeferred,
+                             pg_get_constraintdef(c.oid, false))::text
+    FROM pg_catalog.pg_constraint c JOIN aw_schema s ON s.oid = c.connamespace
+    LEFT JOIN relations r ON r.oid = c.conrelid
+    LEFT JOIN domains t ON t.oid = c.contypid
+    UNION ALL
+    SELECT jsonb_build_array('index', r.relname, i.indisvalid, i.indisready, i.indislive,
+                             pg_get_indexdef(r.oid, 0, false))::text
+    FROM relations r JOIN pg_catalog.pg_index i ON i.indexrelid = r.oid
+), bounded AS MATERIALIZED (
+    SELECT CASE WHEN octet_length(entry) <= 4096 THEN entry END AS entry
+    FROM catalog_rows LIMIT 4097
+), fingerprint AS (
+    SELECT CASE WHEN count(*) BETWEEN 1 AND 4096 AND count(entry) = count(*)
+           THEN encode(sha256(convert_to(string_agg(entry, E'\n' ORDER BY entry COLLATE "C"),
+                                         'UTF8')), 'hex') END AS digest
+    FROM bounded
+)
+SELECT current_setting('server_version_num') = $1
+    AND has_schema_privilege('aw', 'USAGE')
+    AND (SELECT count(*) = 1 AND bool_and(version = $2 AND success AND checksum = $3)
+         FROM public._sqlx_migrations)
+    AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
+    AND (NOT $5 OR NOT EXISTS (
+        SELECT FROM pg_catalog.pg_roles r
+        WHERE (r.rolname IN (session_user, current_user)
+               OR pg_has_role(session_user, r.oid, 'SET')
+               OR pg_has_role(session_user, r.oid, 'MEMBER WITH ADMIN OPTION'))
+          AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls
+               OR has_schema_privilege(r.oid, 'aw', 'CREATE')
+               OR has_table_privilege(
+                   r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER'
+               )
+               OR has_any_column_privilege(r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE'))
+    ))
+"#;
 
 async fn schema_is_current<'c>(
     connection: impl Executor<'c, Database = sqlx::Postgres>,
+    runtime_role_required: bool,
 ) -> Result<bool, sqlx::Error> {
     let foundation = migrator()
         .iter()
         .next()
         .expect("embedded foundation migration");
-    let tables: Vec<_> = names_in_ddl("CREATE TABLE aw.").collect();
-    let domains: Vec<_> = names_in_ddl("CREATE DOMAIN aw.").collect();
-    let indexes: Vec<_> = names_in_ddl("CREATE INDEX ")
-        .chain(names_in_ddl("CREATE UNIQUE INDEX "))
-        .collect();
-    sqlx::query_scalar(
-        "SELECT current_setting('server_version_num') = $1
-            AND pg_catalog.has_schema_privilege('aw', 'USAGE')
-            AND (SELECT count(*) = 1
-                    AND bool_and(version = $2 AND success AND checksum = $3)
-                 FROM public._sqlx_migrations)
-            AND NOT EXISTS (
-                SELECT unnest($4::text[])
-                EXCEPT SELECT c.relname::text
-                FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname = 'aw' AND c.relkind = 'r'
-            )
-            AND NOT EXISTS (
-                SELECT unnest($5::text[])
-                EXCEPT SELECT t.typname::text
-                FROM pg_catalog.pg_type t
-                JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-                WHERE n.nspname = 'aw' AND t.typtype = 'd'
-            )
-            AND NOT EXISTS (
-                SELECT unnest($6::text[])
-                EXCEPT SELECT c.relname::text
-                FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
-                WHERE n.nspname = 'aw' AND c.relkind = 'i' AND i.indisvalid
-            )",
-    )
-    .bind(POSTGRES_VERSION)
-    .bind(foundation.version)
-    .bind(foundation.checksum.as_ref())
-    .bind(tables)
-    .bind(domains)
-    .bind(indexes)
-    .fetch_one(connection)
-    .await
+    sqlx::query_scalar(SCHEMA_QUERY)
+        .bind(POSTGRES_VERSION)
+        .bind(foundation.version)
+        .bind(foundation.checksum.as_ref())
+        .bind(FOUNDATION_CATALOG_SHA256)
+        .bind(runtime_role_required)
+        .fetch_one(connection)
+        .await
 }
 
 #[cfg(test)]
@@ -278,28 +324,13 @@ impl RuntimeReadiness for PostgresReadiness {
     async fn check(&self) -> Result<(), Unavailable> {
         timeout(READINESS_TIMEOUT, async {
             let mut connection = self.0.acquire().await.map_err(|_| Unavailable)?;
-            if !schema_is_current(&mut *connection)
+            if !schema_is_current(&mut *connection, true)
                 .await
                 .map_err(|_| Unavailable)?
             {
                 return Err(Unavailable);
             }
-            let runtime_role: bool = sqlx::query_scalar(
-                "SELECT NOT pg_catalog.has_schema_privilege('aw', 'CREATE')
-                    AND NOT pg_catalog.has_table_privilege(
-                        'public._sqlx_migrations', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER'
-                    )
-                    AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolsuper AND NOT rolbypassrls
-                 FROM pg_catalog.pg_roles WHERE rolname = current_user",
-            )
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(|_| Unavailable)?;
-            if runtime_role {
-                Ok(())
-            } else {
-                Err(Unavailable)
-            }
+            Ok(())
         })
         .await
         .map_err(|_| Unavailable)?

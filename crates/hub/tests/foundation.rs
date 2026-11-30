@@ -315,7 +315,10 @@ async fn check_health(response: Response, state: &str) -> String {
 
 async fn check_error(response: Response, status: StatusCode, code: &str, message: &str) {
     let id = check_headers(&response, status);
-    if status == StatusCode::SERVICE_UNAVAILABLE {
+    if matches!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+    ) {
         assert_eq!(response.headers()["retry-after"], "1");
     }
     let mut expected = json!({ "error": { "code": code, "message": message, "request_id": id } });
@@ -400,6 +403,45 @@ async fn health_wire_contract_and_liveness_during_unavailable_datastore() {
     check_health(hub.live().await, "up").await;
 }
 
+#[tokio::test]
+async fn saturated_readiness_returns_429_while_liveness_stays_available() {
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let db = format!(
+        "postgres://runtime:fixture-never-log@{}/aw_foundation_test?sslmode=disable",
+        stalled.local_addr().unwrap()
+    );
+    let hub = Hub::launch(&db).await;
+    let requests: Vec<_> = (0..4)
+        .map(|_| {
+            let request = hub.request("/health/ready");
+            tokio::spawn(async move { request.send().await.unwrap() })
+        })
+        .collect();
+    // Hold each connection open without completing the PostgreSQL handshake.
+    let connections = timeout(Duration::from_secs(1), async {
+        let mut connections = Vec::new();
+        for _ in 0..requests.len() {
+            connections.push(stalled.accept().await.unwrap().0);
+        }
+        connections
+    })
+    .await
+    .expect("all four admitted readiness checks reach the stalled datastore");
+    check_error(
+        hub.ready().await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "The health probe request limit was reached.",
+    )
+    .await;
+    check_health(hub.live().await, "up").await;
+    for request in requests {
+        check_unavailable(request.await.unwrap()).await;
+    }
+    drop(connections);
+    check_unavailable(hub.ready().await).await;
+}
+
 fn migration_process(url: &str) -> RunningChild {
     RunningChild::start(command(&["migrate"]).env(MIGRATION_DSN, url))
 }
@@ -421,6 +463,14 @@ async fn admin_sql(pool: &PgPool, sql: &'static str) {
         .execute(pool)
         .await
         .expect("apply disposable PostgreSQL test fixture");
+}
+
+async fn check_schema_rejected(hub: &Hub, migration_url: &str) {
+    check_unavailable(hub.ready().await).await;
+    assert_rejected(
+        migration_process(migration_url).finish().await,
+        "incompatible",
+    );
 }
 
 async fn interrupt_during_ddl(admin: &PgPool, migration_url: &str) {
@@ -562,9 +612,8 @@ async fn postgres_foundation_lifecycle() {
     timeout(Duration::from_secs(7), async {
         loop {
             let serializing: bool = sqlx::query_scalar(
-                "SELECT count(*) = 2
-                    AND bool_or(wait_event_type = 'Lock' AND wait_event = 'advisory')
-                    AND bool_or(wait_event_type = 'Lock' AND wait_event = 'relation')
+                "SELECT count(*) FILTER (WHERE wait_event_type = 'Lock' AND wait_event = 'advisory') = 1
+                    AND count(*) FILTER (WHERE wait_event_type = 'Lock' AND wait_event = 'relation') = 1
                  FROM pg_stat_activity WHERE application_name = 'aw-hub-migration'",
             )
             .fetch_one(&admin)
@@ -606,20 +655,83 @@ async fn postgres_foundation_lifecycle() {
 
     admin_sql(
         &admin,
+        "
+        CREATE ROLE aw_foundation_role_bridge NOLOGIN;
+        GRANT aw_foundation_migration TO aw_foundation_role_bridge WITH INHERIT FALSE, SET TRUE;
+        GRANT aw_foundation_role_bridge TO aw_foundation_runtime WITH INHERIT FALSE, SET TRUE;
+    ",
+    )
+    .await;
+    let runtime_escalation: (bool, bool) = sqlx::query_as(
+        "SELECT has_schema_privilege('aw_foundation_runtime', 'aw', 'CREATE'),
+                pg_has_role('aw_foundation_runtime', 'aw_foundation_migration', 'SET')",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(runtime_escalation, (false, true));
+    check_unavailable(hub.ready().await).await;
+    admin_sql(
+        &admin,
+        "GRANT aw_foundation_role_bridge TO aw_foundation_runtime WITH INHERIT FALSE, SET FALSE",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+
+    admin_sql(
+        &admin,
+        "GRANT aw_foundation_migration TO aw_foundation_runtime WITH INHERIT FALSE, SET FALSE, ADMIN TRUE",
+    )
+    .await;
+    let runtime_admin: (bool, bool) = sqlx::query_as(
+        "SELECT pg_has_role('aw_foundation_runtime', 'aw_foundation_migration', 'SET'),
+                pg_has_role('aw_foundation_runtime', 'aw_foundation_migration', 'MEMBER WITH ADMIN OPTION')",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(runtime_admin, (false, true));
+    check_unavailable(hub.ready().await).await;
+    admin_sql(
+        &admin,
+        "
+        REVOKE aw_foundation_migration FROM aw_foundation_runtime;
+        REVOKE aw_foundation_role_bridge FROM aw_foundation_runtime;
+        GRANT aw_foundation_runtime TO aw_foundation_migration WITH INHERIT FALSE, SET TRUE;
+        ALTER ROLE aw_foundation_migration SET role = aw_foundation_runtime;
+    ",
+    )
+    .await;
+    let mut masked_connection = PgConnection::connect(migration_url.as_str()).await.unwrap();
+    let masked_privilege: (bool, bool) = sqlx::query_as(
+        "SELECT session_user = 'aw_foundation_migration', current_user = 'aw_foundation_runtime'",
+    )
+    .fetch_one(&mut masked_connection)
+    .await
+    .unwrap();
+    assert_eq!(masked_privilege, (true, true));
+    masked_connection.close().await.unwrap();
+    let masked_hub = Hub::launch(migration_url.as_str()).await;
+    check_unavailable(masked_hub.ready().await).await;
+    drop(masked_hub);
+    admin_sql(
+        &admin,
+        "
+        ALTER ROLE aw_foundation_migration RESET role;
+        REVOKE aw_foundation_runtime FROM aw_foundation_migration;
+    ",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+
+    admin_sql(
+        &admin,
         "UPDATE public._sqlx_migrations SET success = false WHERE version = 1",
     )
     .await;
-    check_unavailable(hub.ready().await).await;
-    assert_rejected(
-        migration_process(migration_url.as_str()).finish().await,
-        "incompatible",
-    );
+    check_schema_rejected(&hub, migration_url.as_str()).await;
     admin_sql(&admin, "UPDATE public._sqlx_migrations SET success = true, checksum = decode('00', 'hex') WHERE version = 1").await;
-    check_unavailable(hub.ready().await).await;
-    assert_rejected(
-        migration_process(migration_url.as_str()).finish().await,
-        "incompatible",
-    );
+    check_schema_rejected(&hub, migration_url.as_str()).await;
     sqlx::query(
         "UPDATE public._sqlx_migrations SET checksum = decode($1, 'hex') WHERE version = 1",
     )
@@ -631,11 +743,7 @@ async fn postgres_foundation_lifecycle() {
         INSERT INTO public._sqlx_migrations (version, description, success, checksum, execution_time)
         VALUES (2, 'fixture newer schema', true, decode('00', 'hex'), 0);
     ").await;
-    check_unavailable(hub.ready().await).await;
-    assert_rejected(
-        migration_process(migration_url.as_str()).finish().await,
-        "incompatible",
-    );
+    check_schema_rejected(&hub, migration_url.as_str()).await;
     admin_sql(
         &admin,
         "DELETE FROM public._sqlx_migrations WHERE version = 2",
@@ -644,12 +752,40 @@ async fn postgres_foundation_lifecycle() {
     check_health(hub.ready().await, "ready").await;
 
     admin_sql(&admin, "ALTER TABLE aw.jobs RENAME TO jobs_missing_fixture").await;
-    check_unavailable(hub.ready().await).await;
-    assert_rejected(
-        migration_process(migration_url.as_str()).finish().await,
-        "incompatible",
-    );
+    check_schema_rejected(&hub, migration_url.as_str()).await;
     admin_sql(&admin, "ALTER TABLE aw.jobs_missing_fixture RENAME TO jobs").await;
+    check_health(hub.ready().await, "ready").await;
+
+    admin_sql(
+        &admin,
+        "ALTER TABLE aw.human_users ALTER COLUMN display_name DROP NOT NULL",
+    )
+    .await;
+    check_schema_rejected(&hub, migration_url.as_str()).await;
+    admin_sql(
+        &admin,
+        "ALTER TABLE aw.human_users ALTER COLUMN display_name SET NOT NULL",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+
+    admin_sql(
+        &admin,
+        "
+        ALTER TABLE aw.jobs DROP CONSTRAINT jobs_max_attempts_check;
+        ALTER TABLE aw.jobs ADD CONSTRAINT jobs_max_attempts_check CHECK (max_attempts >= 0);
+    ",
+    )
+    .await;
+    check_schema_rejected(&hub, migration_url.as_str()).await;
+    admin_sql(
+        &admin,
+        "
+        ALTER TABLE aw.jobs DROP CONSTRAINT jobs_max_attempts_check;
+        ALTER TABLE aw.jobs ADD CONSTRAINT jobs_max_attempts_check CHECK (max_attempts > 0);
+    ",
+    )
+    .await;
     check_health(hub.ready().await, "ready").await;
 
     admin.close().await;

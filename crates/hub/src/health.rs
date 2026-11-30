@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use aw_application::RuntimeReadiness;
@@ -16,11 +19,68 @@ use serde::Serialize;
 const VERSION: &str = "1.0";
 const VERSION_HEADER: &str = "x-aw-version";
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const PROBE_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct HealthState<T> {
     datastore: T,
-    request_ids: Arc<RequestIds>,
+    probes: Arc<Probes>,
+}
+
+struct Probes {
+    request_ids: RequestIds,
+    live: ProbeAdmission,
+    ready: ProbeAdmission,
+}
+
+struct ProbeAdmission {
+    requests_per_window: usize,
+    max_active: usize,
+    usage: Mutex<ProbeUsage>,
+}
+
+struct ProbeUsage {
+    window_start: Instant,
+    requests: usize,
+    active: usize,
+}
+
+struct ProbePermit<'a>(&'a ProbeAdmission);
+
+impl ProbeAdmission {
+    fn new(requests_per_window: usize, max_active: usize, now: Instant) -> Self {
+        Self {
+            requests_per_window,
+            max_active,
+            usage: Mutex::new(ProbeUsage {
+                window_start: now,
+                requests: 0,
+                active: 0,
+            }),
+        }
+    }
+
+    fn try_enter(&self, now: Instant) -> Option<ProbePermit<'_>> {
+        let mut usage = self.usage.lock().ok()?;
+        if now.saturating_duration_since(usage.window_start) >= PROBE_WINDOW {
+            usage.window_start = now;
+            usage.requests = 0;
+        }
+        if usage.requests >= self.requests_per_window || usage.active >= self.max_active {
+            return None;
+        }
+        usage.requests += 1;
+        usage.active += 1;
+        Some(ProbePermit(self))
+    }
+}
+
+impl Drop for ProbePermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut usage) = self.0.usage.lock() {
+            usage.active -= 1;
+        }
+    }
 }
 
 struct RequestIds {
@@ -54,9 +114,14 @@ impl RequestIds {
 }
 
 pub fn router<T: RuntimeReadiness>(datastore: T) -> Result<Router, &'static str> {
+    let now = Instant::now();
     let state = HealthState {
         datastore,
-        request_ids: Arc::new(RequestIds::new()?),
+        probes: Arc::new(Probes {
+            request_ids: RequestIds::new()?,
+            live: ProbeAdmission::new(120, 16, now),
+            ready: ProbeAdmission::new(30, 4, now),
+        }),
     };
     Ok(Router::new()
         .route("/health/live", get(liveness::<T>))
@@ -68,7 +133,10 @@ async fn liveness<T: RuntimeReadiness>(
     State(state): State<HealthState<T>>,
     headers: HeaderMap,
 ) -> Response {
-    let request_id = state.request_ids.next();
+    let request_id = state.probes.request_ids.next();
+    let Some(_permit) = state.probes.live.try_enter(Instant::now()) else {
+        return HealthError::RateLimited.response(&request_id);
+    };
     match negotiate(&headers) {
         Ok(()) => health("up", &request_id),
         Err(error) => error.response(&request_id),
@@ -79,7 +147,10 @@ async fn readiness<T: RuntimeReadiness>(
     State(state): State<HealthState<T>>,
     headers: HeaderMap,
 ) -> Response {
-    let request_id = state.request_ids.next();
+    let request_id = state.probes.request_ids.next();
+    let Some(_permit) = state.probes.ready.try_enter(Instant::now()) else {
+        return HealthError::RateLimited.response(&request_id);
+    };
     if let Err(error) = negotiate(&headers) {
         return error.response(&request_id);
     }
@@ -130,6 +201,7 @@ fn health(status: &'static str, request_id: &str) -> Response {
 enum HealthError {
     VersionInvalid,
     VersionUnsupported,
+    RateLimited,
     ServiceUnavailable,
 }
 
@@ -169,6 +241,12 @@ impl HealthError {
                     supported_versions: [VERSION],
                 }),
             ),
+            Self::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "The health probe request limit was reached.",
+                None,
+            ),
             Self::ServiceUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "service_unavailable",
@@ -185,7 +263,10 @@ impl HealthError {
             },
         };
         let mut response = with_headers((status, Json(body)).into_response(), request_id);
-        if status == StatusCode::SERVICE_UNAVAILABLE {
+        if matches!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+        ) {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -203,4 +284,21 @@ fn with_headers(mut response: Response, request_id: &str) -> Response {
         HeaderValue::from_str(request_id).expect("generated UUID is a valid header"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_admission_limits_concurrency_and_rate_independently() {
+        let now = Instant::now();
+        let probe = ProbeAdmission::new(2, 1, now);
+        let first = probe.try_enter(now).unwrap();
+        assert!(probe.try_enter(now).is_none());
+        drop(first);
+        assert!(probe.try_enter(now).is_some());
+        assert!(probe.try_enter(now).is_none());
+        assert!(probe.try_enter(now + PROBE_WINDOW).is_some());
+    }
 }
