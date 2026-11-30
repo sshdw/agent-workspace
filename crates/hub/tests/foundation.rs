@@ -538,6 +538,26 @@ async fn check_relation_metadata_attestation(
             "CREATE TABLE public.aw_foundation_ledger_child_fixture () INHERITS (public._sqlx_migrations);",
             "DROP TABLE public.aw_foundation_ledger_child_fixture;",
         ),
+        (
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN version TYPE integer;",
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN version TYPE bigint;",
+        ),
+        (
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN installed_on TYPE timestamp;",
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN installed_on TYPE timestamptz;",
+        ),
+        (
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN description DROP NOT NULL;",
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN description SET NOT NULL;",
+        ),
+        (
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN installed_on DROP DEFAULT;",
+            "ALTER TABLE public._sqlx_migrations ALTER COLUMN installed_on SET DEFAULT now();",
+        ),
+        (
+            "ALTER TABLE public._sqlx_migrations DROP CONSTRAINT _sqlx_migrations_pkey;",
+            "ALTER TABLE public._sqlx_migrations ADD PRIMARY KEY (version);",
+        ),
     ] {
         admin_sql(admin, drift).await;
         check_schema_rejected(&hub, migration_url).await;
@@ -826,6 +846,54 @@ async fn check_runtime_scoped_grants(admin: &PgPool, runtime_url: &str) {
     }
 }
 
+async fn check_mixed_role_membership_attestation(admin: &PgPool, runtime_url: &str) {
+    let hub = Hub::launch(runtime_url).await;
+    admin_sql(admin, "
+        CREATE ROLE aw_foundation_membership_bridge NOLOGIN;
+        CREATE ROLE aw_foundation_membership_entry NOLOGIN;
+        GRANT aw_foundation_migration TO aw_foundation_membership_bridge WITH INHERIT FALSE, SET TRUE;
+        GRANT aw_foundation_membership_bridge TO aw_foundation_runtime WITH INHERIT TRUE, SET FALSE;
+    ").await;
+    // Inheriting the bridge alone does not inherit its right to SET the migration role.
+    check_health(hub.ready().await, "ready").await;
+
+    admin_sql(
+        admin,
+        "
+        GRANT aw_foundation_membership_bridge TO aw_foundation_runtime
+            WITH INHERIT FALSE, SET FALSE, ADMIN TRUE;
+    ",
+    )
+    .await;
+    check_unavailable(hub.ready().await).await;
+    admin_sql(admin, "
+        REVOKE aw_foundation_membership_bridge FROM aw_foundation_runtime;
+        REVOKE aw_foundation_migration FROM aw_foundation_membership_bridge;
+        GRANT aw_foundation_membership_bridge TO aw_foundation_membership_entry WITH INHERIT TRUE, SET FALSE;
+        GRANT aw_foundation_membership_entry TO aw_foundation_runtime WITH INHERIT FALSE, SET TRUE;
+    ").await;
+    check_health(hub.ready().await, "ready").await;
+
+    // The assumed entry can use administration inherited from its bridge.
+    admin_sql(
+        admin,
+        "
+        GRANT aw_foundation_migration TO aw_foundation_membership_bridge
+            WITH INHERIT FALSE, SET FALSE, ADMIN TRUE;
+    ",
+    )
+    .await;
+    check_unavailable(hub.ready().await).await;
+    admin_sql(
+        admin,
+        "
+        REVOKE ADMIN OPTION FOR aw_foundation_migration FROM aw_foundation_membership_bridge;
+    ",
+    )
+    .await;
+    check_health(hub.ready().await, "ready").await;
+}
+
 async fn interrupt_during_ddl(admin: &PgPool, migration_url: &str) {
     admin_sql(admin, "
         CREATE FUNCTION public.aw_fixture_pause() RETURNS event_trigger LANGUAGE plpgsql AS $fixture$
@@ -956,7 +1024,8 @@ async fn postgres_foundation_lifecycle() {
     interrupt_during_ddl(&admin, migration_url.as_str()).await;
 
     let mut barrier = admin.begin().await.unwrap();
-    sqlx::query("LOCK TABLE public._sqlx_migrations IN ACCESS EXCLUSIVE MODE")
+    // Block the first ledger insert while allowing both migrators' catalog preflights.
+    sqlx::query("LOCK TABLE public._sqlx_migrations IN SHARE MODE")
         .execute(&mut *barrier)
         .await
         .unwrap();
@@ -1147,6 +1216,7 @@ async fn postgres_foundation_lifecycle() {
     check_database_session_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
     check_runtime_server_authority(&admin, runtime_url.as_str()).await;
     check_runtime_scoped_grants(&admin, runtime_url.as_str()).await;
+    check_mixed_role_membership_attestation(&admin, runtime_url.as_str()).await;
 
     admin.close().await;
     let mut maintenance_url = url;

@@ -142,6 +142,74 @@ pub enum MigrationError {
     TimedOut,
 }
 
+// SQLx PostgreSQL 0.9.1: src/migrate.rs, ensure_migrations_table.
+// Share the same ledger catalog check before and after migration and in readiness.
+macro_rules! ledger_catalog {
+    () => {
+        r#"
+ledger AS MATERIALIZED (
+    SELECT oid, relowner, relacl, relkind, relpersistence, relrowsecurity, relforcerowsecurity, relispartition
+    FROM pg_catalog.pg_class WHERE oid = to_regclass('public._sqlx_migrations')
+), ledger_attributes AS (
+    SELECT a.*, pg_get_expr(d.adbin, d.adrelid, false) AS default_expr
+    FROM ledger l JOIN pg_catalog.pg_attribute a ON a.attrelid = l.oid
+    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+), valid_ledger AS (
+    SELECT l.oid FROM ledger l
+    WHERE l.relkind = 'r' AND l.relpersistence = 'p'
+      AND NOT l.relrowsecurity AND NOT l.relforcerowsecurity AND NOT l.relispartition
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = l.oid)
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = l.oid)
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = l.oid)
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid = l.oid)
+      AND (SELECT count(*) FROM ledger_attributes) = 6
+      AND (
+          SELECT count(*)
+          FROM ledger_attributes a JOIN (VALUES
+              (1, 'version',        'pg_catalog.int8'::regtype,        0::oid, NULL::text),
+              (2, 'description',    'pg_catalog.text'::regtype,        'pg_catalog."default"'::regcollation::oid, NULL),
+              (3, 'installed_on',   'pg_catalog.timestamptz'::regtype, 0::oid, 'now()'),
+              (4, 'success',        'pg_catalog.bool'::regtype,        0::oid, NULL),
+              (5, 'checksum',       'pg_catalog.bytea'::regtype,       0::oid, NULL),
+              (6, 'execution_time', 'pg_catalog.int8'::regtype,        0::oid, NULL)
+          ) AS expected(attnum, attname, type_oid, collation_oid, default_expr)
+          ON a.attnum = expected.attnum AND a.attname = expected.attname
+              AND a.atttypid = expected.type_oid AND a.attcollation = expected.collation_oid
+              AND a.default_expr IS NOT DISTINCT FROM expected.default_expr
+          WHERE a.attnotnull AND a.atttypmod = -1 AND a.attndims = 0
+            AND a.attidentity = '' AND a.attgenerated = ''
+      ) = 6
+      AND NOT EXISTS (
+          SELECT FROM pg_catalog.pg_constraint c WHERE c.conrelid = l.oid
+            AND (c.contype NOT IN ('n', 'p') OR NOT c.convalidated OR NOT c.conenforced)
+      )
+      AND EXISTS (
+          SELECT FROM pg_catalog.pg_constraint c
+          JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid AND i.indrelid = l.oid
+          WHERE c.conrelid = l.oid AND c.contype = 'p' AND c.conkey = ARRAY[1::smallint]
+            AND NOT c.condeferrable AND NOT c.condeferred
+            AND i.indisprimary AND i.indisunique AND i.indimmediate
+            AND i.indisvalid AND i.indisready AND i.indislive
+            AND i.indnatts = 1 AND i.indnkeyatts = 1 AND i.indkey[0] = 1
+            AND i.indpred IS NULL AND i.indexprs IS NULL
+      )
+)
+"#
+    };
+}
+
+const MIGRATION_PREFLIGHT: &str = concat!(
+    "WITH ",
+    ledger_catalog!(),
+    "
+SELECT current_setting('server_version_num') = $1
+    AND current_setting('session_replication_role') IN ('origin', 'local')
+    AND current_setting('transaction_read_only') = 'off'
+    AND (NOT EXISTS (SELECT FROM ledger) OR EXISTS (SELECT FROM valid_ledger))
+"
+);
+
 /// Run forward-only migrations under the operator's dedicated migration identity.
 pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
     timeout(MIGRATION_TIMEOUT, async {
@@ -153,23 +221,11 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
             .connect()
             .await
             .map_err(|_| MigrationError::Unavailable)?;
-        let compatible: bool = sqlx::query_scalar(
-            "SELECT current_setting('server_version_num') = $1
-                AND current_setting('session_replication_role') IN ('origin', 'local')
-                AND current_setting('transaction_read_only') = 'off'
-                AND NOT EXISTS (
-                    SELECT FROM pg_catalog.pg_class l WHERE l.oid = to_regclass('public._sqlx_migrations')
-                      AND (l.relkind <> 'r' OR l.relpersistence <> 'p'
-                           OR l.relrowsecurity OR l.relforcerowsecurity OR l.relispartition
-                           OR EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = l.oid)
-                           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = l.oid)
-                           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = l.oid))
-                )",
-        )
-        .bind(POSTGRES_VERSION)
-        .fetch_one(&mut connection)
-        .await
-        .map_err(|_| MigrationError::Unavailable)?;
+        let compatible: bool = sqlx::query_scalar(MIGRATION_PREFLIGHT)
+            .bind(POSTGRES_VERSION)
+            .fetch_one(&mut connection)
+            .await
+            .map_err(|_| MigrationError::Unavailable)?;
         if !compatible {
             return Err(MigrationError::Incompatible);
         }
@@ -199,8 +255,20 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
 
 // Deparse names, types and expressions under a fixed search path, then sort by bytes.
 // Catalog OIDs are join keys only. The projection carries no owners, ACLs or tenant rows.
-const SCHEMA_QUERY: &str = r#"
-WITH protected_schemas AS MATERIALIZED (
+const SCHEMA_QUERY: &str = concat!(
+    "WITH RECURSIVE ",
+    ledger_catalog!(),
+    r#", reachable_roles(oid, can_assume) AS (
+    SELECT oid, true FROM pg_catalog.pg_roles WHERE $5 AND rolname IN (session_user, current_user)
+    UNION
+    -- INHERIT carries ADMIN authority, but does not let the runtime SET that identity.
+    -- An available ADMIN option can grant SET. The closure has two states per role.
+    SELECT membership.roleid, next.can_assume FROM reachable_roles r
+    JOIN pg_catalog.pg_auth_members membership ON membership.member = r.oid
+    CROSS JOIN (VALUES (true), (false)) AS next(can_assume)
+    WHERE (next.can_assume AND (membership.admin_option OR (r.can_assume AND membership.set_option)))
+       OR (NOT next.can_assume AND membership.inherit_option)
+), protected_schemas AS MATERIALIZED (
     SELECT oid, nspname, nspowner, nspacl
     FROM pg_catalog.pg_namespace WHERE nspname IN ('aw', 'public')
 ), aw_schema AS (
@@ -212,9 +280,6 @@ WITH protected_schemas AS MATERIALIZED (
 ), domains AS MATERIALIZED (
     SELECT t.* FROM pg_catalog.pg_type t JOIN aw_schema s ON s.oid = t.typnamespace
     WHERE t.typtype = 'd'
-), ledger AS MATERIALIZED (
-    SELECT oid, relowner, relacl, relkind, relpersistence, relrowsecurity, relforcerowsecurity, relispartition
-    FROM pg_catalog.pg_class WHERE oid = to_regclass('public._sqlx_migrations')
 ), object_owners(owner) AS (
     SELECT datdba FROM hub_database
     UNION SELECT nspowner FROM protected_schemas
@@ -296,32 +361,29 @@ SELECT current_setting('server_version_num') = $1
     AND current_setting('session_replication_role') IN ('origin', 'local')
     AND current_setting('transaction_read_only') = 'off'
     AND has_schema_privilege('aw', 'USAGE')
-    AND EXISTS (
-        SELECT FROM ledger WHERE relkind = 'r' AND relpersistence = 'p'
-          AND NOT relrowsecurity AND NOT relforcerowsecurity AND NOT relispartition
-    )
-    AND (SELECT count(*) = 1 AND bool_and(version = $2 AND success AND checksum = $3)
-         FROM public._sqlx_migrations)
+    AND CASE WHEN EXISTS (SELECT FROM valid_ledger) THEN (
+        SELECT count(*) = 1 AND bool_and(version = $2 AND success AND checksum = $3)
+        FROM public._sqlx_migrations
+    ) ELSE false END
     AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
     -- The canonical tables have no rewrite rules or inheritance edges, even across schemas.
     AND NOT EXISTS (
-        SELECT FROM protected_tables rel
-        WHERE EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = rel.oid)
+        SELECT FROM relations rel
+        WHERE rel.relkind IN ('r', 'p')
+          AND (EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = rel.oid)
            OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = rel.oid)
-           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = rel.oid)
+           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = rel.oid))
     )
-    AND (NOT $5 OR NOT EXISTS (
-        SELECT FROM pg_catalog.pg_roles r
-        WHERE (r.rolname IN (session_user, current_user)
-               OR pg_has_role(session_user, r.oid, 'SET')
-               OR pg_has_role(session_user, r.oid, 'MEMBER WITH ADMIN OPTION'))
+    AND NOT EXISTS (
+        SELECT FROM reachable_roles eligible JOIN pg_catalog.pg_roles r ON r.oid = eligible.oid
+        WHERE eligible.can_assume
           AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolreplication
                OR EXISTS (
                    -- PostgreSQL reserves pg_ for built-in roles.
                    SELECT FROM pg_catalog.pg_roles predefined
                    WHERE starts_with(predefined.rolname::text, 'pg_')
                      AND pg_has_role(r.oid, predefined.oid, 'USAGE')
-               )
+               ))
                OR has_database_privilege(r.oid, current_database(), 'CREATE')
                OR has_parameter_privilege(r.oid, 'session_replication_role', 'SET')
                OR has_schema_privilege(r.oid, 'aw', 'CREATE')
@@ -335,9 +397,10 @@ SELECT current_setting('server_version_num') = $1
                OR EXISTS (
                    SELECT FROM relations rel WHERE rel.relkind IN ('r', 'p')
                      AND has_table_privilege(r.oid, rel.oid, 'TRIGGER')
-               ))
-    ))
-"#;
+               )
+    )
+"#
+);
 
 async fn schema_is_current<'c>(
     connection: impl Executor<'c, Database = sqlx::Postgres>,
