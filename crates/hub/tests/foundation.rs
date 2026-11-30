@@ -697,6 +697,48 @@ async fn check_database_session_attestation(
     }
 }
 
+async fn check_runtime_server_authority(admin: &PgPool, runtime_url: &str) {
+    let hub = Hub::launch(runtime_url).await;
+    check_health(hub.ready().await, "ready").await;
+    admin_sql(
+        admin,
+        "CREATE ROLE aw_foundation_server_role_fixture NOLOGIN",
+    )
+    .await;
+    // Only grant metadata changes. The fixture never uses the elevated privileges.
+    for (drift, restore) in [
+        (
+            "ALTER ROLE aw_foundation_runtime REPLICATION;",
+            "ALTER ROLE aw_foundation_runtime NOREPLICATION;",
+        ),
+        (
+            "ALTER ROLE aw_foundation_server_role_fixture REPLICATION;
+             GRANT aw_foundation_server_role_fixture TO aw_foundation_runtime WITH INHERIT FALSE, SET TRUE;",
+            "REVOKE aw_foundation_server_role_fixture FROM aw_foundation_runtime;
+             ALTER ROLE aw_foundation_server_role_fixture NOREPLICATION;",
+        ),
+        (
+            "GRANT pg_read_server_files TO aw_foundation_runtime WITH INHERIT TRUE, SET FALSE;",
+            "REVOKE pg_read_server_files FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT pg_write_server_files TO aw_foundation_server_role_fixture WITH INHERIT TRUE, SET FALSE;
+             GRANT aw_foundation_server_role_fixture TO aw_foundation_runtime WITH INHERIT FALSE, SET TRUE;",
+            "REVOKE aw_foundation_server_role_fixture FROM aw_foundation_runtime;
+             REVOKE pg_write_server_files FROM aw_foundation_server_role_fixture;",
+        ),
+        (
+            "GRANT pg_execute_server_program TO aw_foundation_runtime WITH INHERIT FALSE, SET FALSE, ADMIN TRUE;",
+            "REVOKE pg_execute_server_program FROM aw_foundation_runtime;",
+        ),
+    ] {
+        admin_sql(admin, drift).await;
+        check_unavailable(hub.ready().await).await;
+        admin_sql(admin, restore).await;
+        check_health(hub.ready().await, "ready").await;
+    }
+}
+
 async fn interrupt_during_ddl(admin: &PgPool, migration_url: &str) {
     admin_sql(admin, "
         CREATE FUNCTION public.aw_fixture_pause() RETURNS event_trigger LANGUAGE plpgsql AS $fixture$
@@ -1016,6 +1058,7 @@ async fn postgres_foundation_lifecycle() {
     check_relation_metadata_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
     check_runtime_ddl_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
     check_database_session_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
+    check_runtime_server_authority(&admin, runtime_url.as_str()).await;
 
     admin.close().await;
     let mut maintenance_url = url;

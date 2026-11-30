@@ -296,7 +296,10 @@ SELECT current_setting('server_version_num') = $1
         WHERE (r.rolname IN (session_user, current_user)
                OR pg_has_role(session_user, r.oid, 'SET')
                OR pg_has_role(session_user, r.oid, 'MEMBER WITH ADMIN OPTION'))
-          AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls
+          AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolreplication
+               OR pg_has_role(r.oid, 'pg_read_server_files', 'USAGE')
+               OR pg_has_role(r.oid, 'pg_write_server_files', 'USAGE')
+               OR pg_has_role(r.oid, 'pg_execute_server_program', 'USAGE')
                OR has_parameter_privilege(r.oid, 'session_replication_role', 'SET')
                OR has_schema_privilege(r.oid, 'aw', 'CREATE')
                OR has_schema_privilege(r.oid, 'public', 'CREATE')
