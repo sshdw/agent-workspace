@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 1
+
+- TASK-01 adds the pinned Rust workspace, a forward-only PostgreSQL migration command, Hub liveness and readiness, bounded credential primitives, and product CI with a native platform matrix and disposable PostgreSQL integration.
+
 ## Stage 0
 
 - Wave 0 established the English normative concept and non-normative Russian reference, development preflight and governance audit. [Initial reviewed canon](https://github.com/sshdw/agent-workspace/commit/eed3b62de398af44aaa68e410bdc7da37a06b51c)

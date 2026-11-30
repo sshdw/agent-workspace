@@ -1,0 +1,486 @@
+//! PostgreSQL adapters and credential storage primitives.
+
+pub mod credential;
+
+use std::{net::IpAddr, sync::OnceLock, time::Duration};
+
+use aw_application::{RuntimeReadiness, Unavailable};
+use reqwest::Url;
+use sqlx::{
+    AssertSqlSafe, ConnectOptions, Connection, Executor, PgPool, SqlSafeStr,
+    migrate::{Migration, MigrationType, Migrator},
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
+use tokio::time::timeout;
+
+const DDL: &str = include_str!("../migrations/0001_foundation.sql");
+const LEDGER: &str = "public._sqlx_migrations";
+const POSTGRES_VERSION: &str = "180007";
+const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
+const MIGRATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Digest of the catalog projection below after applying the canonical migration to a
+// disposable PostgreSQL 18.7 database with these same deparser settings.
+const FOUNDATION_CATALOG_SHA256: &str =
+    "0a12eb1b098adc719a65cde3e1118036cabf290053cd424b2b819dbf405fbd2e";
+const CATALOG_SETTINGS: [(&str, &str); 5] = [
+    ("search_path", "pg_catalog,pg_temp"),
+    ("quote_all_identifiers", "off"),
+    ("standard_conforming_strings", "on"),
+    ("DateStyle", "ISO,YMD"),
+    ("IntervalStyle", "postgres"),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidDatabaseOptions;
+
+pub struct DatabaseOptions(PgConnectOptions);
+
+impl DatabaseOptions {
+    /// Require an explicit TCP target and credentials. Only local fixtures can disable TLS.
+    pub fn parse(raw: &str) -> Result<Self, InvalidDatabaseOptions> {
+        if raw.len() > 4_096 || raw.chars().any(char::is_whitespace) || raw.contains("%00") {
+            return Err(InvalidDatabaseOptions);
+        }
+        // SQLx fills omitted connection fields from libpq environment variables.
+        const AMBIENT: &[&str] = &[
+            "PGAPPNAME",
+            "PGDATABASE",
+            "PGHOST",
+            "PGHOSTADDR",
+            "PGOPTIONS",
+            "PGPASSWORD",
+            "PGPORT",
+            "PGSSLCERT",
+            "PGSSLKEY",
+            "PGSSLMODE",
+            "PGSSLROOTCERT",
+            "PGUSER",
+        ];
+        if AMBIENT.iter().any(|key| std::env::var_os(key).is_some()) {
+            return Err(InvalidDatabaseOptions);
+        }
+        let url = Url::parse(raw).map_err(|_| InvalidDatabaseOptions)?;
+        if !matches!(url.scheme(), "postgres" | "postgresql")
+            || url.host_str().is_none()
+            || url.username().is_empty()
+            || url.password().is_none_or(str::is_empty)
+            || url.fragment().is_some()
+            || url.port() == Some(0)
+        {
+            return Err(InvalidDatabaseOptions);
+        }
+        let db = url.path().strip_prefix('/').ok_or(InvalidDatabaseOptions)?;
+        if db.is_empty() || db.contains('/') {
+            return Err(InvalidDatabaseOptions);
+        }
+
+        let mut ssl_mode = None;
+        let mut root_certificate = false;
+        for (key, value) in url.query_pairs() {
+            match (key.as_ref(), value.as_ref()) {
+                ("sslmode", "verify-full") if ssl_mode.is_none() => {
+                    ssl_mode = Some(PgSslMode::VerifyFull);
+                }
+                ("sslmode", "disable") if ssl_mode.is_none() => {
+                    ssl_mode = Some(PgSslMode::Disable);
+                }
+                ("sslrootcert", path) if !root_certificate && !path.is_empty() => {
+                    root_certificate = true;
+                }
+                _ => return Err(InvalidDatabaseOptions),
+            }
+        }
+
+        let options = PgConnectOptions::from_url(&url).map_err(|_| InvalidDatabaseOptions)?;
+        let mode = ssl_mode.unwrap_or(PgSslMode::VerifyFull);
+        let loopback = options
+            .get_host()
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+        if options.get_socket().is_some()
+            || (matches!(mode, PgSslMode::Disable) && (!loopback || root_certificate))
+        {
+            return Err(InvalidDatabaseOptions);
+        }
+        Ok(Self(
+            options
+                .ssl_mode(mode)
+                .disable_statement_logging()
+                .options(CATALOG_SETTINGS),
+        ))
+    }
+}
+
+static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
+
+fn migrator() -> &'static Migrator {
+    MIGRATOR.get_or_init(|| {
+        // SQLx hashes raw SQL. Preserve a single checksum under LF and CRLF checkouts.
+        let mut migrator = Migrator::with_migrations(vec![foundation_migration(DDL)]);
+        migrator.dangerous_set_table_name(LEDGER);
+        migrator
+    })
+}
+
+fn foundation_migration(ddl: &str) -> Migration {
+    Migration::new(
+        1,
+        "foundation".into(),
+        MigrationType::Simple,
+        AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
+        false,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationError {
+    Unavailable,
+    Incompatible,
+    ApplyFailed,
+    TimedOut,
+}
+
+// SQLx PostgreSQL 0.9.1: src/migrate.rs, ensure_migrations_table.
+// Share the same ledger catalog check before and after migration and in readiness.
+macro_rules! ledger_catalog {
+    () => {
+        r#"
+ledger AS MATERIALIZED (
+    SELECT oid, relowner, relacl, relkind, relpersistence, relrowsecurity, relforcerowsecurity, relispartition
+    FROM pg_catalog.pg_class WHERE oid = to_regclass('public._sqlx_migrations')
+), ledger_attributes AS (
+    SELECT a.*, pg_get_expr(d.adbin, d.adrelid, false) AS default_expr
+    FROM ledger l JOIN pg_catalog.pg_attribute a ON a.attrelid = l.oid
+    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+), valid_ledger AS (
+    SELECT l.oid FROM ledger l
+    WHERE l.relkind = 'r' AND l.relpersistence = 'p'
+      AND NOT l.relrowsecurity AND NOT l.relforcerowsecurity AND NOT l.relispartition
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = l.oid)
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = l.oid)
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = l.oid)
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid = l.oid)
+      AND (SELECT count(*) FROM ledger_attributes) = 6
+      AND (
+          SELECT count(*)
+          FROM ledger_attributes a JOIN (VALUES
+              (1, 'version',        'pg_catalog.int8'::regtype,        0::oid, NULL::text),
+              (2, 'description',    'pg_catalog.text'::regtype,        'pg_catalog."default"'::regcollation::oid, NULL),
+              (3, 'installed_on',   'pg_catalog.timestamptz'::regtype, 0::oid, 'now()'),
+              (4, 'success',        'pg_catalog.bool'::regtype,        0::oid, NULL),
+              (5, 'checksum',       'pg_catalog.bytea'::regtype,       0::oid, NULL),
+              (6, 'execution_time', 'pg_catalog.int8'::regtype,        0::oid, NULL)
+          ) AS expected(attnum, attname, type_oid, collation_oid, default_expr)
+          ON a.attnum = expected.attnum AND a.attname = expected.attname
+              AND a.atttypid = expected.type_oid AND a.attcollation = expected.collation_oid
+              AND a.default_expr IS NOT DISTINCT FROM expected.default_expr
+          WHERE a.attnotnull AND a.atttypmod = -1 AND a.attndims = 0
+            AND a.attidentity = '' AND a.attgenerated = ''
+      ) = 6
+      AND NOT EXISTS (
+          SELECT FROM pg_catalog.pg_constraint c WHERE c.conrelid = l.oid
+            AND (c.contype NOT IN ('n', 'p') OR NOT c.convalidated OR NOT c.conenforced)
+      )
+      AND (SELECT count(*) FROM pg_catalog.pg_index i WHERE i.indrelid = l.oid) = 1
+      AND EXISTS (
+          SELECT FROM pg_catalog.pg_constraint c
+          JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid AND i.indrelid = l.oid
+          WHERE c.conrelid = l.oid AND c.contype = 'p' AND c.conkey = ARRAY[1::smallint]
+            AND NOT c.condeferrable AND NOT c.condeferred
+            AND i.indisprimary AND i.indisunique AND i.indimmediate
+            AND i.indisvalid AND i.indisready AND i.indislive
+            AND i.indnatts = 1 AND i.indnkeyatts = 1 AND i.indkey[0] = 1
+            AND i.indpred IS NULL AND i.indexprs IS NULL
+      )
+)
+"#
+    };
+}
+
+const MIGRATION_PREFLIGHT: &str = concat!(
+    "WITH ",
+    ledger_catalog!(),
+    "
+SELECT current_setting('server_version_num') = $1
+    AND current_setting('session_replication_role') IN ('origin', 'local')
+    AND current_setting('transaction_read_only') = 'off'
+    AND (NOT EXISTS (SELECT FROM ledger) OR EXISTS (SELECT FROM valid_ledger))
+"
+);
+
+/// Run forward-only migrations under the operator's dedicated migration identity.
+pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
+    timeout(MIGRATION_TIMEOUT, async {
+        // A dedicated connection releases its session lock on error or cancellation.
+        let mut connection = options
+            .0
+            .application_name("aw-hub-migration")
+            .options([("statement_timeout", "55s")])
+            .connect()
+            .await
+            .map_err(|_| MigrationError::Unavailable)?;
+        let compatible: bool = sqlx::query_scalar(MIGRATION_PREFLIGHT)
+            .bind(POSTGRES_VERSION)
+            .fetch_one(&mut connection)
+            .await
+            .map_err(|_| MigrationError::Unavailable)?;
+        if !compatible {
+            return Err(MigrationError::Incompatible);
+        }
+        migrator()
+            .run(&mut connection)
+            .await
+            .map_err(|error| match error {
+                sqlx::migrate::MigrateError::Dirty(_)
+                | sqlx::migrate::MigrateError::VersionMissing(_)
+                | sqlx::migrate::MigrateError::VersionMismatch(_) => MigrationError::Incompatible,
+                _ => MigrationError::ApplyFailed,
+            })?;
+        if !schema_is_current(&mut connection, false)
+            .await
+            .unwrap_or(false)
+        {
+            return Err(MigrationError::Incompatible);
+        }
+        connection
+            .close()
+            .await
+            .map_err(|_| MigrationError::Unavailable)
+    })
+    .await
+    .map_err(|_| MigrationError::TimedOut)?
+}
+
+// Deparse names, types and expressions under a fixed search path, then sort by bytes.
+// Catalog OIDs are join keys only. The projection carries no owners, ACLs or tenant rows.
+const SCHEMA_QUERY: &str = concat!(
+    "WITH RECURSIVE ",
+    ledger_catalog!(),
+    r#", reachable_roles(oid, can_assume) AS (
+    SELECT oid, true FROM pg_catalog.pg_roles WHERE $5 AND rolname IN (session_user, current_user)
+    UNION
+    -- INHERIT carries ADMIN authority, but does not let the runtime SET that identity.
+    -- An available ADMIN option can grant SET. The closure has two states per role.
+    SELECT membership.roleid, next.can_assume FROM reachable_roles r
+    JOIN pg_catalog.pg_auth_members membership ON membership.member = r.oid
+    CROSS JOIN (VALUES (true), (false)) AS next(can_assume)
+    WHERE (next.can_assume AND (membership.admin_option OR (r.can_assume AND membership.set_option)))
+       OR (NOT next.can_assume AND membership.inherit_option)
+), protected_schemas AS MATERIALIZED (
+    SELECT oid, nspname, nspowner, nspacl
+    FROM pg_catalog.pg_namespace WHERE nspname IN ('aw', 'public')
+), aw_schema AS (
+    SELECT oid FROM protected_schemas WHERE nspname = 'aw'
+), hub_database AS (
+    SELECT datdba, datacl FROM pg_catalog.pg_database WHERE datname = current_database()
+), relations AS MATERIALIZED (
+    SELECT c.* FROM pg_catalog.pg_class c JOIN aw_schema s ON s.oid = c.relnamespace
+), domains AS MATERIALIZED (
+    SELECT t.* FROM pg_catalog.pg_type t JOIN aw_schema s ON s.oid = t.typnamespace
+    WHERE t.typtype = 'd'
+), object_owners(owner) AS (
+    SELECT datdba FROM hub_database
+    UNION SELECT nspowner FROM protected_schemas
+    UNION SELECT relowner FROM relations
+    UNION SELECT typowner FROM domains
+    UNION SELECT relowner FROM ledger
+), protected_tables AS (
+    SELECT oid, relacl FROM relations WHERE relkind IN ('r', 'p')
+    UNION ALL SELECT oid, relacl FROM ledger
+), grant_options(grantee) AS MATERIALIZED (
+    -- Ordinary grants allow runtime operations. Grant options delegate access to other roles.
+    SELECT DISTINCT permission.grantee
+    FROM (
+        SELECT datacl AS acl FROM hub_database
+        UNION ALL SELECT nspacl FROM protected_schemas
+        UNION ALL SELECT relacl FROM protected_tables
+        UNION ALL SELECT typacl FROM domains
+        UNION ALL
+        SELECT a.attacl FROM protected_tables r JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid
+        WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL
+    ) protected_objects
+    CROSS JOIN LATERAL pg_catalog.aclexplode(protected_objects.acl) permission
+    WHERE permission.is_grantable AND permission.grantee <> 0
+), catalog_rows(entry) AS (
+    SELECT jsonb_build_array('relation', r.relname, r.relkind, r.relpersistence,
+                             r.relrowsecurity, r.relforcerowsecurity, r.relispartition,
+                             am.amname)::text
+    FROM relations r LEFT JOIN pg_catalog.pg_am am ON am.oid = r.relam
+    UNION ALL
+    SELECT jsonb_build_array('column', r.relname, a.attnum, a.attname,
+                             format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                             a.attidentity, a.attgenerated, n.nspname, lc.collname,
+                             pg_get_expr(d.adbin, d.adrelid, false))::text
+    FROM relations r JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid
+    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = r.oid AND d.adnum = a.attnum
+    LEFT JOIN pg_catalog.pg_collation lc ON lc.oid = a.attcollation
+    LEFT JOIN pg_catalog.pg_namespace n ON n.oid = lc.collnamespace
+    WHERE r.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT jsonb_build_array('domain', t.typname, format_type(t.typbasetype, t.typtypmod),
+                             t.typnotnull, n.nspname, lc.collname,
+                             pg_get_expr(t.typdefaultbin, 0, false))::text
+    FROM domains t
+    LEFT JOIN pg_catalog.pg_collation lc ON lc.oid = t.typcollation
+    LEFT JOIN pg_catalog.pg_namespace n ON n.oid = lc.collnamespace
+    UNION ALL
+    SELECT jsonb_build_array('constraint', r.relname, t.typname, c.conname, c.contype,
+                             c.conenforced, c.convalidated, c.condeferrable, c.condeferred,
+                             pg_get_constraintdef(c.oid, false))::text
+    FROM pg_catalog.pg_constraint c JOIN aw_schema s ON s.oid = c.connamespace
+    LEFT JOIN relations r ON r.oid = c.conrelid
+    LEFT JOIN domains t ON t.oid = c.contypid
+    UNION ALL
+    SELECT jsonb_build_array('index', r.relname, i.indisvalid, i.indisready, i.indislive,
+                             pg_get_indexdef(r.oid, 0, false))::text
+    FROM relations r JOIN pg_catalog.pg_index i ON i.indexrelid = r.oid
+    UNION ALL
+    -- Internal FK trigger names embed OIDs. The constraint, event and function identify them.
+    SELECT jsonb_build_array('trigger', r.relname, cn.nspname, cr.relname, c.conname,
+                             CASE WHEN NOT t.tgisinternal THEN t.tgname END,
+                             pn.nspname, p.proname, t.tgtype, t.tgenabled, t.tgisinternal,
+                             t.tgdeferrable, t.tginitdeferred)::text
+    FROM relations r JOIN pg_catalog.pg_trigger t ON t.tgrelid = r.oid
+    JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
+    LEFT JOIN pg_catalog.pg_constraint c ON c.oid = t.tgconstraint
+    LEFT JOIN pg_catalog.pg_class cr ON cr.oid = c.conrelid
+    LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = c.connamespace
+), bounded AS MATERIALIZED (
+    SELECT CASE WHEN octet_length(entry) <= 4096 THEN entry END AS entry
+    FROM catalog_rows LIMIT 4097
+), fingerprint AS (
+    SELECT CASE WHEN count(*) BETWEEN 1 AND 4096 AND count(entry) = count(*)
+           THEN encode(sha256(convert_to(string_agg(entry, E'\n' ORDER BY entry COLLATE "C"),
+                                         'UTF8')), 'hex') END AS digest
+    FROM bounded
+)
+SELECT current_setting('server_version_num') = $1
+    AND current_setting('session_replication_role') IN ('origin', 'local')
+    AND current_setting('transaction_read_only') = 'off'
+    AND has_schema_privilege('aw', 'USAGE')
+    AND CASE WHEN EXISTS (SELECT FROM valid_ledger) THEN (
+        SELECT count(*) = 1 AND bool_and(version = $2 AND success AND checksum = $3)
+        FROM public._sqlx_migrations
+    ) ELSE false END
+    AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
+    -- The canonical tables have no rewrite rules or inheritance edges, even across schemas.
+    AND NOT EXISTS (
+        SELECT FROM relations rel
+        WHERE rel.relkind IN ('r', 'p')
+          AND (EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = rel.oid)
+           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = rel.oid)
+           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = rel.oid))
+    )
+    AND NOT EXISTS (
+        SELECT FROM reachable_roles eligible JOIN pg_catalog.pg_roles r ON r.oid = eligible.oid
+        WHERE eligible.can_assume
+          AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolreplication
+               OR EXISTS (
+                   -- PostgreSQL reserves pg_ for built-in roles.
+                   SELECT FROM pg_catalog.pg_roles predefined
+                   WHERE starts_with(predefined.rolname::text, 'pg_')
+                     AND pg_has_role(r.oid, predefined.oid, 'USAGE')
+               ))
+               OR has_database_privilege(r.oid, current_database(), 'CREATE')
+               OR has_parameter_privilege(r.oid, 'session_replication_role', 'SET')
+               OR has_schema_privilege(r.oid, 'aw', 'CREATE')
+               OR has_schema_privilege(r.oid, 'public', 'CREATE')
+               OR has_table_privilege(
+                   r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER'
+               )
+               OR has_any_column_privilege(r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE')
+               OR EXISTS (SELECT FROM object_owners o WHERE pg_has_role(r.oid, o.owner, 'USAGE'))
+               OR EXISTS (SELECT FROM grant_options g WHERE pg_has_role(r.oid, g.grantee, 'USAGE'))
+               OR EXISTS (
+                   SELECT FROM relations rel WHERE rel.relkind IN ('r', 'p')
+                     AND has_table_privilege(r.oid, rel.oid, 'TRIGGER')
+               )
+    )
+"#
+);
+
+async fn schema_is_current<'c>(
+    connection: impl Executor<'c, Database = sqlx::Postgres>,
+    runtime_role_required: bool,
+) -> Result<bool, sqlx::Error> {
+    let foundation = migrator()
+        .iter()
+        .next()
+        .expect("embedded foundation migration");
+    sqlx::query_scalar(SCHEMA_QUERY)
+        .bind(POSTGRES_VERSION)
+        .bind(foundation.version)
+        .bind(foundation.checksum.as_ref())
+        .bind(FOUNDATION_CATALOG_SHA256)
+        .bind(runtime_role_required)
+        .fetch_one(connection)
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_ddl_and_migration_checksum_are_checkout_independent() {
+        let fixture = include_str!("../../../docs/03-contracts/postgresql/schema.sql");
+        let canonical = fixture.replace("\r\n", "\n");
+        let windows = canonical.replace('\n', "\r\n");
+        assert_eq!(DDL.replace("\r\n", "\n"), canonical);
+        assert_eq!(
+            foundation_migration(&canonical).checksum,
+            foundation_migration(&windows).checksum,
+        );
+        let checksum: String = migrator()
+            .iter()
+            .next()
+            .unwrap()
+            .checksum
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            checksum,
+            "315a047a5fa2908f011e54b475b609d6800b5e1c01a0aa2d5430786e6e669134b82b16316231fca09ced56a30a98b4ec"
+        );
+    }
+}
+
+#[derive(Clone)]
+pub struct PostgresReadiness(PgPool);
+
+impl PostgresReadiness {
+    pub fn new(options: DatabaseOptions) -> Self {
+        let options = options
+            .0
+            .application_name("aw-hub-runtime")
+            .options([("statement_timeout", "1500ms"), ("lock_timeout", "1000ms")]);
+        Self(
+            PgPoolOptions::new()
+                .max_connections(4)
+                .acquire_timeout(READINESS_TIMEOUT)
+                .connect_lazy_with(options),
+        )
+    }
+}
+
+impl RuntimeReadiness for PostgresReadiness {
+    async fn check(&self) -> Result<(), Unavailable> {
+        timeout(READINESS_TIMEOUT, async {
+            let mut connection = self.0.acquire().await.map_err(|_| Unavailable)?;
+            if !schema_is_current(&mut *connection, true)
+                .await
+                .map_err(|_| Unavailable)?
+            {
+                return Err(Unavailable);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Unavailable)?
+    }
+}

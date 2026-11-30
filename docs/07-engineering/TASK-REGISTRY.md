@@ -11,7 +11,7 @@ The edges below are the hard merge and product execution order. All nodes inheri
 
 | Package | Accountable human | Direct prerequisites | Status |
 | --- | --- | --- | --- |
-| [TASK-01-FOUNDATION](tasks/TASK-01-FOUNDATION.md) | Participant 1 | Stage 0 owner approval | Draft, first readiness candidate |
+| [TASK-01-FOUNDATION](tasks/TASK-01-FOUNDATION.md) | Participant 1 | Stage 0 owner approval | Done |
 | [TASK-02-IDENTITY](tasks/TASK-02-IDENTITY.md) | Participant 2 | TASK-01-FOUNDATION | Draft |
 | [TASK-03-GATEWAY](tasks/TASK-03-GATEWAY.md) | Participant 2 | TASK-02-IDENTITY | Draft |
 | [TASK-04-COORDINATION](tasks/TASK-04-COORDINATION.md) | Participant 1 | TASK-03-GATEWAY | Draft |
