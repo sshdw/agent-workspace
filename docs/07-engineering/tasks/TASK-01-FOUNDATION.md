@@ -1,6 +1,7 @@
 # TASK-01-FOUNDATION — Product workspace and persistence foundation
 
-Status **Draft** · Owner **Participant 1 (engineering lead)** · Revision **1** · 2026-11-28  
+Status **Done** · Owner **Participant 1 (engineering lead)** · Revision **1** · 2026-11-28
+
 Stage **1** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
 
 - **Requirements** — REQ-02, REQ-04, REQ-16–17 · [Concept §§39, 41–44, 49–50](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-006–008/010
@@ -16,5 +17,5 @@ Stage **1** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATE
 - **Tests** — Proposed product commands; `NOT_RUN` in Stage 0. From root, `cargo fmt --all -- --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --manifest-path crates/hub/Cargo.toml --locked --test foundation`. Use a disposable pinned PostgreSQL instance to verify clean start, repeat migration, bad schema and DB removal. Run native build/test jobs on proposed Linux/Windows/macOS.
 - **Acceptance** — Clean and repeated migration converge without partial schema change. Invalid startup config fails. An unavailable required datastore makes readiness fail without leaking config. Credential fixtures validate only approved proofs and never emit raw secrets.
 - **Review** — Inspect dependency direction, pinned features, migration startup safety, fail-closed configuration, credential bounds and CI reproducibility.
-- **Evidence** — [Observed compatibility spike](../../../verification/tech-stack/README.md) and [Stage 0 executable DDL checks](../../../tests/stage0/README.md) support design. Product CI, migrations and probes are `NOT_RUN`.
+- **Evidence** — [Observed compatibility spike](../../../verification/tech-stack/README.md) and [Stage 0 executable DDL checks](../../../tests/stage0/README.md) support design. The Stage 1 foundation suite exercises the Hub process, credential primitives and migrations against disposable PostgreSQL 18.7. See the implementation PR for observed runtime and CI checks.
 - **Open questions** — Owner approval makes this the first readiness candidate. Set final product CI job names and audit tooling with observed Stage 1 evidence.

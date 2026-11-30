@@ -1,0 +1,65 @@
+name: Product CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust, rustfmt and Clippy
+        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint all targets
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Build the workspace
+        run: cargo build --workspace --locked
+      - name: Test the workspace
+        run: cargo test --workspace --locked
+
+  postgres-foundation:
+    name: PostgreSQL foundation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        env:
+          POSTGRES_USER: aw_foundation_admin
+          POSTGRES_DB: aw_foundation_test
+          POSTGRES_PASSWORD: foundation-admin-fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U aw_foundation_admin -d aw_foundation_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+      - name: Run the required PostgreSQL integration
+        env:
+          AW_FOUNDATION_ADMIN_DATABASE_URL: postgres://aw_foundation_admin:foundation-admin-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aw_foundation_test?sslmode=disable
+        run: cargo test --manifest-path crates/hub/Cargo.toml --locked --test foundation -- --include-ignored --nocapture
