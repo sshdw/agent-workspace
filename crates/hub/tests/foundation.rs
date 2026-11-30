@@ -739,6 +739,93 @@ async fn check_runtime_server_authority(admin: &PgPool, runtime_url: &str) {
     }
 }
 
+async fn check_runtime_scoped_grants(admin: &PgPool, runtime_url: &str) {
+    let reserved_name = sqlx::query("CREATE ROLE pg_aw_foundation_fixture")
+        .execute(admin)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reserved_name
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("42939")
+    );
+    admin_sql(
+        admin,
+        "
+        CREATE ROLE aw_foundation_grant_role_fixture NOLOGIN;
+        GRANT CONNECT ON DATABASE aw_foundation_test TO aw_foundation_runtime;
+        GRANT USAGE ON SCHEMA aw, public TO aw_foundation_runtime;
+        GRANT SELECT, INSERT ON aw.human_users TO aw_foundation_runtime;
+        GRANT UPDATE (display_name) ON aw.human_users TO aw_foundation_runtime;
+        GRANT USAGE ON DOMAIN aw.positive_revision TO aw_foundation_runtime;
+    ",
+    )
+    .await;
+    let hub = Hub::launch(runtime_url).await;
+    check_health(hub.ready().await, "ready").await;
+
+    // Only ACL and membership metadata changes. No elevated capability is used.
+    for (drift, restore) in [
+        (
+            "GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_runtime;",
+            "REVOKE CREATE ON DATABASE aw_foundation_test FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_grant_role_fixture;
+             GRANT aw_foundation_grant_role_fixture TO aw_foundation_runtime WITH INHERIT FALSE, SET TRUE;",
+            "REVOKE aw_foundation_grant_role_fixture FROM aw_foundation_runtime;
+             REVOKE CREATE ON DATABASE aw_foundation_test FROM aw_foundation_grant_role_fixture;",
+        ),
+        (
+            "GRANT pg_read_all_data TO aw_foundation_runtime WITH INHERIT TRUE, SET FALSE;",
+            "REVOKE pg_read_all_data FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT pg_write_all_data TO aw_foundation_runtime WITH INHERIT FALSE, SET TRUE;",
+            "REVOKE pg_write_all_data FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT pg_monitor TO aw_foundation_runtime WITH INHERIT FALSE, SET FALSE, ADMIN TRUE;",
+            "REVOKE pg_monitor FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT CONNECT ON DATABASE aw_foundation_test TO aw_foundation_runtime WITH GRANT OPTION;",
+            "REVOKE GRANT OPTION FOR CONNECT ON DATABASE aw_foundation_test FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime WITH GRANT OPTION;",
+            "REVOKE GRANT OPTION FOR USAGE ON SCHEMA aw FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT USAGE ON SCHEMA public TO aw_foundation_runtime WITH GRANT OPTION;",
+            "REVOKE GRANT OPTION FOR USAGE ON SCHEMA public FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime WITH GRANT OPTION;",
+            "REVOKE GRANT OPTION FOR SELECT ON public._sqlx_migrations FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT SELECT ON aw.human_users TO aw_foundation_runtime WITH GRANT OPTION;",
+            "REVOKE GRANT OPTION FOR SELECT ON aw.human_users FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT UPDATE (display_name) ON aw.human_users TO aw_foundation_runtime WITH GRANT OPTION;",
+            "REVOKE GRANT OPTION FOR UPDATE (display_name) ON aw.human_users FROM aw_foundation_runtime;",
+        ),
+        (
+            "GRANT USAGE ON DOMAIN aw.positive_revision TO aw_foundation_runtime WITH GRANT OPTION;",
+            "REVOKE GRANT OPTION FOR USAGE ON DOMAIN aw.positive_revision FROM aw_foundation_runtime;",
+        ),
+    ] {
+        admin_sql(admin, drift).await;
+        check_unavailable(hub.ready().await).await;
+        admin_sql(admin, restore).await;
+        check_health(hub.ready().await, "ready").await;
+    }
+}
+
 async fn interrupt_during_ddl(admin: &PgPool, migration_url: &str) {
     admin_sql(admin, "
         CREATE FUNCTION public.aw_fixture_pause() RETURNS event_trigger LANGUAGE plpgsql AS $fixture$
@@ -1059,6 +1146,7 @@ async fn postgres_foundation_lifecycle() {
     check_runtime_ddl_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
     check_database_session_attestation(&admin, runtime_url.as_str(), migration_url.as_str()).await;
     check_runtime_server_authority(&admin, runtime_url.as_str()).await;
+    check_runtime_scoped_grants(&admin, runtime_url.as_str()).await;
 
     admin.close().await;
     let mut maintenance_url = url;

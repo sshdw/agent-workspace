@@ -200,25 +200,44 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
 // Deparse names, types and expressions under a fixed search path, then sort by bytes.
 // Catalog OIDs are join keys only. The projection carries no owners, ACLs or tenant rows.
 const SCHEMA_QUERY: &str = r#"
-WITH aw_schema AS MATERIALIZED (
-    SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'aw'
+WITH protected_schemas AS MATERIALIZED (
+    SELECT oid, nspname, nspowner, nspacl
+    FROM pg_catalog.pg_namespace WHERE nspname IN ('aw', 'public')
+), aw_schema AS (
+    SELECT oid FROM protected_schemas WHERE nspname = 'aw'
+), hub_database AS (
+    SELECT datdba, datacl FROM pg_catalog.pg_database WHERE datname = current_database()
 ), relations AS MATERIALIZED (
     SELECT c.* FROM pg_catalog.pg_class c JOIN aw_schema s ON s.oid = c.relnamespace
 ), domains AS MATERIALIZED (
     SELECT t.* FROM pg_catalog.pg_type t JOIN aw_schema s ON s.oid = t.typnamespace
     WHERE t.typtype = 'd'
 ), ledger AS MATERIALIZED (
-    SELECT oid, relowner, relkind, relpersistence, relrowsecurity, relforcerowsecurity, relispartition
+    SELECT oid, relowner, relacl, relkind, relpersistence, relrowsecurity, relforcerowsecurity, relispartition
     FROM pg_catalog.pg_class WHERE oid = to_regclass('public._sqlx_migrations')
 ), object_owners(owner) AS (
-    SELECT datdba FROM pg_catalog.pg_database WHERE datname = current_database()
-    UNION SELECT nspowner FROM pg_catalog.pg_namespace WHERE nspname IN ('aw', 'public')
+    SELECT datdba FROM hub_database
+    UNION SELECT nspowner FROM protected_schemas
     UNION SELECT relowner FROM relations
     UNION SELECT typowner FROM domains
     UNION SELECT relowner FROM ledger
 ), protected_tables AS (
-    SELECT oid FROM relations WHERE relkind IN ('r', 'p')
-    UNION ALL SELECT oid FROM ledger
+    SELECT oid, relacl FROM relations WHERE relkind IN ('r', 'p')
+    UNION ALL SELECT oid, relacl FROM ledger
+), grant_options(grantee) AS MATERIALIZED (
+    -- Ordinary grants allow runtime operations. Grant options delegate access to other roles.
+    SELECT DISTINCT permission.grantee
+    FROM (
+        SELECT datacl AS acl FROM hub_database
+        UNION ALL SELECT nspacl FROM protected_schemas
+        UNION ALL SELECT relacl FROM protected_tables
+        UNION ALL SELECT typacl FROM domains
+        UNION ALL
+        SELECT a.attacl FROM protected_tables r JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid
+        WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL
+    ) protected_objects
+    CROSS JOIN LATERAL pg_catalog.aclexplode(protected_objects.acl) permission
+    WHERE permission.is_grantable AND permission.grantee <> 0
 ), catalog_rows(entry) AS (
     SELECT jsonb_build_array('relation', r.relname, r.relkind, r.relpersistence,
                              r.relrowsecurity, r.relforcerowsecurity, r.relispartition,
@@ -297,9 +316,13 @@ SELECT current_setting('server_version_num') = $1
                OR pg_has_role(session_user, r.oid, 'SET')
                OR pg_has_role(session_user, r.oid, 'MEMBER WITH ADMIN OPTION'))
           AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolreplication
-               OR pg_has_role(r.oid, 'pg_read_server_files', 'USAGE')
-               OR pg_has_role(r.oid, 'pg_write_server_files', 'USAGE')
-               OR pg_has_role(r.oid, 'pg_execute_server_program', 'USAGE')
+               OR EXISTS (
+                   -- PostgreSQL reserves pg_ for built-in roles.
+                   SELECT FROM pg_catalog.pg_roles predefined
+                   WHERE starts_with(predefined.rolname::text, 'pg_')
+                     AND pg_has_role(r.oid, predefined.oid, 'USAGE')
+               )
+               OR has_database_privilege(r.oid, current_database(), 'CREATE')
                OR has_parameter_privilege(r.oid, 'session_replication_role', 'SET')
                OR has_schema_privilege(r.oid, 'aw', 'CREATE')
                OR has_schema_privilege(r.oid, 'public', 'CREATE')
@@ -308,6 +331,7 @@ SELECT current_setting('server_version_num') = $1
                )
                OR has_any_column_privilege(r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE')
                OR EXISTS (SELECT FROM object_owners o WHERE pg_has_role(r.oid, o.owner, 'USAGE'))
+               OR EXISTS (SELECT FROM grant_options g WHERE pg_has_role(r.oid, g.grantee, 'USAGE'))
                OR EXISTS (
                    SELECT FROM relations rel WHERE rel.relkind IN ('r', 'p')
                      AND has_table_privilege(r.oid, rel.oid, 'TRIGGER')
