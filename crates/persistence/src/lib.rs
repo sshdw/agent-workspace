@@ -184,6 +184,7 @@ ledger AS MATERIALIZED (
           SELECT FROM pg_catalog.pg_constraint c WHERE c.conrelid = l.oid
             AND (c.contype NOT IN ('n', 'p') OR NOT c.convalidated OR NOT c.conenforced)
       )
+      AND (SELECT count(*) FROM pg_catalog.pg_index i WHERE i.indrelid = l.oid) = 1
       AND EXISTS (
           SELECT FROM pg_catalog.pg_constraint c
           JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid AND i.indrelid = l.oid

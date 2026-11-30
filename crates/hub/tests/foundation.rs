@@ -558,6 +558,10 @@ async fn check_relation_metadata_attestation(
             "ALTER TABLE public._sqlx_migrations DROP CONSTRAINT _sqlx_migrations_pkey;",
             "ALTER TABLE public._sqlx_migrations ADD PRIMARY KEY (version);",
         ),
+        (
+            "CREATE INDEX aw_foundation_ledger_extra_idx ON public._sqlx_migrations (description);",
+            "DROP INDEX public.aw_foundation_ledger_extra_idx;",
+        ),
     ] {
         admin_sql(admin, drift).await;
         check_schema_rejected(&hub, migration_url).await;
