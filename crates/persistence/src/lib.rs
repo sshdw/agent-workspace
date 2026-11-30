@@ -156,7 +156,15 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
         let compatible: bool = sqlx::query_scalar(
             "SELECT current_setting('server_version_num') = $1
                 AND current_setting('session_replication_role') IN ('origin', 'local')
-                AND current_setting('transaction_read_only') = 'off'",
+                AND current_setting('transaction_read_only') = 'off'
+                AND NOT EXISTS (
+                    SELECT FROM pg_catalog.pg_class l WHERE l.oid = to_regclass('public._sqlx_migrations')
+                      AND (l.relkind <> 'r' OR l.relpersistence <> 'p'
+                           OR l.relrowsecurity OR l.relforcerowsecurity OR l.relispartition
+                           OR EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = l.oid)
+                           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = l.oid)
+                           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = l.oid))
+                )",
         )
         .bind(POSTGRES_VERSION)
         .fetch_one(&mut connection)
@@ -193,18 +201,24 @@ pub async fn migrate(options: DatabaseOptions) -> Result<(), MigrationError> {
 // Catalog OIDs are join keys only. The projection carries no owners, ACLs or tenant rows.
 const SCHEMA_QUERY: &str = r#"
 WITH aw_schema AS MATERIALIZED (
-    SELECT oid, nspowner FROM pg_catalog.pg_namespace WHERE nspname = 'aw'
+    SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'aw'
 ), relations AS MATERIALIZED (
     SELECT c.* FROM pg_catalog.pg_class c JOIN aw_schema s ON s.oid = c.relnamespace
 ), domains AS MATERIALIZED (
     SELECT t.* FROM pg_catalog.pg_type t JOIN aw_schema s ON s.oid = t.typnamespace
     WHERE t.typtype = 'd'
+), ledger AS MATERIALIZED (
+    SELECT oid, relowner, relkind, relpersistence, relrowsecurity, relforcerowsecurity, relispartition
+    FROM pg_catalog.pg_class WHERE oid = to_regclass('public._sqlx_migrations')
 ), object_owners(owner) AS (
-    SELECT nspowner FROM aw_schema
+    SELECT datdba FROM pg_catalog.pg_database WHERE datname = current_database()
+    UNION SELECT nspowner FROM pg_catalog.pg_namespace WHERE nspname IN ('aw', 'public')
     UNION SELECT relowner FROM relations
     UNION SELECT typowner FROM domains
-    UNION SELECT relowner FROM pg_catalog.pg_class
-          WHERE oid = to_regclass('public._sqlx_migrations')
+    UNION SELECT relowner FROM ledger
+), protected_tables AS (
+    SELECT oid FROM relations WHERE relkind IN ('r', 'p')
+    UNION ALL SELECT oid FROM ledger
 ), catalog_rows(entry) AS (
     SELECT jsonb_build_array('relation', r.relname, r.relkind, r.relpersistence,
                              r.relrowsecurity, r.relforcerowsecurity, r.relispartition,
@@ -263,9 +277,20 @@ SELECT current_setting('server_version_num') = $1
     AND current_setting('session_replication_role') IN ('origin', 'local')
     AND current_setting('transaction_read_only') = 'off'
     AND has_schema_privilege('aw', 'USAGE')
+    AND EXISTS (
+        SELECT FROM ledger WHERE relkind = 'r' AND relpersistence = 'p'
+          AND NOT relrowsecurity AND NOT relforcerowsecurity AND NOT relispartition
+    )
     AND (SELECT count(*) = 1 AND bool_and(version = $2 AND success AND checksum = $3)
          FROM public._sqlx_migrations)
     AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
+    -- The canonical tables have no rewrite rules or inheritance edges, even across schemas.
+    AND NOT EXISTS (
+        SELECT FROM protected_tables rel
+        WHERE EXISTS (SELECT FROM pg_catalog.pg_rewrite rw WHERE rw.ev_class = rel.oid)
+           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = rel.oid)
+           OR EXISTS (SELECT FROM pg_catalog.pg_inherits inh WHERE inh.inhparent = rel.oid)
+    )
     AND (NOT $5 OR NOT EXISTS (
         SELECT FROM pg_catalog.pg_roles r
         WHERE (r.rolname IN (session_user, current_user)
@@ -274,6 +299,7 @@ SELECT current_setting('server_version_num') = $1
           AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls
                OR has_parameter_privilege(r.oid, 'session_replication_role', 'SET')
                OR has_schema_privilege(r.oid, 'aw', 'CREATE')
+               OR has_schema_privilege(r.oid, 'public', 'CREATE')
                OR has_table_privilege(
                    r.oid, 'public._sqlx_migrations', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER'
                )
