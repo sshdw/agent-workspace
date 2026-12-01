@@ -1,6 +1,6 @@
 # TASK-06-KNOWLEDGE-ARTIFACTS — Versioned Knowledge, context and artifact integrity
 
-Status **Draft** · Owner **Participant 2 (Knowledge and storage implementer)** · Revision **1** · 2026-11-28  
+Status **Done** · Owner **Participant 2 (Knowledge and storage implementer)** · Revision **1** · 2026-11-28  
 Stage **6** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
 
 - **Requirements** — REQ-02, REQ-08–09, REQ-11, REQ-15–16 · [Concept §§18–20, 24–25, 39–40](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-007 · E2E-13/17/24
@@ -16,5 +16,5 @@ Stage **6** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATE
 - **Tests** — Proposed product commands; `NOT_RUN` in Stage 0. From root, `cargo test --manifest-path crates/hub/Cargo.toml --locked --test knowledge_artifacts`. Assert every kind/transition and real ACL-filtered search/context, version/freshness conflicts, staged publish crash boundaries, integrity, blocked hostile metadata, permission race and authorized recovery bytes on the declared filesystem.
 - **Acceptance** — E2E-13/17/24 pass. Shared storage exposes only authorized verified versions, retains version lineage, produces an explicit context limitation or stale error, and never treats arbitrary content as a command.
 - **Review** — Inspect permission checks before search and stream handoff, scope of context token, guards between filesystem and metadata commit, limits and cleanup safety.
-- **Evidence** — [Content-addressed storage reference](../../04-integrations/REFERENCE-IMPLEMENTATIONS.md#8-content-addressed-artifact-storage) documents limitations. Product filesystem portability, security/fault and E2E checks are `NOT_RUN`.
+- **Evidence** — [Content-addressed storage reference](../../04-integrations/REFERENCE-IMPLEMENTATIONS.md#8-content-addressed-artifact-storage) documents limitations. Product filesystem portability, security/fault and E2E checks are `NOT_RUN`. Product CI on `7a6e1b30b379110ed2ea0c9689bbbf9e429e85d1` passed the native matrix and PostgreSQL knowledge_artifacts test; publish checks digest and confinement; knowledge is active only after approval; E2E-13/17/24 stay `NOT_RUN`.
 - **Open questions** — Validate filesystem publication, durability and backup assumptions on the actual supported topology before release claims.

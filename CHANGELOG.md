@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 6
+
+- TASK-06 adds append-only knowledge versions and confined artifact publication with digest checks and path-escape rejection. [PR #10](https://github.com/sshdw/agent-workspace/pull/10)
+
 ## Stage 5
 
 - TASK-05 adds lease renewal, checkpoints, and blocked recovery packages in the claim transaction, with a bounded event poll and an unsupported runner process report. [PR #9](https://github.com/sshdw/agent-workspace/pull/9)
