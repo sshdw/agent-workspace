@@ -11,7 +11,7 @@ use aw_application::RuntimeReadiness;
 
 use aw_persistence::{
     PostgresReadiness, artifact::ArtifactAdapter, identity::IdentityAdapter,
-    knowledge::KnowledgeAdapter, task::TaskAdapter,
+    knowledge::KnowledgeAdapter, quota::QuotaAdapter, task::TaskAdapter,
 };
 use axum::{
     Json, Router,
@@ -37,6 +37,7 @@ pub struct HubState {
     pub tasks: TaskAdapter,
     pub knowledge: KnowledgeAdapter,
     pub artifacts: ArtifactAdapter,
+    pub quota: QuotaAdapter,
     probes: Arc<Probes>,
 }
 
@@ -136,6 +137,7 @@ pub fn new_state(
     let store = IdentityAdapter::new(pool.clone());
     let tasks = TaskAdapter::new(pool.clone());
     let knowledge = KnowledgeAdapter::new(pool.clone());
+    let quota = QuotaAdapter::new(pool.clone());
     let artifacts = ArtifactAdapter::new(pool, artifact_root);
     Ok(HubState {
         datastore,
@@ -144,6 +146,7 @@ pub fn new_state(
         tasks,
         knowledge,
         artifacts,
+        quota,
         probes: Arc::new(Probes {
             request_ids: RequestIds::new()?,
             live: ProbeAdmission::new(120, 16, now),

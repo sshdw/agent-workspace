@@ -45,6 +45,9 @@ pub enum Action {
     ArtifactsRead,
     ArtifactsWrite,
     ArtifactsDelete,
+    QuotaRead,
+    QuotaReport,
+    QuotaManage,
 }
 
 impl Action {
@@ -85,6 +88,9 @@ impl Action {
             Self::ArtifactsRead => "artifacts.read",
             Self::ArtifactsWrite => "artifacts.write",
             Self::ArtifactsDelete => "artifacts.delete",
+            Self::QuotaRead => "quota.read",
+            Self::QuotaReport => "quota.report",
+            Self::QuotaManage => "quota.manage",
         }
     }
 }

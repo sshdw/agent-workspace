@@ -86,7 +86,10 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::KnowledgePublish
         | Action::KnowledgeApprove
         | Action::ArtifactsRead
-        | Action::ArtifactsWrite => match actor.kind {
+        | Action::ArtifactsWrite
+        | Action::QuotaRead
+        | Action::QuotaReport
+        | Action::QuotaManage => match actor.kind {
             // Agents are not members. Their owner is evaluated by `task_decision`.
             PrincipalKind::Human => role_decision(actor.role, action),
             PrincipalKind::Agent | PrincipalKind::Service => Decision::Deny,

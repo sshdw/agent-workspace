@@ -46,7 +46,8 @@ impl Role {
             | Action::RecoveryRead
             | Action::EventsRead
             | Action::KnowledgeRead
-            | Action::ArtifactsRead => true,
+            | Action::ArtifactsRead
+            | Action::QuotaRead => true,
             Action::TasksCreate
             | Action::TasksUpdate
             | Action::TasksAssign
@@ -57,13 +58,15 @@ impl Role {
             | Action::TasksResult
             | Action::ResourcesDeclare
             | Action::KnowledgePublish
-            | Action::ArtifactsWrite => {
+            | Action::ArtifactsWrite
+            | Action::QuotaReport => {
                 matches!(self, Self::Owner | Self::Admin | Self::Member)
             }
             Action::TasksPause
             | Action::ResourcesOverride
             | Action::KnowledgeApprove
-            | Action::ArtifactsDelete => {
+            | Action::ArtifactsDelete
+            | Action::QuotaManage => {
                 matches!(self, Self::Owner | Self::Admin)
             }
         }

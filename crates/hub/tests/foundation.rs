@@ -1064,8 +1064,20 @@ async fn postgres_foundation_lifecycle() {
     .fetch_all(&admin)
     .await
     .unwrap();
-    assert_eq!(ledger, vec![(1, true,
-        "315a047a5fa2908f011e54b475b609d6800b5e1c01a0aa2d5430786e6e669134b82b16316231fca09ced56a30a98b4ec".into())]);
+    let mut ledger = ledger;
+    ledger.sort_by_key(|row| row.0);
+    assert_eq!(ledger.len(), 2);
+    assert_eq!(
+        ledger[0],
+        (
+            1,
+            true,
+            "315a047a5fa2908f011e54b475b609d6800b5e1c01a0aa2d5430786e6e669134b82b16316231fca09ced56a30a98b4ec"
+                .into()
+        )
+    );
+    assert_eq!(ledger[1].0, 7);
+    assert!(ledger[1].1);
     admin_sql(
         &admin,
         "

@@ -2,6 +2,7 @@
 
 mod client;
 mod mcp;
+mod quota_report;
 
 use std::process::ExitCode;
 
@@ -96,6 +97,19 @@ enum Command {
     Operation {
         workspace: String,
         operation: String,
+    },
+    QuotaList {
+        workspace: String,
+    },
+    QuotaDashboard {
+        workspace: String,
+        pool: String,
+    },
+    QuotaReport {
+        workspace: String,
+        pool: String,
+        key: String,
+        payload: String,
     },
 }
 
@@ -249,6 +263,44 @@ fn command_call(command: &Command) -> Result<Call, LocalError> {
             body: None,
             idempotency_key: None,
         },
+        Command::QuotaList { workspace } => {
+            let request = quota_report::list_pools(workspace);
+            Call {
+                method: request.method,
+                path: request.path,
+                body: request.body,
+                idempotency_key: request.idempotency_key,
+            }
+        }
+        Command::QuotaDashboard { workspace, pool } => {
+            let request = quota_report::dashboard(workspace, pool);
+            Call {
+                method: request.method,
+                path: request.path,
+                body: request.body,
+                idempotency_key: request.idempotency_key,
+            }
+        }
+        Command::QuotaReport {
+            workspace,
+            pool,
+            key,
+            payload,
+        } => {
+            let request = quota_report::report(workspace, pool, key, payload).map_err(|_| {
+                local(
+                    2,
+                    "payload_invalid",
+                    "the quota payload must be a JSON object",
+                )
+            })?;
+            Call {
+                method: request.method,
+                path: request.path,
+                body: request.body,
+                idempotency_key: request.idempotency_key,
+            }
+        }
     })
 }
 
@@ -356,6 +408,19 @@ fn parse_command(words: &[String]) -> Result<Command, LocalError> {
         ("operations", Some("get")) => Ok(Command::Operation {
             workspace: uuid_flag(rest, "workspace")?,
             operation: uuid_flag(rest, "operation")?,
+        }),
+        ("quota", Some("list")) => Ok(Command::QuotaList {
+            workspace: uuid_flag(rest, "workspace")?,
+        }),
+        ("quota", Some("dashboard")) => Ok(Command::QuotaDashboard {
+            workspace: uuid_flag(rest, "workspace")?,
+            pool: uuid_flag(rest, "pool")?,
+        }),
+        ("quota", Some("report")) => Ok(Command::QuotaReport {
+            workspace: uuid_flag(rest, "workspace")?,
+            pool: uuid_flag(rest, "pool")?,
+            key: uuid_flag(rest, "idempotency-key")?,
+            payload: flag(rest, "payload")?.to_owned(),
         }),
         _ => Err(local(
             2,

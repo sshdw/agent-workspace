@@ -25,6 +25,14 @@ pub enum OperationKind {
     StageArtifactBytes,
     PublishArtifact,
     TombstoneArtifact,
+    CreateQuotaPool,
+    UpdateQuotaPool,
+    SetQuotaPoolMembers,
+    ReportQuotaObservation,
+    CreateBudget,
+    UpdateBudget,
+    CreateQuotaAlertRule,
+    UpdateQuotaAlertRule,
 }
 
 impl OperationKind {
@@ -53,6 +61,14 @@ impl OperationKind {
             Self::StageArtifactBytes => "stageArtifactBytes",
             Self::PublishArtifact => "publishArtifact",
             Self::TombstoneArtifact => "tombstoneArtifactVersion",
+            Self::CreateQuotaPool => "createQuotaPool",
+            Self::UpdateQuotaPool => "updateQuotaPool",
+            Self::SetQuotaPoolMembers => "setQuotaPoolMembers",
+            Self::ReportQuotaObservation => "reportQuotaObservation",
+            Self::CreateBudget => "createBudget",
+            Self::UpdateBudget => "updateBudget",
+            Self::CreateQuotaAlertRule => "createQuotaAlertRule",
+            Self::UpdateQuotaAlertRule => "updateQuotaAlertRule",
         }
     }
 }

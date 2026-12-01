@@ -46,6 +46,7 @@ pub enum TaskConflict {
     ScopeChanged,
     UploadState,
     Quota,
+    ConflictingReport,
 }
 
 impl TaskConflict {
@@ -65,6 +66,7 @@ impl TaskConflict {
             Self::ScopeChanged => "scope_changed",
             Self::UploadState => "upload_state_conflict",
             Self::Quota => "quota_blocked",
+            Self::ConflictingReport => "revision_conflict",
         }
     }
 
@@ -84,6 +86,9 @@ impl TaskConflict {
             Self::ScopeChanged => "The page cursor no longer matches this authorization.",
             Self::UploadState => "The upload cannot accept this transition.",
             Self::Quota => "The workspace cannot accept another upload.",
+            Self::ConflictingReport => {
+                "A stored observation already uses this source id with different evidence."
+            }
         }
     }
 }
