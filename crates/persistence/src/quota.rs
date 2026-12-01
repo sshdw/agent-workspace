@@ -980,6 +980,21 @@ impl QuotaStore for QuotaAdapter {
         .execute(&mut *tx)
         .await
         .map_err(map_db)?;
+        backfill_budget_contributions(
+            &mut tx,
+            workspace_id,
+            budget_id,
+            1,
+            pool_id,
+            project_id,
+            &command.metric,
+            &command.unit,
+            window.kind,
+            window.semantics,
+            window.duration,
+            at,
+        )
+        .await?;
         let body = budget_json(&mut tx, workspace_id, budget_id, at).await?;
         mutate::commit(
             tx,
@@ -2101,6 +2116,65 @@ async fn book_contributions(
     .bind(kind)
     .bind(semantics)
     .bind(duration)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_db)?;
+    Ok(())
+}
+
+/// Book stable attributable observations that already exist when a budget is created.
+/// A later report of the same measurement hits the contribution identity and does nothing.
+#[allow(clippy::too_many_arguments)]
+async fn backfill_budget_contributions(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    budget_id: Uuid,
+    revision: i64,
+    pool_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    metric: &str,
+    unit: &str,
+    kind: &str,
+    semantics: &str,
+    duration: Option<i64>,
+    at: OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    if project_id.is_some() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO aw.budget_usage_contributions (
+            workspace_id, budget_id, budget_revision, source_pool_id, observation_id,
+            source_identity, source_event_key, contributed_amount, occurred_at, booked_at
+         )
+         SELECT o.workspace_id, $2, $3, o.pool_id, o.observation_id,
+                o.source_identity, o.source_event_key, o.attributable_increment, o.observed_at,
+                GREATEST($4, o.observed_at)
+         FROM aw.usage_observations o
+         JOIN aw.quota_pools p
+           ON p.workspace_id = o.workspace_id AND p.pool_id = o.pool_id
+         WHERE o.workspace_id = $1
+           AND o.confidence = 'verified'
+           AND o.attributable_increment IS NOT NULL
+           AND o.observed_at IS NOT NULL
+           AND p.metric = $5
+           AND o.source_unit = $6
+           AND p.window_kind = $7
+           AND o.window_semantics = $8
+           AND o.window_duration_seconds IS NOT DISTINCT FROM $9
+           AND ($10::uuid IS NULL OR o.pool_id = $10)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(workspace_id)
+    .bind(budget_id)
+    .bind(revision)
+    .bind(at)
+    .bind(metric)
+    .bind(unit)
+    .bind(kind)
+    .bind(semantics)
+    .bind(duration)
+    .bind(pool_id)
     .execute(&mut **tx)
     .await
     .map_err(map_db)?;
