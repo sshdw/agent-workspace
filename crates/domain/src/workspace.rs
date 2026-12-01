@@ -44,7 +44,9 @@ impl Role {
             | Action::OperationsRead
             | Action::ResourcesRead
             | Action::RecoveryRead
-            | Action::EventsRead => true,
+            | Action::EventsRead
+            | Action::KnowledgeRead
+            | Action::ArtifactsRead => true,
             Action::TasksCreate
             | Action::TasksUpdate
             | Action::TasksAssign
@@ -53,10 +55,15 @@ impl Role {
             | Action::TasksCheckpoint
             | Action::TasksHandoff
             | Action::TasksResult
-            | Action::ResourcesDeclare => {
+            | Action::ResourcesDeclare
+            | Action::KnowledgePublish
+            | Action::ArtifactsWrite => {
                 matches!(self, Self::Owner | Self::Admin | Self::Member)
             }
-            Action::TasksPause | Action::ResourcesOverride => {
+            Action::TasksPause
+            | Action::ResourcesOverride
+            | Action::KnowledgeApprove
+            | Action::ArtifactsDelete => {
                 matches!(self, Self::Owner | Self::Admin)
             }
         }

@@ -1,0 +1,349 @@
+//! Artifact upload, publish, download, and tombstone routes.
+
+use aw_application::artifact::{
+    ArtifactStore, CreateUpload, PublishUpload, ReadArtifact, StageBytes, TombstoneVersion,
+};
+use aw_application::task::TaskFailure;
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::IntoResponse,
+    routing::{get, post, put},
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    health::{self, VERSION, VERSION_HEADER, with_headers},
+    identity,
+    task::{self, into_response, mutation_preface, parse_revision, read_preface},
+};
+
+const MAX_BLOB: usize = 64 * 1024 * 1024;
+
+pub fn routes() -> Router<health::HubState> {
+    Router::new()
+        .route(
+            "/v1/workspaces/{workspace_id}/artifact-uploads",
+            post(create_upload),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/content",
+            put(stage_bytes),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/publish",
+            post(publish),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions/{artifact_version_id}",
+            get(read_version),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions/{artifact_version_id}/content",
+            get(download),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions/{artifact_version_id}/tombstone",
+            post(tombstone),
+        )
+}
+
+async fn create_upload(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let command = match upload_command(workspace_id, proof, operation_id, &body) {
+        Ok(command) => command,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(&request_id, state.artifacts.create_upload(command).await)
+}
+
+async fn stage_bytes(
+    State(state): State<health::HubState>,
+    Path((workspace_id, upload_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let prepared = match identity::prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if !octet(&headers) {
+        return identity::fail(
+            &prepared.request_id,
+            aw_application::identity::IdentityError::MediaType,
+        );
+    }
+    if body.len() > MAX_BLOB {
+        return task::task_fail(&prepared.request_id, TaskFailure::PayloadTooLarge);
+    }
+    let caller = match identity::authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return identity::fail(&prepared.request_id, error),
+    };
+    let proof = match task::proof_of(&caller, &headers) {
+        Ok(proof) => proof,
+        Err(error) => return task::task_fail(&prepared.request_id, error),
+    };
+    let operation_id = match task::operation_key(&headers) {
+        Ok(id) => id,
+        Err(error) => return task::task_fail(&prepared.request_id, error),
+    };
+    into_response(
+        &prepared.request_id,
+        state
+            .artifacts
+            .stage_bytes(StageBytes {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                upload_id: *upload_id.as_bytes(),
+                bytes: body.to_vec(),
+            })
+            .await,
+    )
+}
+
+async fn publish(
+    State(state): State<health::HubState>,
+    Path((workspace_id, upload_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected = match optional_revision(body.get("expected_artifact_revision")) {
+        Ok(value) => value,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .publish(PublishUpload {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                upload_id: *upload_id.as_bytes(),
+                expected_artifact_revision: expected,
+                ownership: None,
+                expected_task_revision: None,
+            })
+            .await,
+    )
+}
+
+async fn read_version(
+    State(state): State<health::HubState>,
+    Path((workspace_id, artifact_id, version_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Response {
+    let (request_id, proof) = match read_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .read_version(read_command(proof, workspace_id, artifact_id, version_id))
+            .await,
+    )
+}
+
+async fn download(
+    State(state): State<health::HubState>,
+    Path((workspace_id, artifact_id, version_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Response {
+    let (request_id, proof) = match read_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match state
+        .artifacts
+        .download(read_command(proof, workspace_id, artifact_id, version_id))
+        .await
+    {
+        Ok(download) => {
+            let mut response = (
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_static("attachment; filename=\"artifact.bin\""),
+                    ),
+                    (
+                        header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    ),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                ],
+                download.bytes,
+            )
+                .into_response();
+            response = with_headers(response, &request_id);
+            response
+                .headers_mut()
+                .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
+            response
+        }
+        Err(error) => task::task_fail(&request_id, error),
+    }
+}
+
+async fn tombstone(
+    State(state): State<health::HubState>,
+    Path((workspace_id, artifact_id, version_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected = match body
+        .get("expected_revision")
+        .and_then(Value::as_str)
+        .ok_or(TaskFailure::InvalidRequest)
+        .and_then(parse_revision)
+    {
+        Ok(value) => value,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    let reason = match body.get("reason").and_then(Value::as_str) {
+        Some(reason) => reason.to_owned(),
+        None => return task::task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .tombstone(TombstoneVersion {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                artifact_id: *artifact_id.as_bytes(),
+                artifact_version_id: *version_id.as_bytes(),
+                expected_revision: expected,
+                reason,
+            })
+            .await,
+    )
+}
+
+fn read_command(
+    proof: aw_application::task::Proof,
+    workspace_id: Uuid,
+    artifact_id: Uuid,
+    version_id: Uuid,
+) -> ReadArtifact {
+    ReadArtifact {
+        proof,
+        workspace_id: *workspace_id.as_bytes(),
+        artifact_id: *artifact_id.as_bytes(),
+        artifact_version_id: *version_id.as_bytes(),
+    }
+}
+
+fn upload_command(
+    workspace_id: Uuid,
+    proof: aw_application::task::Proof,
+    operation_id: [u8; 16],
+    body: &Value,
+) -> Result<CreateUpload, TaskFailure> {
+    let size = body
+        .get("size_bytes")
+        .and_then(Value::as_str)
+        .ok_or(TaskFailure::InvalidRequest)?;
+    if size.len() > 19
+        || !size.bytes().all(|byte| byte.is_ascii_digit())
+        || (size.len() > 1 && size.starts_with('0'))
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let size_bytes: i64 = size.parse().map_err(|_| TaskFailure::InvalidRequest)?;
+    let sha = body
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or(TaskFailure::InvalidRequest)?;
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(TaskFailure::InvalidRequest)?;
+    let media = body
+        .get("media_type")
+        .and_then(Value::as_str)
+        .ok_or(TaskFailure::InvalidRequest)?;
+    Ok(CreateUpload {
+        proof,
+        workspace_id: *workspace_id.as_bytes(),
+        operation_id,
+        name: name.to_owned(),
+        media_type: media.to_owned(),
+        size_bytes,
+        sha256_hex: sha.to_owned(),
+        project_id: optional_uuid(body.get("project_id"))?.map(|id| *id.as_bytes()),
+        artifact_id: optional_uuid(body.get("artifact_id"))?.map(|id| *id.as_bytes()),
+        expected_artifact_revision: optional_revision(body.get("expected_artifact_revision"))?,
+        folder_id: optional_uuid(body.get("folder_id"))?.map(|id| *id.as_bytes()),
+        task_id: None,
+        expected_task_revision: None,
+        ownership: None,
+    })
+}
+
+fn optional_revision(value: Option<&Value>) -> Result<Option<i64>, TaskFailure> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => Ok(Some(parse_revision(
+            value.as_str().ok_or(TaskFailure::InvalidRequest)?,
+        )?)),
+    }
+}
+
+fn optional_uuid(value: Option<&Value>) -> Result<Option<Uuid>, TaskFailure> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let text = value.as_str().ok_or(TaskFailure::InvalidRequest)?;
+            let id = Uuid::parse_str(text).map_err(|_| TaskFailure::InvalidRequest)?;
+            if text != id.to_string() {
+                return Err(TaskFailure::InvalidRequest);
+            }
+            Ok(Some(id))
+        }
+    }
+}
+
+fn octet(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or(value)
+                .trim()
+                .eq_ignore_ascii_case("application/octet-stream")
+        })
+}
+
+type Response = axum::response::Response;

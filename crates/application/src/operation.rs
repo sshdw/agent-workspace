@@ -15,6 +15,16 @@ pub enum OperationKind {
     RenewLease,
     SaveCheckpoint,
     ReleaseLease,
+    CreateKnowledge,
+    ReviseKnowledge,
+    PromoteKnowledge,
+    ApproveKnowledge,
+    RejectKnowledge,
+    SupersedeKnowledge,
+    CreateArtifactUpload,
+    StageArtifactBytes,
+    PublishArtifact,
+    TombstoneArtifact,
 }
 
 impl OperationKind {
@@ -33,6 +43,16 @@ impl OperationKind {
             Self::RenewLease => "renewTaskLease",
             Self::SaveCheckpoint => "saveTaskCheckpoint",
             Self::ReleaseLease => "releaseTaskLease",
+            Self::CreateKnowledge => "createKnowledge",
+            Self::ReviseKnowledge => "reviseKnowledge",
+            Self::PromoteKnowledge => "promoteKnowledge",
+            Self::ApproveKnowledge => "approveKnowledge",
+            Self::RejectKnowledge => "rejectKnowledge",
+            Self::SupersedeKnowledge => "supersedeKnowledge",
+            Self::CreateArtifactUpload => "createArtifactUpload",
+            Self::StageArtifactBytes => "stageArtifactBytes",
+            Self::PublishArtifact => "publishArtifact",
+            Self::TombstoneArtifact => "tombstoneArtifactVersion",
         }
     }
 }

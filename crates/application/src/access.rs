@@ -61,7 +61,7 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         Action::WorkspaceRead | Action::ProjectsRead | Action::AgentsRead => {
             role_decision(actor.role, action)
         }
-        Action::TasksPause | Action::ResourcesOverride => {
+        Action::TasksPause | Action::ResourcesOverride | Action::ArtifactsDelete => {
             if actor.kind != PrincipalKind::Human {
                 Decision::Deny
             } else {
@@ -81,7 +81,12 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::EventsRead
         | Action::ResourcesRead
         | Action::ResourcesDeclare
-        | Action::OperationsRead => match actor.kind {
+        | Action::OperationsRead
+        | Action::KnowledgeRead
+        | Action::KnowledgePublish
+        | Action::KnowledgeApprove
+        | Action::ArtifactsRead
+        | Action::ArtifactsWrite => match actor.kind {
             // Agents are not members. Their owner is evaluated by `task_decision`.
             PrincipalKind::Human => role_decision(actor.role, action),
             PrincipalKind::Agent | PrincipalKind::Service => Decision::Deny,
@@ -98,8 +103,10 @@ pub fn task_decision(
     scopes: &[String],
     action: Action,
 ) -> Decision {
-    if matches!(action, Action::TasksPause | Action::ResourcesOverride)
-        && kind != PrincipalKind::Human
+    if matches!(
+        action,
+        Action::TasksPause | Action::ResourcesOverride | Action::ArtifactsDelete
+    ) && kind != PrincipalKind::Human
     {
         return Decision::Deny;
     }
@@ -128,7 +135,11 @@ pub fn grant_covers(scopes: &[String], action: Action) -> bool {
             || scope == Action::ProjectsManage.scope()
             || (matches!(
                 action,
-                Action::TasksRead | Action::OperationsRead | Action::ResourcesRead
+                Action::TasksRead
+                    | Action::OperationsRead
+                    | Action::ResourcesRead
+                    | Action::KnowledgeRead
+                    | Action::ArtifactsRead
             ) && scope == Action::ProjectsRead.scope())
     })
 }
@@ -190,6 +201,50 @@ mod tests {
                 Action::TasksClaim,
             ),
             Decision::Deny
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Agent,
+                CredentialClass::Bearer,
+                None,
+                Some(Role::Owner),
+                &["artifacts.delete".to_owned()],
+                Action::ArtifactsDelete,
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Viewer),
+                None,
+                &[],
+                Action::KnowledgePublish,
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Member),
+                None,
+                &[],
+                Action::KnowledgeApprove,
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Admin),
+                None,
+                &[],
+                Action::KnowledgeApprove,
+            ),
+            Decision::Allow
         );
         assert_eq!(
             task_decision(

@@ -1,6 +1,8 @@
+mod artifact;
 mod config;
 mod health;
 mod identity;
+mod knowledge;
 mod mcp;
 mod task;
 
@@ -37,12 +39,15 @@ async fn run() -> Result<(), &'static str> {
             listen,
             db,
             identity,
+            artifact_root,
         } => {
-            let state = health::new_state(PostgresReadiness::new(db), identity)?;
+            let state = health::new_state(PostgresReadiness::new(db), identity, artifact_root)?;
             let app = Router::new()
                 .merge(health::health_routes())
                 .merge(identity::routes())
                 .merge(task::routes())
+                .merge(knowledge::routes())
+                .merge(artifact::routes())
                 .with_state(state);
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
