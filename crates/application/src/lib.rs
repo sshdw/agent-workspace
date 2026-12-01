@@ -8,7 +8,9 @@ pub mod context;
 pub mod identity;
 pub mod knowledge;
 pub mod operation;
+pub mod quota;
 pub mod registry;
+pub mod scheduler_quota;
 pub mod task;
 pub mod workspace;
 

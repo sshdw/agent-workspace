@@ -1,0 +1,19 @@
+{
+  "disposition": "non-production-fixture",
+  "source_ref": "aw.fixture.quota.nonproduction",
+  "oq_007": "open",
+  "e2e_25": "BLOCKED",
+  "live_provider_client": false,
+  "samples": [
+    {
+      "window_kind": "five_hour",
+      "duration_minutes": 300,
+      "note": "Mapped to five_hour only when the fixture ties this duration to the limit."
+    },
+    {
+      "window_kind": "weekly",
+      "duration_minutes": 10080,
+      "note": "Mapped to weekly only when the fixture ties this duration to the limit."
+    }
+  ]
+}

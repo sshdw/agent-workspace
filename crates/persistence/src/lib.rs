@@ -7,6 +7,7 @@ pub mod knowledge;
 pub mod local_store;
 mod mutate;
 pub mod outbox;
+pub mod quota;
 pub mod resource;
 pub mod task;
 
@@ -22,6 +23,7 @@ use sqlx::{
 use tokio::time::timeout;
 
 const DDL: &str = include_str!("../migrations/0001_foundation.sql");
+const USAGE_DDL: &str = include_str!("../migrations/0007_usage.sql");
 const LEDGER: &str = "public._sqlx_migrations";
 const POSTGRES_VERSION: &str = "180007";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -126,7 +128,8 @@ static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
 fn migrator() -> &'static Migrator {
     MIGRATOR.get_or_init(|| {
         // SQLx hashes raw SQL. Preserve a single checksum under LF and CRLF checkouts.
-        let mut migrator = Migrator::with_migrations(vec![foundation_migration(DDL)]);
+        let mut migrator =
+            Migrator::with_migrations(vec![foundation_migration(DDL), usage_migration(USAGE_DDL)]);
         migrator.dangerous_set_table_name(LEDGER);
         migrator
     })
@@ -136,6 +139,16 @@ fn foundation_migration(ddl: &str) -> Migration {
     Migration::new(
         1,
         "foundation".into(),
+        MigrationType::Simple,
+        AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
+        false,
+    )
+}
+
+fn usage_migration(ddl: &str) -> Migration {
+    Migration::new(
+        7,
+        "usage".into(),
         MigrationType::Simple,
         AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
         false,
@@ -371,7 +384,9 @@ SELECT current_setting('server_version_num') = $1
     AND current_setting('transaction_read_only') = 'off'
     AND has_schema_privilege('aw', 'USAGE')
     AND CASE WHEN EXISTS (SELECT FROM valid_ledger) THEN (
-        SELECT count(*) = 1 AND bool_and(version = $2 AND success AND checksum = $3)
+        SELECT count(*) = 2
+            AND count(*) FILTER (WHERE version = $2 AND success AND checksum = $3) = 1
+            AND count(*) FILTER (WHERE version = $6 AND success AND checksum = $7) = 1
         FROM public._sqlx_migrations
     ) ELSE false END
     AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
@@ -415,16 +430,17 @@ async fn schema_is_current<'c>(
     connection: impl Executor<'c, Database = sqlx::Postgres>,
     runtime_role_required: bool,
 ) -> Result<bool, sqlx::Error> {
-    let foundation = migrator()
-        .iter()
-        .next()
-        .expect("embedded foundation migration");
+    let mut embedded = migrator().iter();
+    let foundation = embedded.next().expect("embedded foundation migration");
+    let usage = embedded.next().expect("embedded usage migration");
     sqlx::query_scalar(SCHEMA_QUERY)
         .bind(POSTGRES_VERSION)
         .bind(foundation.version)
         .bind(foundation.checksum.as_ref())
         .bind(FOUNDATION_CATALOG_SHA256)
         .bind(runtime_role_required)
+        .bind(usage.version)
+        .bind(usage.checksum.as_ref())
         .fetch_one(connection)
         .await
 }
@@ -454,6 +470,25 @@ mod tests {
         assert_eq!(
             checksum,
             "315a047a5fa2908f011e54b475b609d6800b5e1c01a0aa2d5430786e6e669134b82b16316231fca09ced56a30a98b4ec"
+        );
+        let versions: Vec<i64> = migrator()
+            .iter()
+            .map(|migration| migration.version)
+            .collect();
+        assert_eq!(versions, vec![1, 7]);
+        let usage = include_str!("../migrations/0007_usage.sql").replace("\r\n", "\n");
+        let upper = usage.to_ascii_uppercase();
+        for verb in [
+            "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "INSERT", "UPDATE", "DELETE",
+        ] {
+            assert!(
+                !upper.contains(verb),
+                "{verb} must stay out of the comment-only usage migration"
+            );
+        }
+        assert_eq!(
+            usage_migration(&usage).checksum,
+            usage_migration(&usage.replace('\n', "\r\n")).checksum
         );
     }
 }

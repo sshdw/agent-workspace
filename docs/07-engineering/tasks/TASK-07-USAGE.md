@@ -1,6 +1,6 @@
 # TASK-07-USAGE — Quota pools, observations and scheduler integration
 
-Status **Draft** · Owner **Participant 1 (Usage lead)** · Revision **1** · 2026-11-28  
+Status **Done** · Owner **Participant 1 (Usage lead)** · Revision **1** · 2026-11-28  
 Stage **7** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
 
 - **Requirements** — REQ-05, REQ-11, REQ-13 · [Concept §§30–35](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-002/003/008 · E2E-14/15/25

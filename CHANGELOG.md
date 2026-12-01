@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 7
+
+- TASK-07 adds quota observations, budgets, alerts, and claim blocking on confirmed fresh exhaustion. Live provider telemetry and E2E-25 stay blocked on OQ-007. [PR #11](https://github.com/sshdw/agent-workspace/pull/11)
+
 ## Stage 6
 
 - TASK-06 adds append-only knowledge versions and confined artifact publication with digest checks and path-escape rejection. [PR #10](https://github.com/sshdw/agent-workspace/pull/10)

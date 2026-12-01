@@ -1,0 +1,3 @@
+#!/bin/sh
+printf '%s\n' '{"status":"blocked","oq_007":"open","e2e_25":"BLOCKED","detail":"production registration refused; this sample is not a provider client"}'
+exit 2

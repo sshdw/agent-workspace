@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::credential::{CredentialKind, OpaqueProof};
 use crate::outbox::{self, Audit, Fact, Receipt};
+use crate::quota;
 use crate::resource::{self, RawDeclaration};
 
 #[derive(Clone)]
@@ -1304,6 +1305,9 @@ impl TaskStore for TaskAdapter {
                 "resources.declare" => Some(Action::ResourcesDeclare),
                 "resources.override" => Some(Action::ResourcesOverride),
                 "operations.read" => Some(Action::OperationsRead),
+                "quota.read" => Some(Action::QuotaRead),
+                "quota.report" => Some(Action::QuotaReport),
+                "quota.manage" => Some(Action::QuotaManage),
                 _ => None,
             };
             let report = if let Some(action) = action {
@@ -1318,7 +1322,7 @@ impl TaskStore for TaskAdapter {
                     name,
                     status: "unknown",
                     permitted: false,
-                    reason: Some("quota evidence is not available"),
+                    reason: Some("OQ-007 evidence is absent"),
                 }
             } else {
                 CapabilityReport {
@@ -1645,6 +1649,57 @@ impl TaskStore for TaskAdapter {
                 tx,
                 TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
                 Vec::new(),
+            )
+            .await;
+        }
+        if access.kind == PrincipalKind::Agent
+            && let Some(block) = quota::claim_block(
+                &mut tx,
+                workspace_id,
+                access.principal_id,
+                record.project_id,
+                at,
+            )
+            .await?
+        {
+            let blocker_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO aw.task_blockers (
+                    workspace_id, blocker_id, task_id, opened_by_principal_id, reason, created_at
+                 ) VALUES ($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(workspace_id)
+            .bind(blocker_id)
+            .bind(task_id)
+            .bind(access.principal_id)
+            .bind(&block.reason)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            let failure = TaskFailure::Conflict(aw_application::task::TaskConflict::ClaimQuota);
+            let mut body = failure_body(failure);
+            body["error"]["details"] = json!({ "reason": block.reason });
+            return commit_effect(
+                tx,
+                &access,
+                workspace_id,
+                operation_id,
+                Effect {
+                    kind: OperationKind::ClaimTask,
+                    fingerprint: &digest,
+                    target_id: task_id,
+                    project_id: record.project_id,
+                    status: failure.status(),
+                    body,
+                    target_type: "task",
+                    succeeded: false,
+                    action: "tasks.claim",
+                    version: record.revision,
+                    session_id: session,
+                    facts: Vec::new(),
+                },
+                at,
             )
             .await;
         }
