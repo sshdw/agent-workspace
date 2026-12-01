@@ -61,7 +61,54 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         Action::WorkspaceRead | Action::ProjectsRead | Action::AgentsRead => {
             role_decision(actor.role, action)
         }
+        Action::TasksRead
+        | Action::TasksCreate
+        | Action::TasksUpdate
+        | Action::TasksClaim
+        | Action::TasksResult
+        | Action::OperationsRead => match actor.kind {
+            // Agents are not members. Their owner is evaluated by `task_decision`.
+            PrincipalKind::Human => role_decision(actor.role, action),
+            PrincipalKind::Agent | PrincipalKind::Service => Decision::Deny,
+        },
     }
+}
+
+/// Role gate plus bearer ceiling. An agent is allowed only when its owner is.
+pub fn task_decision(
+    kind: PrincipalKind,
+    class: CredentialClass,
+    role: Option<Role>,
+    owner_role: Option<Role>,
+    scopes: &[String],
+    action: Action,
+) -> Decision {
+    let effective = match kind {
+        PrincipalKind::Agent => Actor {
+            kind: PrincipalKind::Human,
+            class,
+            role: owner_role,
+        },
+        PrincipalKind::Human => Actor { kind, class, role },
+        PrincipalKind::Service => return Decision::Deny,
+    };
+    if authorize(effective, action) != Decision::Allow {
+        return Decision::Deny;
+    }
+    if class == CredentialClass::Bearer && !scopes.iter().any(|scope| scope == action.scope()) {
+        return Decision::Deny;
+    }
+    Decision::Allow
+}
+
+/// A project grant covers the action, or the broader project read/write scopes.
+pub fn grant_covers(scopes: &[String], action: Action) -> bool {
+    scopes.iter().any(|scope| {
+        scope == action.scope()
+            || scope == Action::ProjectsManage.scope()
+            || (matches!(action, Action::TasksRead | Action::OperationsRead)
+                && scope == Action::ProjectsRead.scope())
+    })
 }
 
 fn role_decision(role: Option<Role>, action: Action) -> Decision {
@@ -98,5 +145,40 @@ mod tests {
         assert_eq!(authorize(agent, Action::MembersManage), Decision::Deny);
         assert_eq!(authorize(agent, Action::AgentsSession), Decision::Allow);
         assert_eq!(authorize(agent, Action::CredentialsManage), Decision::Deny);
+        assert_eq!(authorize(agent, Action::TasksClaim), Decision::Deny);
+        let member = Some(Role::Member);
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Agent,
+                CredentialClass::Bearer,
+                None,
+                member,
+                &["tasks.claim".to_owned()],
+                Action::TasksClaim,
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Agent,
+                CredentialClass::Bearer,
+                None,
+                member,
+                &["tasks.read".to_owned()],
+                Action::TasksClaim,
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Viewer),
+                None,
+                &[],
+                Action::TasksCreate,
+            ),
+            Decision::Deny
+        );
     }
 }

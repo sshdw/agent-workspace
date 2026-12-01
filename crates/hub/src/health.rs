@@ -7,7 +7,7 @@ use std::{
 };
 
 use aw_application::RuntimeReadiness;
-use aw_persistence::{PostgresReadiness, identity::IdentityAdapter};
+use aw_persistence::{PostgresReadiness, identity::IdentityAdapter, task::TaskAdapter};
 use axum::{
     Json, Router,
     extract::State,
@@ -29,6 +29,7 @@ pub struct HubState {
     pub datastore: PostgresReadiness,
     pub identity: IdentitySettings,
     pub store: IdentityAdapter,
+    pub tasks: TaskAdapter,
     probes: Arc<Probes>,
 }
 
@@ -123,11 +124,14 @@ pub fn new_state(
     identity: IdentitySettings,
 ) -> Result<HubState, &'static str> {
     let now = Instant::now();
-    let store = IdentityAdapter::new(datastore.pool());
+    let pool = datastore.pool();
+    let store = IdentityAdapter::new(pool.clone());
+    let tasks = TaskAdapter::new(pool);
     Ok(HubState {
         datastore,
         identity,
         store,
+        tasks,
         probes: Arc::new(Probes {
             request_ids: RequestIds::new()?,
             live: ProbeAdmission::new(120, 16, now),

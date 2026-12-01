@@ -4,7 +4,9 @@ use std::future::Future;
 
 pub mod access;
 pub mod identity;
+pub mod operation;
 pub mod registry;
+pub mod task;
 pub mod workspace;
 
 pub use aw_domain::Unavailable;
