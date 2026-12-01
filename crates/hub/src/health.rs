@@ -7,6 +7,7 @@ use std::{
 };
 
 use aw_application::RuntimeReadiness;
+use aw_persistence::{PostgresReadiness, identity::IdentityAdapter};
 use axum::{
     Json, Router,
     extract::State,
@@ -16,14 +17,18 @@ use axum::{
 };
 use serde::Serialize;
 
-const VERSION: &str = "1.0";
-const VERSION_HEADER: &str = "x-aw-version";
-const REQUEST_ID_HEADER: &str = "x-request-id";
+use crate::config::IdentitySettings;
+
+pub const VERSION: &str = "1.0";
+pub const VERSION_HEADER: &str = "x-aw-version";
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
 const PROBE_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
-struct HealthState<T> {
-    datastore: T,
+pub struct HubState {
+    pub datastore: PostgresReadiness,
+    pub identity: IdentitySettings,
+    pub store: IdentityAdapter,
     probes: Arc<Probes>,
 }
 
@@ -113,26 +118,35 @@ impl RequestIds {
     }
 }
 
-pub fn router<T: RuntimeReadiness>(datastore: T) -> Result<Router, &'static str> {
+pub fn new_state(
+    datastore: PostgresReadiness,
+    identity: IdentitySettings,
+) -> Result<HubState, &'static str> {
     let now = Instant::now();
-    let state = HealthState {
+    let store = IdentityAdapter::new(datastore.pool());
+    Ok(HubState {
         datastore,
+        identity,
+        store,
         probes: Arc::new(Probes {
             request_ids: RequestIds::new()?,
             live: ProbeAdmission::new(120, 16, now),
             ready: ProbeAdmission::new(30, 4, now),
         }),
-    };
-    Ok(Router::new()
-        .route("/health/live", get(liveness::<T>))
-        .route("/health/ready", get(readiness::<T>))
-        .with_state(state))
+    })
 }
 
-async fn liveness<T: RuntimeReadiness>(
-    State(state): State<HealthState<T>>,
-    headers: HeaderMap,
-) -> Response {
+pub fn health_routes() -> Router<HubState> {
+    Router::new()
+        .route("/health/live", get(liveness))
+        .route("/health/ready", get(readiness))
+}
+
+pub fn request_id(state: &HubState) -> String {
+    state.probes.request_ids.next()
+}
+
+async fn liveness(State(state): State<HubState>, headers: HeaderMap) -> Response {
     let request_id = state.probes.request_ids.next();
     let Some(_permit) = state.probes.live.try_enter(Instant::now()) else {
         return HealthError::RateLimited.response(&request_id);
@@ -143,10 +157,7 @@ async fn liveness<T: RuntimeReadiness>(
     }
 }
 
-async fn readiness<T: RuntimeReadiness>(
-    State(state): State<HealthState<T>>,
-    headers: HeaderMap,
-) -> Response {
+async fn readiness(State(state): State<HubState>, headers: HeaderMap) -> Response {
     let request_id = state.probes.request_ids.next();
     let Some(_permit) = state.probes.ready.try_enter(Instant::now()) else {
         return HealthError::RateLimited.response(&request_id);
@@ -160,7 +171,7 @@ async fn readiness<T: RuntimeReadiness>(
     }
 }
 
-fn negotiate(headers: &HeaderMap) -> Result<(), HealthError> {
+pub fn negotiate(headers: &HeaderMap) -> Result<(), HealthError> {
     let mut offered = headers.get_all(VERSION_HEADER).iter();
     let Some(version) = offered.next() else {
         return Ok(());
@@ -198,7 +209,7 @@ fn health(status: &'static str, request_id: &str) -> Response {
     response
 }
 
-enum HealthError {
+pub enum HealthError {
     VersionInvalid,
     VersionUnsupported,
     RateLimited,
@@ -225,7 +236,7 @@ struct ErrorDetails {
 }
 
 impl HealthError {
-    fn response(self, request_id: &str) -> Response {
+    pub fn response(self, request_id: &str) -> Response {
         let (status, code, message, details) = match self {
             Self::VersionInvalid => (
                 StatusCode::BAD_REQUEST,
@@ -275,7 +286,7 @@ impl HealthError {
     }
 }
 
-fn with_headers(mut response: Response, request_id: &str) -> Response {
+pub fn with_headers(mut response: Response, request_id: &str) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

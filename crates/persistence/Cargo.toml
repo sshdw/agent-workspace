@@ -12,10 +12,14 @@ workspace = true
 [dependencies]
 argon2.workspace = true
 aw-application.workspace = true
+aw-domain.workspace = true
 cookie.workspace = true
 getrandom.workspace = true
 reqwest.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
+time.workspace = true
 tokio.workspace = true
+uuid.workspace = true

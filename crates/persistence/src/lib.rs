@@ -1,6 +1,7 @@
 //! PostgreSQL adapters and credential storage primitives.
 
 pub mod credential;
+pub mod identity;
 
 use std::{net::IpAddr, sync::OnceLock, time::Duration};
 
@@ -454,6 +455,10 @@ mod tests {
 pub struct PostgresReadiness(PgPool);
 
 impl PostgresReadiness {
+    pub fn pool(&self) -> PgPool {
+        self.0.clone()
+    }
+
     pub fn new(options: DatabaseOptions) -> Self {
         let options = options
             .0
@@ -461,7 +466,7 @@ impl PostgresReadiness {
             .options([("statement_timeout", "1500ms"), ("lock_timeout", "1000ms")]);
         Self(
             PgPoolOptions::new()
-                .max_connections(4)
+                .max_connections(8)
                 .acquire_timeout(READINESS_TIMEOUT)
                 .connect_lazy_with(options),
         )

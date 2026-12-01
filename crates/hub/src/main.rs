@@ -1,9 +1,11 @@
 mod config;
 mod health;
+mod identity;
 
 use std::process::ExitCode;
 
 use aw_persistence::{MigrationError, PostgresReadiness, migrate};
+use axum::Router;
 use config::Config;
 
 #[tokio::main]
@@ -29,8 +31,16 @@ async fn run() -> Result<(), &'static str> {
             println!("aw-hub: foundation migration verified");
             Ok(())
         }
-        Config::Serve { listen, db } => {
-            let app = health::router(PostgresReadiness::new(db))?;
+        Config::Serve {
+            listen,
+            db,
+            identity,
+        } => {
+            let state = health::new_state(PostgresReadiness::new(db), identity)?;
+            let app = Router::new()
+                .merge(health::health_routes())
+                .merge(identity::routes())
+                .with_state(state);
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
                 .map_err(|_| "could not bind the Hub listener")?;

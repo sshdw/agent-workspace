@@ -2,6 +2,11 @@
 
 use std::future::Future;
 
+pub mod access;
+pub mod identity;
+pub mod registry;
+pub mod workspace;
+
 pub use aw_domain::Unavailable;
 
 pub trait RuntimeReadiness: Clone + Send + Sync + 'static {
