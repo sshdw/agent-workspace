@@ -868,8 +868,11 @@ async fn task_claim_fence_receipt_and_two_clients() {
     );
     assert_eq!(code, 0, "{expired_start}");
     sqlx::query(
-        "UPDATE aw.task_leases SET expires_at = clock_timestamp() - interval '1 second'
-         WHERE workspace_id = $1 AND lease_id = $2",
+        "UPDATE aw.task_leases AS lease
+         SET issued_at = clock.stamp - interval '2 seconds',
+             expires_at = clock.stamp - interval '1 second'
+         FROM (SELECT clock_timestamp() AS stamp) AS clock
+         WHERE lease.workspace_id = $1 AND lease.lease_id = $2",
     )
     .bind(Uuid::parse_str(&workspace).unwrap())
     .bind(Uuid::parse_str(expired_claim["lease"]["lease_id"].as_str().unwrap()).unwrap())
