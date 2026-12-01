@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 3
+
+- TASK-03 adds the shared task claim, lease, and immutable result path used by REST and the aw CLI, with idempotent receipts, audit, and outbox. [PR #7](https://github.com/sshdw/agent-workspace/pull/7)
+
 ## Stage 2
 
 - TASK-02 adds workspace identity, web sessions, scoped credentials, membership and project grants, agent registry lineage, and server-side revocation. [PR #6](https://github.com/sshdw/agent-workspace/pull/6)

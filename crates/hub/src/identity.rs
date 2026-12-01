@@ -88,12 +88,12 @@ pub fn routes() -> Router<health::HubState> {
         )
 }
 
-struct Prepared {
-    request_id: String,
+pub(crate) struct Prepared {
+    pub(crate) request_id: String,
 }
 
 #[allow(clippy::result_large_err)]
-fn prepare(state: &health::HubState, headers: &HeaderMap) -> Result<Prepared, Response> {
+pub(crate) fn prepare(state: &health::HubState, headers: &HeaderMap) -> Result<Prepared, Response> {
     let request_id = health::request_id(state);
     if let Err(error) = health::negotiate(headers) {
         return Err(error.response(&request_id));
@@ -101,7 +101,7 @@ fn prepare(state: &health::HubState, headers: &HeaderMap) -> Result<Prepared, Re
     Ok(Prepared { request_id })
 }
 
-fn require_json(headers: &HeaderMap) -> Result<(), IdentityError> {
+pub(crate) fn require_json(headers: &HeaderMap) -> Result<(), IdentityError> {
     let value = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -129,7 +129,7 @@ fn require_origin(headers: &HeaderMap, identity: &IdentitySettings) -> Result<()
     }
 }
 
-fn cookie_proof(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn cookie_proof(headers: &HeaderMap) -> Option<String> {
     let header = headers.get(header::COOKIE)?.to_str().ok()?;
     header.split(';').find_map(|part| {
         let part = part.trim();
@@ -137,7 +137,7 @@ fn cookie_proof(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-fn bearer_proof(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_proof(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     value
         .strip_prefix("Bearer ")
@@ -150,7 +150,7 @@ fn csrf_header(headers: &HeaderMap) -> Option<&str> {
 }
 
 #[derive(Clone)]
-enum Caller {
+pub(crate) enum Caller {
     Human {
         user_id: [u8; 16],
         session_id: Uuid,
@@ -169,7 +169,7 @@ enum Caller {
     },
 }
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     state: &health::HubState,
     headers: &HeaderMap,
     cookie_csrf: bool,
@@ -273,20 +273,7 @@ async fn human_in_workspace(
 }
 
 fn action_scope(action: Action) -> &'static str {
-    match action {
-        Action::SessionSelf => "session.self",
-        Action::WorkspaceCreate => "workspace.create",
-        Action::WorkspaceRead => "workspace.read",
-        Action::WorkspaceManage => "workspace.manage",
-        Action::MembersManage => "members.manage",
-        Action::CredentialsManage => "credentials.manage",
-        Action::ProjectsRead => "projects.read",
-        Action::ProjectsManage => "projects.manage",
-        Action::AgentsRead => "agents.read",
-        Action::AgentsRegister => "agents.register",
-        Action::AgentsSpawn => "agents.spawn",
-        Action::AgentsSession => "agents.session",
-    }
+    action.scope()
 }
 
 /// Token grant ∩ membership ACL. A scope absent from the ceiling cannot be used.
@@ -295,7 +282,7 @@ fn ceiling_permits(scopes: &[String], action: Action) -> bool {
     scopes.iter().any(|scope| scope == required)
 }
 
-fn fmt_id(bytes: [u8; 16]) -> String {
+pub(crate) fn fmt_id(bytes: [u8; 16]) -> String {
     Uuid::from_bytes(bytes).to_string()
 }
 
@@ -340,7 +327,7 @@ fn set_cookie(mut response: Response, cookie: &str) -> Response {
     response
 }
 
-fn ok_json(request_id: &str, status: StatusCode, body: Value) -> Response {
+pub(crate) fn ok_json(request_id: &str, status: StatusCode, body: Value) -> Response {
     let mut response = with_headers((status, Json(body)).into_response(), request_id);
     response
         .headers_mut()
@@ -348,7 +335,7 @@ fn ok_json(request_id: &str, status: StatusCode, body: Value) -> Response {
     response
 }
 
-fn fail(request_id: &str, error: IdentityError) -> Response {
+pub(crate) fn fail(request_id: &str, error: IdentityError) -> Response {
     let (status, code, message) = match error {
         IdentityError::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,

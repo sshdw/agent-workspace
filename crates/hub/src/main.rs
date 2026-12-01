@@ -1,6 +1,8 @@
 mod config;
 mod health;
 mod identity;
+mod mcp;
+mod task;
 
 use std::process::ExitCode;
 
@@ -40,6 +42,7 @@ async fn run() -> Result<(), &'static str> {
             let app = Router::new()
                 .merge(health::health_routes())
                 .merge(identity::routes())
+                .merge(task::routes())
                 .with_state(state);
             let listener = tokio::net::TcpListener::bind(listen)
                 .await

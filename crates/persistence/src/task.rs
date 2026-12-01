@@ -1,0 +1,2196 @@
+//! Task, lease and result adapter. Mutations take the workspace clock, then the credential.
+
+use aw_application::{
+    access::{self, Decision},
+    operation::OperationKind,
+    task::{
+        CapabilityReport, ClaimTask, CreateTask, Negotiate, Proof, ProofClass, PublishResult,
+        ReadLease, ReadOperation, ReadResult, ReadTask, ReviewPolicy, StartTask, TaskFailure,
+        TaskOutcome, TaskStore,
+    },
+};
+use aw_domain::{
+    identity::{Action, CredentialClass, PrincipalKind},
+    task::{self, LEASE_SECONDS},
+    workspace::Role,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
+use subtle::ConstantTimeEq;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::credential::{CredentialKind, OpaqueProof};
+use crate::outbox::{self, Audit, Fact, Receipt};
+
+#[derive(Clone)]
+pub struct TaskAdapter {
+    pool: PgPool,
+}
+
+impl TaskAdapter {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn unavailable(_: sqlx::Error) -> TaskFailure {
+    TaskFailure::Unavailable
+}
+
+fn uuid_of(id: [u8; 16]) -> Uuid {
+    Uuid::from_bytes(id)
+}
+
+fn format_ts(value: OffsetDateTime) -> String {
+    let utc = value.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.microsecond()
+    )
+}
+
+fn fingerprint(kind: &str, body: &Value) -> Result<[u8; 32], TaskFailure> {
+    let canonical = serde_json::to_vec(body).map_err(|_| TaskFailure::Unavailable)?;
+    let mut sha = Sha256::new();
+    sha.update(kind.as_bytes());
+    sha.update([0]);
+    sha.update(canonical);
+    Ok(sha.finalize().into())
+}
+
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && bool::from(left.ct_eq(right))
+}
+
+fn context_version(task_id: Uuid, revision: i64, epoch: i64) -> String {
+    let mut sha = Sha256::new();
+    sha.update(b"aw/context/v1\0");
+    sha.update(task_id.as_bytes());
+    sha.update(revision.to_le_bytes());
+    sha.update(epoch.to_le_bytes());
+    let mut encoded = String::from("v1.");
+    for byte in sha.finalize() {
+        encoded.push_str(&format!("{byte:02x}"));
+    }
+    encoded
+}
+
+fn read_scopes(value: &Value) -> Vec<String> {
+    value
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn string_list(value: &Value) -> Vec<String> {
+    value
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn class_of(class: ProofClass) -> CredentialClass {
+    match class {
+        ProofClass::WebSession => CredentialClass::WebSession,
+        ProofClass::Bearer => CredentialClass::Bearer,
+    }
+}
+
+struct Access {
+    principal_id: Uuid,
+    kind: PrincipalKind,
+    class: ProofClass,
+    role: Option<Role>,
+    owner_role: Option<Role>,
+    owner_principal_id: Option<Uuid>,
+    scopes: Vec<String>,
+    token_id: Option<Uuid>,
+    user_id: Option<Uuid>,
+    web_session_id: Option<Uuid>,
+}
+
+impl Access {
+    fn allows(&self, action: Action) -> bool {
+        let owner_role = if self.kind == PrincipalKind::Agent {
+            self.owner_role
+        } else {
+            self.role
+        };
+        access::task_decision(
+            self.kind,
+            class_of(self.class),
+            self.role,
+            owner_role,
+            &self.scopes,
+            action,
+        ) == Decision::Allow
+    }
+}
+
+enum Gate {
+    Allowed,
+    Hidden,
+    Denied,
+}
+
+async fn lock_clock(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    exclusive: bool,
+) -> Result<(), TaskFailure> {
+    let sql = if exclusive {
+        "SELECT workspace_id FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE"
+    } else {
+        "SELECT workspace_id FROM aw.workspace_clocks WHERE workspace_id = $1 FOR SHARE"
+    };
+    sqlx::query(sql)
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?
+        .ok_or(TaskFailure::NotFound)?;
+    Ok(())
+}
+
+async fn decision_time(tx: &mut Transaction<'_, Postgres>) -> Result<OffsetDateTime, TaskFailure> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(unavailable)
+}
+
+async fn authz_epoch(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+) -> Result<i64, TaskFailure> {
+    sqlx::query_scalar("SELECT authz_epoch FROM aw.workspace_clocks WHERE workspace_id = $1")
+        .bind(workspace_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(unavailable)
+}
+
+async fn membership_role(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+) -> Result<Option<Role>, TaskFailure> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM aw.memberships
+         WHERE workspace_id = $1 AND principal_id = $2 AND removed_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(principal_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(role.as_deref().and_then(Role::parse))
+}
+
+async fn load_access(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &Proof,
+    workspace_id: Uuid,
+    at: OffsetDateTime,
+    write: bool,
+) -> Result<Access, TaskFailure> {
+    match proof.class {
+        ProofClass::Bearer => load_bearer(tx, proof, workspace_id, at, write).await,
+        ProofClass::WebSession => load_session(tx, proof, workspace_id, at, write).await,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+async fn load_bearer(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &Proof,
+    workspace_id: Uuid,
+    at: OffsetDateTime,
+    write: bool,
+) -> Result<Access, TaskFailure> {
+    let parsed = OpaqueProof::parse(CredentialKind::Bearer, &proof.hex)
+        .map_err(|_| TaskFailure::InvalidCredential)?;
+    let lock = if write {
+        "FOR UPDATE OF t"
+    } else {
+        "FOR SHARE OF t"
+    };
+    let sql = format!(
+        "SELECT t.workspace_id, t.api_token_id, t.principal_id, t.permission_ceiling,
+                (t.expires_at > $2 AND t.revoked_at IS NULL AND p.disabled_at IS NULL),
+                p.kind, p.user_id, p.owner_principal_id
+         FROM aw.api_tokens t
+         JOIN aw.principals p ON p.workspace_id = t.workspace_id AND p.principal_id = t.principal_id
+         WHERE t.secret_hash = $1 {lock}"
+    );
+    let row: Option<(
+        Uuid,
+        Uuid,
+        Uuid,
+        Value,
+        bool,
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+    )> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(parsed.digest().as_storage_bytes().as_slice())
+        .bind(at)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    let Some((bound, token_id, principal_id, ceiling, live, kind, user_id, owner)) = row else {
+        return Err(TaskFailure::InvalidCredential);
+    };
+    if bound != workspace_id {
+        return Err(TaskFailure::NotFound);
+    }
+    if !live {
+        return Err(TaskFailure::InvalidCredential);
+    }
+    let kind = match kind.as_str() {
+        "agent" => PrincipalKind::Agent,
+        "service" => PrincipalKind::Service,
+        _ => PrincipalKind::Human,
+    };
+    let (role, owner_role) = match kind {
+        PrincipalKind::Human => {
+            let role = membership_role(tx, workspace_id, principal_id).await?;
+            if role.is_none() {
+                return Err(TaskFailure::NotFound);
+            }
+            (role, role)
+        }
+        PrincipalKind::Agent => {
+            let Some(owner) = owner else {
+                return Err(TaskFailure::PermissionDenied);
+            };
+            let owner_role = membership_role(tx, workspace_id, owner).await?;
+            if owner_role.is_none() {
+                return Err(TaskFailure::PermissionDenied);
+            }
+            (None, owner_role)
+        }
+        PrincipalKind::Service => (None, None),
+    };
+    Ok(Access {
+        principal_id,
+        kind,
+        class: ProofClass::Bearer,
+        role,
+        owner_role,
+        owner_principal_id: owner,
+        scopes: read_scopes(&ceiling),
+        token_id: Some(token_id),
+        user_id,
+        web_session_id: None,
+    })
+}
+
+async fn load_session(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &Proof,
+    workspace_id: Uuid,
+    at: OffsetDateTime,
+    write: bool,
+) -> Result<Access, TaskFailure> {
+    let parsed = OpaqueProof::parse(CredentialKind::WebSession, &proof.hex)
+        .map_err(|_| TaskFailure::InvalidCredential)?;
+    let lock = if write {
+        "FOR UPDATE OF s"
+    } else {
+        "FOR SHARE OF s"
+    };
+    let sql = format!(
+        "SELECT s.web_session_id, s.user_id,
+                (s.revoked_at IS NULL AND s.expires_at > $2 AND s.idle_expires_at > $2
+                    AND u.disabled_at IS NULL)
+         FROM aw.web_sessions s
+         JOIN aw.human_users u ON u.user_id = s.user_id
+         WHERE s.secret_hash = $1 {lock}"
+    );
+    let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(parsed.digest().as_storage_bytes().as_slice())
+        .bind(at)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    let Some((session_id, user_id, live)) = row else {
+        return Err(TaskFailure::InvalidCredential);
+    };
+    if !live {
+        return Err(TaskFailure::InvalidCredential);
+    }
+    let principal: Option<Uuid> = sqlx::query_scalar(
+        "SELECT principal_id FROM aw.principals
+         WHERE workspace_id = $1 AND user_id = $2 AND kind = 'human' AND disabled_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let Some(principal_id) = principal else {
+        return Err(TaskFailure::NotFound);
+    };
+    let role = membership_role(tx, workspace_id, principal_id).await?;
+    if role.is_none() {
+        return Err(TaskFailure::NotFound);
+    }
+    Ok(Access {
+        principal_id,
+        kind: PrincipalKind::Human,
+        class: ProofClass::WebSession,
+        role,
+        owner_role: role,
+        owner_principal_id: None,
+        scopes: Vec::new(),
+        token_id: None,
+        user_id: Some(user_id),
+        web_session_id: Some(session_id),
+    })
+}
+
+async fn grants_cover(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    principal_id: Uuid,
+    action: Action,
+    at: OffsetDateTime,
+) -> Result<bool, TaskFailure> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT permission_scope FROM aw.project_grants
+         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4)",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(principal_id)
+    .bind(at)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(rows
+        .iter()
+        .any(|scope| access::grant_covers(&read_scopes(scope), action)))
+}
+
+async fn gate_project(
+    tx: &mut Transaction<'_, Postgres>,
+    access: &Access,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    action: Action,
+    at: OffsetDateTime,
+) -> Result<Gate, TaskFailure> {
+    let row: Option<(String, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT visibility, archived_at FROM aw.projects
+         WHERE workspace_id = $1 AND project_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let Some((visibility, archived)) = row else {
+        return Ok(Gate::Hidden);
+    };
+    if archived.is_some() {
+        return Ok(Gate::Hidden);
+    }
+    let workspace_visible = visibility == "workspace";
+    let actor_action = grants_cover(
+        tx,
+        workspace_id,
+        project_id,
+        access.principal_id,
+        action,
+        at,
+    )
+    .await?;
+    let owner_action = match access.owner_principal_id {
+        Some(owner) => grants_cover(tx, workspace_id, project_id, owner, action, at).await?,
+        None => false,
+    };
+    let actor_read = grants_cover(
+        tx,
+        workspace_id,
+        project_id,
+        access.principal_id,
+        Action::TasksRead,
+        at,
+    )
+    .await?;
+    let owner_read = match access.owner_principal_id {
+        Some(owner) => {
+            grants_cover(tx, workspace_id, project_id, owner, Action::TasksRead, at).await?
+        }
+        None => false,
+    };
+    let visible = (workspace_visible && access.allows(Action::TasksRead))
+        || actor_read
+        || owner_read
+        || actor_action
+        || owner_action;
+    if !visible {
+        return Ok(Gate::Hidden);
+    }
+    if access.allows(action) && (workspace_visible || actor_action || owner_action) {
+        Ok(Gate::Allowed)
+    } else {
+        Ok(Gate::Denied)
+    }
+}
+
+fn apply_gate(gate: Gate) -> Result<(), TaskFailure> {
+    match gate {
+        Gate::Allowed => Ok(()),
+        Gate::Hidden => Err(TaskFailure::NotFound),
+        Gate::Denied => Err(TaskFailure::PermissionDenied),
+    }
+}
+
+struct TaskRecord {
+    project_id: Uuid,
+    title: String,
+    description: String,
+    priority: i32,
+    state: String,
+    revision: i64,
+    author_id: Uuid,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    current_result_id: Option<Uuid>,
+    acceptance: Value,
+    capabilities: Value,
+    review_policy: Value,
+    parent_task_id: Option<Uuid>,
+    last_lease_generation: i64,
+}
+
+#[allow(clippy::type_complexity)]
+async fn load_task(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    write: bool,
+) -> Result<Option<TaskRecord>, TaskFailure> {
+    let sql = if write {
+        "SELECT project_id, title, description, priority, state, revision, created_by_principal_id,
+                created_at, updated_at, current_result_id, acceptance_criteria, required_capabilities,
+                review_policy, parent_task_id, last_lease_generation
+         FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 FOR UPDATE"
+    } else {
+        "SELECT project_id, title, description, priority, state, revision, created_by_principal_id,
+                created_at, updated_at, current_result_id, acceptance_criteria, required_capabilities,
+                review_policy, parent_task_id, last_lease_generation
+         FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 FOR SHARE"
+    };
+    let row: Option<(
+        Uuid,
+        String,
+        String,
+        i32,
+        String,
+        i64,
+        Uuid,
+        OffsetDateTime,
+        OffsetDateTime,
+        Option<Uuid>,
+        Value,
+        Value,
+        Value,
+        Option<Uuid>,
+        i64,
+    )> = sqlx::query_as(sql)
+        .bind(workspace_id)
+        .bind(task_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    Ok(row.map(|row| TaskRecord {
+        project_id: row.0,
+        title: row.1,
+        description: row.2,
+        priority: row.3,
+        state: row.4,
+        revision: row.5,
+        author_id: row.6,
+        created_at: row.7,
+        updated_at: row.8,
+        current_result_id: row.9,
+        acceptance: row.10,
+        capabilities: row.11,
+        review_policy: row.12,
+        parent_task_id: row.13,
+        last_lease_generation: row.14,
+    }))
+}
+
+async fn actor_value(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    session_id: Option<Uuid>,
+) -> Result<Value, TaskFailure> {
+    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT kind, owner_principal_id FROM aw.principals
+         WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(principal_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let Some((kind, owner)) = row else {
+        return Ok(Value::Null);
+    };
+    let mut actor = json!({
+        "principal_id": principal_id.to_string(),
+        "kind": kind,
+    });
+    if let Some(owner) = owner {
+        actor["owner_id"] = json!(owner.to_string());
+    }
+    if let Some(session_id) = session_id {
+        actor["session_id"] = json!(session_id.to_string());
+    }
+    Ok(actor)
+}
+
+async fn task_document(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    record: &TaskRecord,
+) -> Result<Value, TaskFailure> {
+    let author = actor_value(tx, workspace_id, record.author_id, None).await?;
+    let assigned: Option<Uuid> = sqlx::query_scalar(
+        "SELECT assignee_principal_id FROM aw.task_assignments
+         WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let lease: Option<Uuid> = sqlx::query_scalar(
+        "SELECT lease_id FROM aw.task_leases
+         WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let dependencies: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT predecessor_task_id FROM aw.task_dependencies
+         WHERE workspace_id = $1 AND task_id = $2 ORDER BY predecessor_task_id",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let hold: Option<(String, OffsetDateTime, Uuid, String)> = sqlx::query_as(
+        "SELECT reason, placed_at, placed_by_principal_id, lease_disposition
+         FROM aw.task_holds WHERE workspace_id = $1 AND task_id = $2 AND cleared_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let hold_json = match hold {
+        Some((reason, placed_at, placed_by, disposition)) => {
+            json!({
+                "reason": reason,
+                "placed_at": format_ts(placed_at),
+                "placed_by": actor_value(tx, workspace_id, placed_by, None).await?,
+                "lease_disposition": disposition,
+            })
+        }
+        None => Value::Null,
+    };
+    let mut document = json!({
+        "task_id": task_id.to_string(),
+        "project_id": record.project_id.to_string(),
+        "revision": record.revision.to_string(),
+        "status": record.state,
+        "title": record.title,
+        "description": record.description,
+        "priority": record.priority,
+        "author": author,
+        "updated_at": format_ts(record.updated_at),
+        "created_at": format_ts(record.created_at),
+        "required_capabilities": string_list(&record.capabilities),
+        "acceptance_criteria": string_list(&record.acceptance),
+        "dependency_ids": dependencies.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "hold": hold_json,
+        "assigned_principal_id": assigned.map(|id| id.to_string()),
+        "active_lease_id": lease.map(|id| id.to_string()),
+    });
+    if let Some(parent) = record.parent_task_id {
+        document["parent_task_id"] = json!(parent.to_string());
+    }
+    if record.review_policy.get("require_review").is_some() {
+        document["review_policy"] = record.review_policy.clone();
+    }
+    if let Some(result_id) = record.current_result_id {
+        document["result_id"] = json!(result_id.to_string());
+    }
+    Ok(document)
+}
+
+struct LiveLease {
+    lease_id: Uuid,
+    attempt_id: Uuid,
+    generation: i64,
+    revision: i64,
+    state: String,
+    expires_at: OffsetDateTime,
+    owner_id: Uuid,
+    session_id: Option<Uuid>,
+    token_id: Option<Uuid>,
+    user_id: Option<Uuid>,
+    web_session_id: Option<Uuid>,
+}
+
+#[allow(clippy::type_complexity)]
+async fn live_lease(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+) -> Result<Option<LiveLease>, TaskFailure> {
+    let row: Option<(
+        Uuid,
+        Uuid,
+        i64,
+        i64,
+        String,
+        OffsetDateTime,
+        Uuid,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT l.lease_id, l.attempt_id, l.generation, l.revision, l.state, l.expires_at,
+                a.owner_principal_id, a.session_id, a.api_token_id, a.user_id, a.web_session_id
+         FROM aw.task_leases l
+         JOIN aw.task_attempts a ON a.workspace_id = l.workspace_id AND a.attempt_id = l.attempt_id
+         WHERE l.workspace_id = $1 AND l.task_id = $2 AND l.ended_at IS NULL
+         FOR UPDATE OF l, a",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(row.map(|row| LiveLease {
+        lease_id: row.0,
+        attempt_id: row.1,
+        generation: row.2,
+        revision: row.3,
+        state: row.4,
+        expires_at: row.5,
+        owner_id: row.6,
+        session_id: row.7,
+        token_id: row.8,
+        user_id: row.9,
+        web_session_id: row.10,
+    }))
+}
+
+fn binding_matches(access: &Access, lease: &LiveLease) -> bool {
+    if lease.owner_id != access.principal_id || lease.state != "active" {
+        return false;
+    }
+    match access.class {
+        ProofClass::Bearer => lease.token_id == access.token_id && lease.user_id.is_none(),
+        ProofClass::WebSession => {
+            lease.web_session_id == access.web_session_id && lease.token_id.is_none()
+        }
+    }
+}
+
+async fn held(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+) -> Result<bool, TaskFailure> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM aw.task_holds
+         WHERE workspace_id = $1 AND task_id = $2 AND cleared_at IS NULL)",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)
+}
+
+async fn dependency_count(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+) -> Result<i64, TaskFailure> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM aw.task_dependencies WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)
+}
+
+async fn open_session(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+    token_id: Uuid,
+    session_id: Uuid,
+) -> Result<bool, TaskFailure> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM aw.agent_sessions
+         WHERE workspace_id = $1 AND session_id = $2 AND agent_id = $3 AND api_token_id = $4
+           AND ended_at IS NULL)",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(agent_id)
+    .bind(token_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)
+}
+
+struct Effect<'a> {
+    kind: OperationKind,
+    fingerprint: &'a [u8],
+    target_id: Uuid,
+    project_id: Uuid,
+    status: u16,
+    body: Value,
+    target_type: &'static str,
+    succeeded: bool,
+    action: &'a str,
+    version: i64,
+    session_id: Option<Uuid>,
+    facts: Vec<(&'a str, &'a str, Uuid, i64, &'a str)>,
+}
+
+async fn commit_effect(
+    mut tx: Transaction<'_, Postgres>,
+    access: &Access,
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    effect: Effect<'_>,
+    at: OffsetDateTime,
+) -> Result<TaskOutcome, TaskFailure> {
+    outbox::insert_receipt(
+        &mut tx,
+        Receipt {
+            workspace_id,
+            actor_id: access.principal_id,
+            operation_id,
+            kind: effect.kind,
+            fingerprint: effect.fingerprint,
+            target_type: effect.target_type,
+            target_id: effect.target_id,
+            status: i32::from(effect.status),
+            body: &effect.body,
+            succeeded: effect.succeeded,
+            at,
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    outbox::insert_audit(
+        &mut tx,
+        Audit {
+            workspace_id,
+            project_id: Some(effect.project_id),
+            actor_id: access.principal_id,
+            session_id: effect.session_id,
+            operation_id: Some(operation_id),
+            target_type: "task",
+            target_id: effect.target_id,
+            target_version: effect.version,
+            action: effect.action,
+            result: if effect.succeeded {
+                "succeeded"
+            } else {
+                "denied"
+            },
+            at,
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    let facts: Vec<Fact<'_>> = effect
+        .facts
+        .iter()
+        .map(|fact| Fact {
+            event_type: fact.0,
+            aggregate_type: fact.1,
+            aggregate_id: fact.2,
+            aggregate_version: fact.3,
+            change: fact.4,
+        })
+        .collect();
+    outbox::insert_facts(
+        &mut tx,
+        outbox::OutboxWrite {
+            workspace_id,
+            project_id: effect.project_id,
+            actor_id: access.principal_id,
+            session_id: effect.session_id,
+            operation_id,
+            at,
+            facts: &facts,
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    let body_json = serde_json::to_string(&effect.body).map_err(|_| TaskFailure::Unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(TaskOutcome {
+        status: effect.status,
+        body_json,
+        replay: false,
+    })
+}
+
+#[allow(clippy::type_complexity)]
+async fn replay(
+    tx: &mut Transaction<'_, Postgres>,
+    access: &Access,
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    fingerprint: &[u8],
+    at: OffsetDateTime,
+) -> Result<Option<TaskOutcome>, TaskFailure> {
+    let row: Option<(
+        Vec<u8>,
+        Option<i32>,
+        Option<Value>,
+        Option<OffsetDateTime>,
+        OffsetDateTime,
+        Option<String>,
+        Option<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT request_fingerprint, response_status, response_body, compacted_at,
+                    result_expires_at, target_type, target_id
+             FROM aw.operations
+             WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3
+             FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(access.principal_id)
+    .bind(operation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let Some((stored, status, body, compacted, expires, target_type, target_id)) = row else {
+        return Ok(None);
+    };
+    if !same_bytes(&stored, fingerprint) {
+        return Err(TaskFailure::Conflict(
+            aw_application::task::TaskConflict::Idempotency,
+        ));
+    }
+    if compacted.is_some() || body.is_none() || expires <= at {
+        return Err(TaskFailure::Gone("idempotency_expired"));
+    }
+    if target_type.as_deref() == Some("task")
+        && let Some(target_id) = target_id
+    {
+        let Some(record) = load_task(tx, workspace_id, target_id, false).await? else {
+            return Err(TaskFailure::NotFound);
+        };
+        apply_gate(
+            gate_project(
+                tx,
+                access,
+                workspace_id,
+                record.project_id,
+                Action::TasksRead,
+                at,
+            )
+            .await?,
+        )?;
+    }
+    let body = body.ok_or(TaskFailure::Gone("idempotency_expired"))?;
+    Ok(Some(TaskOutcome {
+        status: u16::try_from(status.unwrap_or(409)).unwrap_or(409),
+        body_json: serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?,
+        replay: true,
+    }))
+}
+
+fn failure_body(failure: TaskFailure) -> Value {
+    json!({
+        "error": { "code": failure.code(), "message": failure.message() }
+    })
+}
+
+async fn expire_if_due(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<Option<Vec<(&'static str, &'static str, Uuid, i64, &'static str)>>, TaskFailure> {
+    let Some(lease) = live_lease(tx, workspace_id, task_id).await? else {
+        return Ok(None);
+    };
+    if lease.expires_at > at {
+        return Ok(None);
+    }
+    sqlx::query(
+        "UPDATE aw.task_leases SET state = 'expired', ended_at = $3, end_reason = 'deadline'
+         WHERE workspace_id = $1 AND lease_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(lease.lease_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    sqlx::query(
+        "UPDATE aw.task_attempts SET ended_at = $3, end_reason = 'deadline'
+         WHERE workspace_id = $1 AND attempt_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(lease.attempt_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE aw.tasks SET state = 'worker_lost', revision = revision + 1, updated_at = $3
+         WHERE workspace_id = $1 AND task_id = $2 RETURNING revision",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .bind(at)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(Some(vec![
+        (
+            "lease.expired",
+            "lease",
+            lease.lease_id,
+            lease.revision,
+            "updated",
+        ),
+        ("task.worker_lost", "task", task_id, revision, "updated"),
+    ]))
+}
+
+fn validate_policy(policy: &ReviewPolicy) -> Result<(), TaskFailure> {
+    if policy.allowed_reviewer_kinds.len() > 3 || policy.required_check_ids.len() > 100 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    for kind in &policy.allowed_reviewer_kinds {
+        if !matches!(kind.as_str(), "human" | "agent" | "ci") {
+            return Err(TaskFailure::InvalidRequest);
+        }
+    }
+    for check in &policy.required_check_ids {
+        task::capability_id(check).map_err(|_| TaskFailure::InvalidRequest)?;
+    }
+    Ok(())
+}
+
+fn policy_json(policy: Option<&ReviewPolicy>) -> Value {
+    match policy {
+        Some(policy) => json!({
+            "require_review": policy.require_review,
+            "allowed_reviewer_kinds": policy.allowed_reviewer_kinds,
+            "required_check_ids": policy.required_check_ids,
+            "critical": policy.critical,
+        }),
+        None => json!({
+            "require_review": false,
+            "allowed_reviewer_kinds": [],
+            "required_check_ids": [],
+            "critical": false,
+        }),
+    }
+}
+
+async fn begin(
+    pool: &PgPool,
+    proof: &Proof,
+    workspace_id: Uuid,
+    write: bool,
+) -> Result<(Transaction<'static, Postgres>, Access, OffsetDateTime, i64), TaskFailure> {
+    let mut tx = pool.begin().await.map_err(unavailable)?;
+    lock_clock(&mut tx, workspace_id, write).await?;
+    let at = decision_time(&mut tx).await?;
+    let access = load_access(&mut tx, proof, workspace_id, at, write).await?;
+    let epoch = authz_epoch(&mut tx, workspace_id).await?;
+    Ok((tx, access, at, epoch))
+}
+
+impl TaskStore for TaskAdapter {
+    async fn negotiate(
+        &self,
+        command: Negotiate,
+    ) -> Result<(Vec<CapabilityReport>, String), TaskFailure> {
+        if command.versions.is_empty()
+            || command.capabilities.len() > 100
+            || command
+                .versions
+                .iter()
+                .any(|version| !version.starts_with("1.") || version.len() > 8)
+        {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        if !command.versions.iter().any(|version| version == "1.0") {
+            return Err(TaskFailure::VersionUnsupported);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let (tx, access, at, _) = begin(&self.pool, &command.proof, workspace_id, false).await?;
+        if !access.allows(Action::WorkspaceRead) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        let mut reports = Vec::with_capacity(command.capabilities.len());
+        for name in command.capabilities {
+            let action = match name.as_str() {
+                "workspace.read" => Some(Action::WorkspaceRead),
+                "tasks.read" => Some(Action::TasksRead),
+                "tasks.create" => Some(Action::TasksCreate),
+                "tasks.update" => Some(Action::TasksUpdate),
+                "tasks.claim" => Some(Action::TasksClaim),
+                "tasks.result" => Some(Action::TasksResult),
+                "operations.read" => Some(Action::OperationsRead),
+                _ => None,
+            };
+            let report = if let Some(action) = action {
+                CapabilityReport {
+                    name,
+                    status: "available",
+                    permitted: access.allows(action),
+                    reason: None,
+                }
+            } else if name.contains("quota") {
+                CapabilityReport {
+                    name,
+                    status: "unknown",
+                    permitted: false,
+                    reason: Some("quota evidence is not available"),
+                }
+            } else {
+                CapabilityReport {
+                    name,
+                    status: "unsupported",
+                    permitted: false,
+                    reason: Some("not implemented"),
+                }
+            };
+            reports.push(report);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok((reports, format_ts(at)))
+    }
+
+    async fn create_task(&self, command: CreateTask) -> Result<TaskOutcome, TaskFailure> {
+        task::title(&command.title).map_err(|_| TaskFailure::InvalidRequest)?;
+        task::body_text(&command.description).map_err(|_| TaskFailure::InvalidRequest)?;
+        task::criteria(&command.acceptance_criteria).map_err(|_| TaskFailure::InvalidRequest)?;
+        for capability in &command.required_capabilities {
+            task::capability_id(capability).map_err(|_| TaskFailure::InvalidRequest)?;
+        }
+        if let Some(policy) = &command.review_policy {
+            validate_policy(policy)?;
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let project_id = uuid_of(command.project_id);
+        let operation_id = uuid_of(command.operation_id);
+        let canonical = json!({
+            "acceptance_criteria": command.acceptance_criteria,
+            "description": command.description,
+            "priority": command.priority,
+            "project_id": project_id.to_string(),
+            "required_capabilities": command.required_capabilities,
+            "review_policy": policy_json(command.review_policy.as_ref()),
+            "title": command.title,
+            "unsupported": command.unsupported,
+        });
+        let digest = fingerprint(OperationKind::CreateTask.as_str(), &canonical)?;
+        let (mut tx, access, at, _) = begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if let Some(prior) =
+            replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(prior);
+        }
+        apply_gate(
+            gate_project(
+                &mut tx,
+                &access,
+                workspace_id,
+                project_id,
+                Action::TasksCreate,
+                at,
+            )
+            .await?,
+        )?;
+        if command.unsupported || !command.required_capabilities.is_empty() {
+            let failure = TaskFailure::Unprocessable("capability_unavailable");
+            let body = failure_body(failure);
+            return commit_effect(
+                tx,
+                &access,
+                workspace_id,
+                operation_id,
+                Effect {
+                    kind: OperationKind::CreateTask,
+                    fingerprint: &digest,
+                    target_id: project_id,
+                    project_id,
+                    status: failure.status(),
+                    body,
+                    target_type: "project",
+                    succeeded: false,
+                    action: "tasks.create",
+                    version: 1,
+                    session_id: None,
+                    facts: Vec::new(),
+                },
+                at,
+            )
+            .await;
+        }
+        let task_id = Uuid::new_v4();
+        let policy = policy_json(command.review_policy.as_ref());
+        sqlx::query(
+            "INSERT INTO aw.tasks (
+                workspace_id, task_id, project_id, created_by_principal_id, title, description,
+                priority, state, revision, last_lease_generation, task_scope, required_capabilities,
+                acceptance_criteria, review_policy, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,'todo',1,0,'{}'::jsonb,$8,$9,$10,$11,$11)",
+        )
+        .bind(workspace_id)
+        .bind(task_id)
+        .bind(project_id)
+        .bind(access.principal_id)
+        .bind(&command.title)
+        .bind(&command.description)
+        .bind(command.priority)
+        .bind(json!({ "items": command.required_capabilities }))
+        .bind(json!({ "items": command.acceptance_criteria }))
+        .bind(&policy)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.workspace_objects (workspace_id, object_id, object_type, project_id)
+             VALUES ($1, $2, 'task', $3)",
+        )
+        .bind(workspace_id)
+        .bind(task_id)
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let record = load_task(&mut tx, workspace_id, task_id, false)
+            .await?
+            .ok_or(TaskFailure::Unavailable)?;
+        let body = task_document(&mut tx, workspace_id, task_id, &record).await?;
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::CreateTask,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id,
+                status: 201,
+                body,
+                target_type: "task",
+                succeeded: true,
+                action: "tasks.create",
+                version: 1,
+                session_id: None,
+                facts: vec![
+                    ("task.changed", "task", task_id, 1, "created"),
+                    ("task.ready", "task", task_id, 1, "created"),
+                ],
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn get_task(&self, command: ReadTask) -> Result<TaskOutcome, TaskFailure> {
+        read_task_or_context(&self.pool, command, false).await
+    }
+
+    async fn get_context(&self, command: ReadTask) -> Result<TaskOutcome, TaskFailure> {
+        read_task_or_context(&self.pool, command, true).await
+    }
+
+    async fn claim_task(&self, command: ClaimTask) -> Result<TaskOutcome, TaskFailure> {
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let task_id = uuid_of(command.task_id);
+        let operation_id = uuid_of(command.operation_id);
+        let session = command.session_id.map(uuid_of);
+        let canonical = json!({
+            "expected_revision": command.expected_revision,
+            "session_id": session.map(|id| id.to_string()),
+            "task_id": task_id.to_string(),
+            "unsupported": command.unsupported,
+        });
+        let digest = fingerprint(OperationKind::ClaimTask.as_str(), &canonical)?;
+        let (mut tx, access, at, _) = begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if access.kind == PrincipalKind::Agent {
+            let Some(session_id) = session else {
+                return Err(TaskFailure::InvalidRequest);
+            };
+            let Some(token_id) = access.token_id else {
+                return Err(TaskFailure::PermissionDenied);
+            };
+            if !open_session(
+                &mut tx,
+                workspace_id,
+                access.principal_id,
+                token_id,
+                session_id,
+            )
+            .await?
+            {
+                return Err(TaskFailure::InvalidRequest);
+            }
+        } else if session.is_some() {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        if let Some(prior) =
+            replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(prior);
+        }
+        let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+            return Err(TaskFailure::NotFound);
+        };
+        apply_gate(
+            gate_project(
+                &mut tx,
+                &access,
+                workspace_id,
+                record.project_id,
+                Action::TasksClaim,
+                at,
+            )
+            .await?,
+        )?;
+        let reject = |tx, failure: TaskFailure, facts| {
+            let body = failure_body(failure);
+            commit_effect(
+                tx,
+                &access,
+                workspace_id,
+                operation_id,
+                Effect {
+                    kind: OperationKind::ClaimTask,
+                    fingerprint: &digest,
+                    target_id: task_id,
+                    project_id: record.project_id,
+                    status: failure.status(),
+                    body,
+                    target_type: "task",
+                    succeeded: false,
+                    action: "tasks.claim",
+                    version: record.revision,
+                    session_id: session,
+                    facts,
+                },
+                at,
+            )
+        };
+        if command.unsupported || !string_list(&record.capabilities).is_empty() {
+            return reject(
+                tx,
+                TaskFailure::Unprocessable("capability_unavailable"),
+                Vec::new(),
+            )
+            .await;
+        }
+        if let Some(facts) = expire_if_due(&mut tx, workspace_id, task_id, at).await? {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::RecoveryBlocked),
+                facts,
+            )
+            .await;
+        }
+        if held(&mut tx, workspace_id, task_id).await? {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::SchedulingHeld),
+                Vec::new(),
+            )
+            .await;
+        }
+        if dependency_count(&mut tx, workspace_id, task_id).await? > 0 {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::DependencyIncomplete),
+                Vec::new(),
+            )
+            .await;
+        }
+        if live_lease(&mut tx, workspace_id, task_id).await?.is_some()
+            || record.state == "claimed"
+            || record.state == "working"
+        {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::Claim),
+                Vec::new(),
+            )
+            .await;
+        }
+        if !matches!(record.state.as_str(), "todo") {
+            let failure = if matches!(
+                record.state.as_str(),
+                "worker_lost" | "available_for_recovery" | "failed"
+            ) {
+                TaskFailure::Conflict(aw_application::task::TaskConflict::RecoveryBlocked)
+            } else {
+                TaskFailure::Conflict(aw_application::task::TaskConflict::InvalidTransition)
+            };
+            return reject(tx, failure, Vec::new()).await;
+        }
+        if record.revision != command.expected_revision {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
+                Vec::new(),
+            )
+            .await;
+        }
+        let attempt_id = Uuid::new_v4();
+        let lease_id = Uuid::new_v4();
+        let generation = record.last_lease_generation.saturating_add(1);
+        let expires = at + Duration::seconds(LEASE_SECONDS);
+        let (bound_session, bound_token, bound_user, bound_web) = match access.class {
+            ProofClass::Bearer => (session, access.token_id, None, None),
+            ProofClass::WebSession => (None, None, access.user_id, access.web_session_id),
+        };
+        sqlx::query(
+            "INSERT INTO aw.task_attempts (
+                workspace_id, attempt_id, task_id, owner_principal_id, session_id, api_token_id,
+                user_id, web_session_id, generation, started_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(workspace_id)
+        .bind(attempt_id)
+        .bind(task_id)
+        .bind(access.principal_id)
+        .bind(bound_session)
+        .bind(bound_token)
+        .bind(bound_user)
+        .bind(bound_web)
+        .bind(generation)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.task_leases (
+                workspace_id, lease_id, task_id, attempt_id, generation, revision, state, issued_at, expires_at
+             ) VALUES ($1,$2,$3,$4,$5,1,'active',$6,$7)",
+        )
+        .bind(workspace_id)
+        .bind(lease_id)
+        .bind(task_id)
+        .bind(attempt_id)
+        .bind(generation)
+        .bind(at)
+        .bind(expires)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.tasks
+             SET state = 'claimed', revision = revision + 1, last_lease_generation = $3, updated_at = $4
+             WHERE workspace_id = $1 AND task_id = $2 RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(task_id)
+        .bind(generation)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let record = load_task(&mut tx, workspace_id, task_id, false)
+            .await?
+            .ok_or(TaskFailure::Unavailable)?;
+        let task_body = task_document(&mut tx, workspace_id, task_id, &record).await?;
+        let owner = actor_value(&mut tx, workspace_id, access.principal_id, session).await?;
+        let agent_id = if access.kind == PrincipalKind::Agent {
+            Some(access.principal_id.to_string())
+        } else {
+            None
+        };
+        let body = json!({
+            "task": task_body,
+            "lease": {
+                "lease_id": lease_id.to_string(),
+                "attempt_id": attempt_id.to_string(),
+                "task_id": task_id.to_string(),
+                "agent_id": agent_id,
+                "session_id": session.map(|id| id.to_string()),
+                "generation": generation.to_string(),
+                "revision": "1",
+                "status": "active",
+                "expires_at": format_ts(expires),
+                "owner": owner,
+            },
+            "server_time": format_ts(at),
+            "warnings": [],
+        });
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::ClaimTask,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id: record.project_id,
+                status: 200,
+                body,
+                target_type: "task",
+                succeeded: true,
+                action: "tasks.claim",
+                version: revision,
+                session_id: session,
+                facts: vec![
+                    ("task.changed", "task", task_id, revision, "updated"),
+                    ("lease.claimed", "lease", lease_id, 1, "created"),
+                ],
+            },
+            at,
+        )
+        .await
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn get_lease(&self, command: ReadLease) -> Result<TaskOutcome, TaskFailure> {
+        let workspace_id = uuid_of(command.workspace_id);
+        let task_id = uuid_of(command.task_id);
+        let lease_id = uuid_of(command.lease_id);
+        let (mut tx, access, at, _) =
+            begin(&self.pool, &command.proof, workspace_id, false).await?;
+        let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+            return Err(TaskFailure::NotFound);
+        };
+        apply_gate(
+            gate_project(
+                &mut tx,
+                &access,
+                workspace_id,
+                record.project_id,
+                Action::TasksRead,
+                at,
+            )
+            .await?,
+        )?;
+        let row: Option<(Uuid, i64, i64, String, OffsetDateTime, Option<OffsetDateTime>, Uuid, Option<Uuid>)> =
+            sqlx::query_as(
+                "SELECT l.attempt_id, l.generation, l.revision, l.state, l.expires_at, l.ended_at,
+                        a.owner_principal_id, a.session_id
+                 FROM aw.task_leases l
+                 JOIN aw.task_attempts a ON a.workspace_id = l.workspace_id AND a.attempt_id = l.attempt_id
+                 WHERE l.workspace_id = $1 AND l.task_id = $2 AND l.lease_id = $3",
+            )
+            .bind(workspace_id)
+            .bind(task_id)
+            .bind(lease_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        let Some((attempt_id, generation, revision, state, expires, ended, owner, session)) = row
+        else {
+            return Err(TaskFailure::NotFound);
+        };
+        let status = if state == "active" && expires <= at {
+            "expired"
+        } else {
+            state.as_str()
+        };
+        let owner_row: Option<(String,)> = sqlx::query_as(
+            "SELECT kind FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let agent_id = if owner_row.as_ref().is_some_and(|row| row.0 == "agent") {
+            Some(owner.to_string())
+        } else {
+            None
+        };
+        let mut body = json!({
+            "lease_id": lease_id.to_string(),
+            "attempt_id": attempt_id.to_string(),
+            "task_id": task_id.to_string(),
+            "agent_id": agent_id,
+            "session_id": session.map(|id| id.to_string()),
+            "generation": generation.to_string(),
+            "revision": revision.to_string(),
+            "status": status,
+            "expires_at": format_ts(expires),
+            "ended_at": ended.map(format_ts),
+            "owner": actor_value(&mut tx, workspace_id, owner, session).await?,
+        });
+        if ended.is_none() {
+            body.as_object_mut()
+                .ok_or(TaskFailure::Unavailable)?
+                .remove("ended_at");
+        }
+        let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(TaskOutcome {
+            status: 200,
+            body_json,
+            replay: false,
+        })
+    }
+
+    async fn start_task(&self, command: StartTask) -> Result<TaskOutcome, TaskFailure> {
+        fenced_transition(
+            &self.pool,
+            Fenced {
+                proof: command.proof,
+                workspace_id: uuid_of(command.workspace_id),
+                operation_id: uuid_of(command.operation_id),
+                task_id: uuid_of(command.task_id),
+                expected_revision: command.expected_revision,
+                ownership: command.ownership,
+                context_version: command.context_version,
+                kind: OperationKind::StartTask,
+                action: Action::TasksUpdate,
+                audit: "tasks.update",
+                next_state: "working",
+                summary: None,
+            },
+        )
+        .await
+    }
+
+    async fn publish_result(&self, command: PublishResult) -> Result<TaskOutcome, TaskFailure> {
+        task::body_text(&command.summary).map_err(|_| TaskFailure::InvalidRequest)?;
+        if command.unsupported {
+            let workspace_id = uuid_of(command.workspace_id);
+            let task_id = uuid_of(command.task_id);
+            let operation_id = uuid_of(command.operation_id);
+            let canonical = publish_canonical(&command);
+            let digest = fingerprint(OperationKind::PublishResult.as_str(), &canonical)?;
+            let (mut tx, access, at, _) =
+                begin(&self.pool, &command.proof, workspace_id, true).await?;
+            if let Some(prior) =
+                replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+            {
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(prior);
+            }
+            let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+                return Err(TaskFailure::NotFound);
+            };
+            apply_gate(
+                gate_project(
+                    &mut tx,
+                    &access,
+                    workspace_id,
+                    record.project_id,
+                    Action::TasksResult,
+                    at,
+                )
+                .await?,
+            )?;
+            let failure = TaskFailure::Unprocessable("capability_unavailable");
+            let body = failure_body(failure);
+            return commit_effect(
+                tx,
+                &access,
+                workspace_id,
+                operation_id,
+                Effect {
+                    kind: OperationKind::PublishResult,
+                    fingerprint: &digest,
+                    target_id: task_id,
+                    project_id: record.project_id,
+                    status: failure.status(),
+                    body,
+                    target_type: "task",
+                    succeeded: false,
+                    action: "tasks.result",
+                    version: record.revision,
+                    session_id: None,
+                    facts: Vec::new(),
+                },
+                at,
+            )
+            .await;
+        }
+        fenced_transition(
+            &self.pool,
+            Fenced {
+                proof: command.proof,
+                workspace_id: uuid_of(command.workspace_id),
+                operation_id: uuid_of(command.operation_id),
+                task_id: uuid_of(command.task_id),
+                expected_revision: command.expected_revision,
+                ownership: command.ownership,
+                context_version: command.context_version,
+                kind: OperationKind::PublishResult,
+                action: Action::TasksResult,
+                audit: "tasks.result",
+                next_state: "working",
+                summary: Some(command.summary),
+            },
+        )
+        .await
+    }
+
+    async fn get_result(&self, command: ReadResult) -> Result<TaskOutcome, TaskFailure> {
+        let workspace_id = uuid_of(command.workspace_id);
+        let task_id = uuid_of(command.task_id);
+        let result_id = uuid_of(command.result_id);
+        let (mut tx, access, at, _) =
+            begin(&self.pool, &command.proof, workspace_id, false).await?;
+        let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+            return Err(TaskFailure::NotFound);
+        };
+        apply_gate(
+            gate_project(
+                &mut tx,
+                &access,
+                workspace_id,
+                record.project_id,
+                Action::TasksRead,
+                at,
+            )
+            .await?,
+        )?;
+        let row: Option<(Uuid, i64, String, Uuid, OffsetDateTime)> = sqlx::query_as(
+            "SELECT attempt_id, version, summary, published_by_principal_id, published_at
+             FROM aw.task_results
+             WHERE workspace_id = $1 AND task_id = $2 AND result_id = $3",
+        )
+        .bind(workspace_id)
+        .bind(task_id)
+        .bind(result_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let Some((attempt_id, version, summary, author, published)) = row else {
+            return Err(TaskFailure::NotFound);
+        };
+        let body = json!({
+            "result_id": result_id.to_string(),
+            "task_id": task_id.to_string(),
+            "attempt_id": attempt_id.to_string(),
+            "revision": version.to_string(),
+            "summary": summary,
+            "author": actor_value(&mut tx, workspace_id, author, None).await?,
+            "created_at": format_ts(published),
+        });
+        let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(TaskOutcome {
+            status: 200,
+            body_json,
+            replay: false,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn get_operation(&self, command: ReadOperation) -> Result<TaskOutcome, TaskFailure> {
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let (mut tx, access, at, _) =
+            begin(&self.pool, &command.proof, workspace_id, false).await?;
+        if !access.allows(Action::OperationsRead) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        let row: Option<(
+            String,
+            String,
+            Option<i32>,
+            Option<Value>,
+            Option<OffsetDateTime>,
+            OffsetDateTime,
+            Option<String>,
+            Option<Uuid>,
+        )> = sqlx::query_as(
+            "SELECT operation_kind, outcome, response_status, response_body, compacted_at,
+                        completed_at, target_type, target_id
+                 FROM aw.operations
+                 WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3",
+        )
+        .bind(workspace_id)
+        .bind(access.principal_id)
+        .bind(operation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let Some((kind, outcome, _status, body, compacted, completed, target_type, target_id)) =
+            row
+        else {
+            return Err(TaskFailure::NotFound);
+        };
+        if compacted.is_some() || body.is_none() {
+            return Err(TaskFailure::Gone("idempotency_expired"));
+        }
+        let mut document = json!({
+            "operation_id": operation_id.to_string(),
+            "operation_type": kind,
+            "status": if outcome == "succeeded" { "committed" } else { "rejected" },
+            "created_at": format_ts(completed),
+        });
+        if outcome != "succeeded"
+            && let Some(code) = body
+                .as_ref()
+                .and_then(|value| value.pointer("/error/code"))
+                .and_then(Value::as_str)
+        {
+            document["outcome_code"] = json!(code);
+        }
+        if let (Some(target_type), Some(target_id)) = (target_type, target_id)
+            && target_type == "task"
+        {
+            let Some(record) = load_task(&mut tx, workspace_id, target_id, false).await? else {
+                return Err(TaskFailure::NotFound);
+            };
+            apply_gate(
+                gate_project(
+                    &mut tx,
+                    &access,
+                    workspace_id,
+                    record.project_id,
+                    Action::TasksRead,
+                    at,
+                )
+                .await?,
+            )?;
+            document["target"] = json!({
+                "kind": "task",
+                "id": target_id.to_string(),
+                "project_id": record.project_id.to_string(),
+                "revision": record.revision.to_string(),
+            });
+        }
+        let body_json = serde_json::to_string(&document).map_err(|_| TaskFailure::Unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(TaskOutcome {
+            status: 200,
+            body_json,
+            replay: false,
+        })
+    }
+}
+
+async fn read_task_or_context(
+    pool: &PgPool,
+    command: ReadTask,
+    context: bool,
+) -> Result<TaskOutcome, TaskFailure> {
+    if command.cursor.is_some() {
+        return Err(TaskFailure::Cursor);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let (mut tx, access, at, epoch) = begin(pool, &command.proof, workspace_id, false).await?;
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::TasksRead,
+            at,
+        )
+        .await?,
+    )?;
+    let body = if context {
+        json!({
+            "task_id": task_id.to_string(),
+            "task_revision": record.revision.to_string(),
+            "context_version": context_version(task_id, record.revision, epoch),
+            "complete": true,
+            "items": [{
+                "ref": {
+                    "kind": "task",
+                    "id": task_id.to_string(),
+                    "project_id": record.project_id.to_string(),
+                    "revision": record.revision.to_string()
+                },
+                "current": true,
+                "required": false,
+                "title": record.title,
+                "text": record.description
+            }],
+            "missing_required": [],
+            "next_cursor": Value::Null,
+            "generated_at": format_ts(at),
+        })
+    } else {
+        task_document(&mut tx, workspace_id, task_id, &record).await?
+    };
+    let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(TaskOutcome {
+        status: 200,
+        body_json,
+        replay: false,
+    })
+}
+
+struct Fenced {
+    proof: Proof,
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    task_id: Uuid,
+    expected_revision: i64,
+    ownership: aw_domain::ownership::Ownership,
+    context_version: String,
+    kind: OperationKind,
+    action: Action,
+    audit: &'static str,
+    next_state: &'static str,
+    summary: Option<String>,
+}
+
+fn publish_canonical(command: &PublishResult) -> Value {
+    json!({
+        "context_version": command.context_version,
+        "expected_revision": command.expected_revision,
+        "generation": command.ownership.generation,
+        "summary": command.summary,
+        "task_id": uuid_of(command.task_id).to_string(),
+        "unsupported": command.unsupported,
+    })
+}
+
+async fn fenced_transition(pool: &PgPool, command: Fenced) -> Result<TaskOutcome, TaskFailure> {
+    if command.expected_revision < 1 || command.context_version.len() < 16 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let canonical = json!({
+        "context_version": command.context_version,
+        "expected_revision": command.expected_revision,
+        "generation": command.ownership.generation,
+        "lease_id": uuid_of(command.ownership.lease_id).to_string(),
+        "attempt_id": uuid_of(command.ownership.attempt_id).to_string(),
+        "summary": command.summary,
+        "task_id": command.task_id.to_string(),
+    });
+    let digest = fingerprint(command.kind.as_str(), &canonical)?;
+    let (mut tx, access, at, epoch) =
+        begin(pool, &command.proof, command.workspace_id, true).await?;
+    if let Some(prior) = replay(
+        &mut tx,
+        &access,
+        command.workspace_id,
+        command.operation_id,
+        &digest,
+        at,
+    )
+    .await?
+    {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
+    let Some(record) = load_task(&mut tx, command.workspace_id, command.task_id, true).await?
+    else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            command.workspace_id,
+            record.project_id,
+            command.action,
+            at,
+        )
+        .await?,
+    )?;
+    if let Some(facts) = expire_if_due(&mut tx, command.workspace_id, command.task_id, at).await? {
+        let failure = TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence);
+        let body = failure_body(failure);
+        return commit_effect(
+            tx,
+            &access,
+            command.workspace_id,
+            command.operation_id,
+            Effect {
+                kind: command.kind,
+                fingerprint: &digest,
+                target_id: command.task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body,
+                target_type: "task",
+                succeeded: false,
+                action: command.audit,
+                version: record.revision,
+                session_id: None,
+                facts,
+            },
+            at,
+        )
+        .await;
+    }
+    let reject = |tx, failure: TaskFailure| {
+        let body = failure_body(failure);
+        commit_effect(
+            tx,
+            &access,
+            command.workspace_id,
+            command.operation_id,
+            Effect {
+                kind: command.kind,
+                fingerprint: &digest,
+                target_id: command.task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body,
+                target_type: "task",
+                succeeded: false,
+                action: command.audit,
+                version: record.revision,
+                session_id: None,
+                facts: Vec::new(),
+            },
+            at,
+        )
+    };
+    let Some(lease) = live_lease(&mut tx, command.workspace_id, command.task_id).await? else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+        )
+        .await;
+    };
+    let attempt_id = uuid_of(command.ownership.attempt_id);
+    let lease_id = uuid_of(command.ownership.lease_id);
+    if lease.attempt_id != attempt_id
+        || lease.lease_id != lease_id
+        || lease.generation != command.ownership.generation
+        || !binding_matches(&access, &lease)
+    {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+        )
+        .await;
+    }
+    if access.kind == PrincipalKind::Agent {
+        let Some(session_id) = lease.session_id else {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            )
+            .await;
+        };
+        let Some(token_id) = access.token_id else {
+            return Err(TaskFailure::PermissionDenied);
+        };
+        if !open_session(
+            &mut tx,
+            command.workspace_id,
+            access.principal_id,
+            token_id,
+            session_id,
+        )
+        .await?
+        {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            )
+            .await;
+        }
+    }
+    if record.revision != command.expected_revision {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
+        )
+        .await;
+    }
+    let current = context_version(command.task_id, record.revision, epoch);
+    if command.context_version != current {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::ContextStale),
+        )
+        .await;
+    }
+    if held(&mut tx, command.workspace_id, command.task_id).await? {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::SchedulingHeld),
+        )
+        .await;
+    }
+    let expected_state = if command.summary.is_some() {
+        "working"
+    } else {
+        "claimed"
+    };
+    if record.state != expected_state {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::InvalidTransition),
+        )
+        .await;
+    }
+    let publishing = command.summary.is_some();
+    let (body, version, facts) = if let Some(summary) = command.summary {
+        let version_no: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM aw.task_results
+             WHERE workspace_id = $1 AND task_id = $2",
+        )
+        .bind(command.workspace_id)
+        .bind(command.task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let result_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.task_results (
+                workspace_id, result_id, task_id, attempt_id, version, published_by_principal_id,
+                summary, published_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(command.workspace_id)
+        .bind(result_id)
+        .bind(command.task_id)
+        .bind(attempt_id)
+        .bind(version_no)
+        .bind(access.principal_id)
+        .bind(summary.clone())
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.tasks SET current_result_id = $3, revision = revision + 1, updated_at = $4
+             WHERE workspace_id = $1 AND task_id = $2 RETURNING revision",
+        )
+        .bind(command.workspace_id)
+        .bind(command.task_id)
+        .bind(result_id)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let body = json!({
+            "result_id": result_id.to_string(),
+            "task_id": command.task_id.to_string(),
+            "attempt_id": attempt_id.to_string(),
+            "revision": version_no.to_string(),
+            "summary": summary,
+            "author": actor_value(&mut tx, command.workspace_id, access.principal_id, lease.session_id).await?,
+            "created_at": format_ts(at),
+        });
+        let facts = vec![
+            (
+                "result.published",
+                "result",
+                result_id,
+                version_no,
+                "created",
+            ),
+            ("task.changed", "task", command.task_id, revision, "updated"),
+        ];
+        (body, revision, facts)
+    } else {
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.tasks SET state = $3, revision = revision + 1, updated_at = $4
+             WHERE workspace_id = $1 AND task_id = $2 RETURNING revision",
+        )
+        .bind(command.workspace_id)
+        .bind(command.task_id)
+        .bind(command.next_state)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let record = load_task(&mut tx, command.workspace_id, command.task_id, false)
+            .await?
+            .ok_or(TaskFailure::Unavailable)?;
+        let body = task_document(&mut tx, command.workspace_id, command.task_id, &record).await?;
+        (
+            body,
+            revision,
+            vec![("task.changed", "task", command.task_id, revision, "updated")],
+        )
+    };
+    commit_effect(
+        tx,
+        &access,
+        command.workspace_id,
+        command.operation_id,
+        Effect {
+            kind: command.kind,
+            fingerprint: &digest,
+            target_id: command.task_id,
+            project_id: record.project_id,
+            status: if publishing { 201 } else { 200 },
+            body,
+            target_type: "task",
+            succeeded: true,
+            action: command.audit,
+            version,
+            session_id: lease.session_id,
+            facts,
+        },
+        at,
+    )
+    .await
+}

@@ -1,0 +1,291 @@
+//! Task command port. Authorization and fencing run inside the persistence transaction.
+
+use std::future::Future;
+
+use aw_domain::ownership::Ownership;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofClass {
+    WebSession,
+    Bearer,
+}
+
+/// Presented credential material. Debug output never includes the secret.
+pub struct Proof {
+    pub class: ProofClass,
+    pub hex: String,
+}
+
+impl std::fmt::Debug for Proof {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Proof([redacted])")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReviewPolicy {
+    pub require_review: bool,
+    pub allowed_reviewer_kinds: Vec<String>,
+    pub required_check_ids: Vec<String>,
+    pub critical: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskConflict {
+    Revision,
+    ContextStale,
+    Claim,
+    StaleFence,
+    SchedulingHeld,
+    DependencyIncomplete,
+    InvalidTransition,
+    Idempotency,
+    RecoveryBlocked,
+}
+
+impl TaskConflict {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Revision => "revision_conflict",
+            Self::ContextStale => "context_stale",
+            Self::Claim => "claim_conflict",
+            Self::StaleFence => "stale_fence",
+            Self::SchedulingHeld => "scheduling_held",
+            Self::DependencyIncomplete => "dependency_incomplete",
+            Self::InvalidTransition => "invalid_transition",
+            Self::Idempotency => "idempotency_conflict",
+            Self::RecoveryBlocked => "recovery_blocked",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Revision => "The task revision does not match.",
+            Self::ContextStale => "The task context version does not match.",
+            Self::Claim => "The task already has an exclusive owner.",
+            Self::StaleFence => "This attempt no longer owns the task.",
+            Self::SchedulingHeld => "Scheduling is held for this task.",
+            Self::DependencyIncomplete => "The task still has unfinished dependencies.",
+            Self::InvalidTransition => "The task state does not allow this transition.",
+            Self::Idempotency => "The idempotency key belongs to a different request.",
+            Self::RecoveryBlocked => "Recovery must finish before another claim.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskFailure {
+    Unavailable,
+    InvalidRequest,
+    Cursor,
+    InvalidCredential,
+    PermissionDenied,
+    NotFound,
+    Conflict(TaskConflict),
+    Unprocessable(&'static str),
+    Gone(&'static str),
+    VersionUnsupported,
+    Precondition(&'static str),
+}
+
+impl TaskFailure {
+    pub fn status(self) -> u16 {
+        match self {
+            Self::Unavailable => 503,
+            Self::InvalidRequest | Self::Cursor => 400,
+            Self::InvalidCredential => 401,
+            Self::PermissionDenied => 403,
+            Self::NotFound => 404,
+            Self::VersionUnsupported => 406,
+            Self::Conflict(_) => 409,
+            Self::Gone(_) => 410,
+            Self::Precondition(_) => 412,
+            Self::Unprocessable(_) => 422,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "service_unavailable",
+            Self::InvalidRequest => "invalid_request",
+            Self::Cursor => "cursor_invalid",
+            Self::InvalidCredential => "invalid_credential",
+            Self::PermissionDenied => "permission_denied",
+            Self::NotFound => "not_found",
+            Self::VersionUnsupported => "version_unsupported",
+            Self::Conflict(conflict) => conflict.code(),
+            Self::Gone(code) | Self::Precondition(code) | Self::Unprocessable(code) => code,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => "The task service is unavailable.",
+            Self::InvalidRequest => "The request is malformed.",
+            Self::Cursor => "The page cursor is invalid.",
+            Self::InvalidCredential => "The presented credential is invalid.",
+            Self::PermissionDenied => "The caller is not authorized for this operation.",
+            Self::NotFound => "The requested resource was not found.",
+            Self::VersionUnsupported => "The requested contract version is unavailable.",
+            Self::Conflict(conflict) => conflict.message(),
+            Self::Gone("idempotency_expired") => "The stored operation result has expired.",
+            Self::Gone(_) => "The requested resource is no longer available.",
+            Self::Precondition("precondition_required") => {
+                "The request is missing a required precondition."
+            }
+            Self::Precondition(_) => "A required precondition is missing.",
+            Self::Unprocessable("capability_unavailable") => {
+                "The requested capability is not available."
+            }
+            Self::Unprocessable("invalid_reference") => "A referenced object is not valid.",
+            Self::Unprocessable(_) => "The request cannot be processed.",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskOutcome {
+    pub status: u16,
+    pub body_json: String,
+    pub replay: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CapabilityReport {
+    pub name: String,
+    pub status: &'static str,
+    pub permitted: bool,
+    pub reason: Option<&'static str>,
+}
+
+pub struct Negotiate {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub versions: Vec<String>,
+    pub capabilities: Vec<String>,
+}
+
+pub struct CreateTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub project_id: [u8; 16],
+    pub title: String,
+    pub description: String,
+    pub priority: i32,
+    pub acceptance_criteria: Vec<String>,
+    pub required_capabilities: Vec<String>,
+    pub review_policy: Option<ReviewPolicy>,
+    pub unsupported: bool,
+}
+
+pub struct ReadTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub cursor: Option<String>,
+}
+
+pub struct ClaimTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub session_id: Option<[u8; 16]>,
+    pub unsupported: bool,
+}
+
+pub struct ReadLease {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub lease_id: [u8; 16],
+}
+
+pub struct StartTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub context_version: String,
+}
+
+pub struct PublishResult {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub summary: String,
+    pub context_version: String,
+    pub unsupported: bool,
+}
+
+pub struct ReadResult {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub result_id: [u8; 16],
+}
+
+pub struct ReadOperation {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+}
+
+pub trait TaskStore: Clone + Send + Sync + 'static {
+    fn negotiate(
+        &self,
+        command: Negotiate,
+    ) -> impl Future<Output = Result<(Vec<CapabilityReport>, String), TaskFailure>> + Send;
+
+    fn create_task(
+        &self,
+        command: CreateTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn get_task(
+        &self,
+        command: ReadTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn get_context(
+        &self,
+        command: ReadTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn claim_task(
+        &self,
+        command: ClaimTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn get_lease(
+        &self,
+        command: ReadLease,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn start_task(
+        &self,
+        command: StartTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn publish_result(
+        &self,
+        command: PublishResult,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn get_result(
+        &self,
+        command: ReadResult,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn get_operation(
+        &self,
+        command: ReadOperation,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+}

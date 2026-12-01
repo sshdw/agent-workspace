@@ -23,6 +23,38 @@ pub enum Action {
     AgentsRegister,
     AgentsSpawn,
     AgentsSession,
+    TasksRead,
+    TasksCreate,
+    TasksUpdate,
+    TasksClaim,
+    TasksResult,
+    OperationsRead,
+}
+
+impl Action {
+    /// Stable permission token. Bearer ceilings and project grants use this spelling.
+    pub fn scope(self) -> &'static str {
+        match self {
+            Self::SessionSelf => "session.self",
+            Self::WorkspaceCreate => "workspace.create",
+            Self::WorkspaceRead => "workspace.read",
+            Self::WorkspaceManage => "workspace.manage",
+            Self::MembersManage => "members.manage",
+            Self::CredentialsManage => "credentials.manage",
+            Self::ProjectsRead => "projects.read",
+            Self::ProjectsManage => "projects.manage",
+            Self::AgentsRead => "agents.read",
+            Self::AgentsRegister => "agents.register",
+            Self::AgentsSpawn => "agents.spawn",
+            Self::AgentsSession => "agents.session",
+            Self::TasksRead => "tasks.read",
+            Self::TasksCreate => "tasks.create",
+            Self::TasksUpdate => "tasks.update",
+            Self::TasksClaim => "tasks.claim",
+            Self::TasksResult => "tasks.result",
+            Self::OperationsRead => "operations.read",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -40,6 +40,13 @@ impl Role {
             Action::ProjectsManage => matches!(self, Self::Owner | Self::Admin),
             Action::MembersManage | Action::WorkspaceManage => self == Self::Owner,
             Action::CredentialsManage => matches!(self, Self::Owner | Self::Admin | Self::Member),
+            Action::TasksRead | Action::OperationsRead => true,
+            Action::TasksCreate
+            | Action::TasksUpdate
+            | Action::TasksClaim
+            | Action::TasksResult => {
+                matches!(self, Self::Owner | Self::Admin | Self::Member)
+            }
         }
     }
 
