@@ -165,7 +165,6 @@ enum Caller {
         token_id: [u8; 16],
         kind: PrincipalKind,
         user_id: Option<[u8; 16]>,
-        #[allow(dead_code)]
         scopes: Vec<String>,
     },
 }
@@ -242,6 +241,7 @@ async fn human_in_workspace(
             kind,
             user_id,
             principal_id,
+            scopes,
             ..
         } => {
             if *bound != *workspace_id.as_bytes() {
@@ -258,7 +258,9 @@ async fn human_in_workspace(
                 class: CredentialClass::Bearer,
                 role,
             };
-            if access::authorize(actor, action) != Decision::Allow {
+            if access::authorize(actor, action) != Decision::Allow
+                || !ceiling_permits(scopes, action)
+            {
                 return Err(IdentityError::PermissionDenied);
             }
             Ok((
@@ -268,6 +270,29 @@ async fn human_in_workspace(
             ))
         }
     }
+}
+
+fn action_scope(action: Action) -> &'static str {
+    match action {
+        Action::SessionSelf => "session.self",
+        Action::WorkspaceCreate => "workspace.create",
+        Action::WorkspaceRead => "workspace.read",
+        Action::WorkspaceManage => "workspace.manage",
+        Action::MembersManage => "members.manage",
+        Action::CredentialsManage => "credentials.manage",
+        Action::ProjectsRead => "projects.read",
+        Action::ProjectsManage => "projects.manage",
+        Action::AgentsRead => "agents.read",
+        Action::AgentsRegister => "agents.register",
+        Action::AgentsSpawn => "agents.spawn",
+        Action::AgentsSession => "agents.session",
+    }
+}
+
+/// Token grant ∩ membership ACL. A scope absent from the ceiling cannot be used.
+fn ceiling_permits(scopes: &[String], action: Action) -> bool {
+    let required = action_scope(action);
+    scopes.iter().any(|scope| scope == required)
 }
 
 fn fmt_id(bytes: [u8; 16]) -> String {
@@ -1138,29 +1163,14 @@ async fn rotate_credential(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let issued_by =
+    let actor =
         match human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await {
             Ok((_, _, principal_id)) => principal_id,
             Err(error) => return fail(&prepared.request_id, error),
         };
-    let revoked = match state
-        .store
-        .revoke_credential(*workspace_id.as_bytes(), *credential_id.as_bytes())
-        .await
-    {
-        Ok(row) => row,
-        Err(error) => return fail(&prepared.request_id, error),
-    };
     match state
         .store
-        .issue_credential(
-            *workspace_id.as_bytes(),
-            issued_by,
-            revoked.principal_id,
-            revoked.scopes.clone(),
-            revoked.expires_at,
-            Some(revoked.credential_id),
-        )
+        .rotate_credential(*workspace_id.as_bytes(), actor, *credential_id.as_bytes())
         .await
     {
         Ok(issued) => ok_json(
@@ -1514,5 +1524,20 @@ async fn open_session(
             }),
         ),
         Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_ceiling_rejects_writes() {
+        let scopes = vec!["workspace.read".to_owned()];
+        assert!(ceiling_permits(&scopes, Action::WorkspaceRead));
+        assert!(!ceiling_permits(&scopes, Action::ProjectsManage));
+        assert!(!ceiling_permits(&scopes, Action::WorkspaceManage));
+        assert!(!ceiling_permits(&scopes, Action::CredentialsManage));
+        assert!(!ceiling_permits(&scopes, Action::MembersManage));
     }
 }

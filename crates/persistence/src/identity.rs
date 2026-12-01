@@ -80,6 +80,11 @@ fn scopes_json(scopes: &[String]) -> Value {
     json!({ "scopes": scopes })
 }
 
+/// A human may mint a credential only for their own principal or an agent they own.
+fn may_issue_for(actor: Uuid, principal_id: Uuid, kind: &str, owner: Option<Uuid>) -> bool {
+    principal_id == actor || (kind == "agent" && owner == Some(actor))
+}
+
 fn read_scopes(value: Value) -> Vec<String> {
     value
         .get("scopes")
@@ -1080,18 +1085,24 @@ impl WorkspaceStore for IdentityAdapter {
         if expires <= at || expires > at + TOKEN_MAX {
             return Err(IdentityError::InvalidRequest);
         }
-        sqlx::query(
-            "SELECT principal_id FROM aw.principals
-             WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL",
+        let target: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT kind, owner_principal_id FROM aw.principals
+             WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL
+             FOR UPDATE",
         )
         .bind(uuid_of(workspace_id))
         .bind(uuid_of(principal_id))
         .fetch_optional(&mut *tx)
         .await
-        .map_err(err_sql)?
-        .ok_or(IdentityError::NotFound)?;
+        .map_err(err_sql)?;
+        let Some((kind, owner)) = target else {
+            return Err(IdentityError::NotFound);
+        };
+        if !may_issue_for(uuid_of(issued_by), uuid_of(principal_id), &kind, owner) {
+            return Err(IdentityError::PermissionDenied);
+        }
         if let Some(previous) = previous_token {
-            sqlx::query(
+            let revoked_rows = sqlx::query(
                 "UPDATE aw.api_tokens SET revoked_at = $3
                  WHERE workspace_id = $1 AND api_token_id = $2 AND revoked_at IS NULL",
             )
@@ -1101,6 +1112,9 @@ impl WorkspaceStore for IdentityAdapter {
             .execute(&mut *tx)
             .await
             .map_err(err_sql)?;
+            if revoked_rows.rows_affected() != 1 {
+                return Err(IdentityError::Conflict);
+            }
         }
         let token_id = new_id()?;
         sqlx::query(
@@ -1177,6 +1191,99 @@ impl WorkspaceStore for IdentityAdapter {
             expires_at: ts(expires),
             scopes: read_scopes(ceiling.0),
             status: "revoked",
+        })
+    }
+
+    async fn rotate_credential(
+        &self,
+        workspace_id: [u8; 16],
+        actor_principal: [u8; 16],
+        credential_id: [u8; 16],
+    ) -> Result<IssuedCredential, IdentityError> {
+        let secret = proof(CredentialKind::Bearer)?;
+        let mut tx = self.pool.begin().await.map_err(err_sql)?;
+        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let row: Option<(
+            Uuid,
+            sqlx::types::Json<Value>,
+            OffsetDateTime,
+            Option<OffsetDateTime>,
+        )> = sqlx::query_as(
+            "SELECT principal_id, permission_ceiling, expires_at, revoked_at FROM aw.api_tokens
+             WHERE workspace_id = $1 AND api_token_id = $2 FOR UPDATE",
+        )
+        .bind(uuid_of(workspace_id))
+        .bind(uuid_of(credential_id))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err_sql)?;
+        let Some((principal_id, ceiling, expires, revoked)) = row else {
+            return Err(IdentityError::NotFound);
+        };
+        let target: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT kind, owner_principal_id FROM aw.principals
+             WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL
+             FOR UPDATE",
+        )
+        .bind(uuid_of(workspace_id))
+        .bind(principal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err_sql)?;
+        let Some((kind, owner)) = target else {
+            return Err(IdentityError::NotFound);
+        };
+        if !may_issue_for(uuid_of(actor_principal), principal_id, &kind, owner) {
+            return Err(IdentityError::PermissionDenied);
+        }
+        let at = now(&mut tx).await?;
+        if revoked.is_some() || expires <= at {
+            return Err(IdentityError::Conflict);
+        }
+        if expires > at + TOKEN_MAX {
+            return Err(IdentityError::InvalidRequest);
+        }
+        let revoked_rows = sqlx::query(
+            "UPDATE aw.api_tokens SET revoked_at = $3
+             WHERE workspace_id = $1 AND api_token_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(uuid_of(workspace_id))
+        .bind(uuid_of(credential_id))
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_sql)?;
+        if revoked_rows.rows_affected() != 1 {
+            return Err(IdentityError::Conflict);
+        }
+        let scopes = read_scopes(ceiling.0.clone());
+        let token_id = new_id()?;
+        sqlx::query(
+            "INSERT INTO aw.api_tokens (
+                workspace_id, api_token_id, principal_id, issued_by_principal_id, previous_token_id,
+                secret_hash, permission_ceiling, created_at, expires_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(uuid_of(workspace_id))
+        .bind(token_id)
+        .bind(principal_id)
+        .bind(uuid_of(actor_principal))
+        .bind(uuid_of(credential_id))
+        .bind(secret.digest().as_storage_bytes().as_slice())
+        .bind(ceiling)
+        .bind(at)
+        .bind(expires)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_sql)?;
+        bump_authz(&mut tx, uuid_of(workspace_id)).await?;
+        tx.commit().await.map_err(err_sql)?;
+        Ok(IssuedCredential {
+            credential_id: bytes(token_id),
+            principal_id: bytes(principal_id),
+            expires_at: ts(expires),
+            scopes,
+            token: secret.encode(),
         })
     }
 
@@ -1499,5 +1606,22 @@ impl RegistryStore for IdentityAdapter {
             last_seen_at: ts(at),
             ended_at: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issuance_is_limited_to_self_or_owned_agent() {
+        let member = Uuid::from_u128(1);
+        let owner = Uuid::from_u128(2);
+        let agent = Uuid::from_u128(3);
+        assert!(may_issue_for(member, member, "human", None));
+        assert!(!may_issue_for(member, owner, "human", None));
+        assert!(may_issue_for(member, agent, "agent", Some(member)));
+        assert!(!may_issue_for(member, agent, "agent", Some(owner)));
+        assert!(!may_issue_for(owner, agent, "service", Some(owner)));
     }
 }

@@ -448,6 +448,25 @@ async fn identity_auth_acl_and_revocation() {
         .unwrap();
     json_error(cross, StatusCode::NOT_FOUND, "not_found").await;
 
+    let narrow_read = hub
+        .get(&format!("/v1/workspaces/{workspace_a}"))
+        .header("Authorization", format!("Bearer {bearer_a}"))
+        .send()
+        .await
+        .unwrap();
+    json_ok(narrow_read, StatusCode::OK).await;
+    let narrow_write = hub
+        .post(&format!("/v1/workspaces/{workspace_a}/projects"))
+        .header("Authorization", format!("Bearer {bearer_a}"))
+        .json(&json!({
+            "name": "Narrow write",
+            "review_policy": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    json_error(narrow_write, StatusCode::FORBIDDEN, "permission_denied").await;
+
     let invite = hub
         .post(&format!("/v1/workspaces/{workspace_a}/invitations"))
         .header("Origin", ORIGIN)
@@ -472,7 +491,44 @@ async fn identity_auth_acl_and_revocation() {
         .send()
         .await
         .unwrap();
-    json_ok(accepted, StatusCode::OK).await;
+    let member_cookie = cookie_from(&accepted);
+    let accepted_body = json_ok(accepted, StatusCode::OK).await;
+    let member_csrf = accepted_body["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let member_principal = accepted_body["identity"]["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let impersonate = hub
+        .post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &member_cookie)
+        .header("X-AW-CSRF", &member_csrf)
+        .json(&json!({
+            "principal_id": owner_principal,
+            "authority": { "scopes": ["workspace.read"] },
+            "expires_at": expires
+        }))
+        .send()
+        .await
+        .unwrap();
+    json_error(impersonate, StatusCode::FORBIDDEN, "permission_denied").await;
+    let own_credential = hub
+        .post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &member_cookie)
+        .header("X-AW-CSRF", &member_csrf)
+        .json(&json!({
+            "principal_id": member_principal,
+            "authority": { "scopes": ["workspace.read"] },
+            "expires_at": expires
+        }))
+        .send()
+        .await
+        .unwrap();
+    json_ok(own_credential, StatusCode::CREATED).await;
 
     let members = hub
         .get(&format!("/v1/workspaces/{workspace_a}/members"))
@@ -543,6 +599,105 @@ async fn identity_auth_acl_and_revocation() {
     assert!(child.get("token").is_none());
     assert!(child.get("invite_secret").is_none());
     assert_eq!(child["parent_agent_id"], agent_id);
+
+    let rotating = hub
+        .post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({
+            "principal_id": owner_principal,
+            "authority": { "scopes": ["workspace.read"] },
+            "expires_at": expires
+        }))
+        .send()
+        .await
+        .unwrap();
+    let rotating = json_ok(rotating, StatusCode::CREATED).await;
+    let rotating_token = rotating["token"].as_str().unwrap().to_owned();
+    let rotating_id = rotating["credential"]["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rotated = hub
+        .post(&format!(
+            "/v1/workspaces/{workspace_a}/credentials/{rotating_id}/rotate"
+        ))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({ "expected_revision": "1", "reason": "rotate" }))
+        .send()
+        .await
+        .unwrap();
+    let rotated = json_ok(rotated, StatusCode::OK).await;
+    let replacement = rotated["token"].as_str().unwrap().to_owned();
+    assert_ne!(
+        rotated["credential"]["credential_id"].as_str().unwrap(),
+        rotating_id
+    );
+    let predecessor = hub
+        .get(&format!("/v1/workspaces/{workspace_a}"))
+        .header("Authorization", format!("Bearer {rotating_token}"))
+        .send()
+        .await
+        .unwrap();
+    json_error(predecessor, StatusCode::UNAUTHORIZED, "invalid_credential").await;
+    let successor = hub
+        .get(&format!("/v1/workspaces/{workspace_a}"))
+        .header("Authorization", format!("Bearer {replacement}"))
+        .send()
+        .await
+        .unwrap();
+    json_ok(successor, StatusCode::OK).await;
+    let again = hub
+        .post(&format!(
+            "/v1/workspaces/{workspace_a}/credentials/{rotating_id}/rotate"
+        ))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({ "expected_revision": "1", "reason": "rotate revoked" }))
+        .send()
+        .await
+        .unwrap();
+    json_error(again, StatusCode::CONFLICT, "invalid_transition").await;
+    let still = hub
+        .get(&format!("/v1/workspaces/{workspace_a}"))
+        .header("Authorization", format!("Bearer {replacement}"))
+        .send()
+        .await
+        .unwrap();
+    json_ok(still, StatusCode::OK).await;
+    let runtime = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(runtime_url.as_str())
+        .await
+        .unwrap();
+    let workspace_uuid = uuid::Uuid::parse_str(&workspace_a).unwrap();
+    let rotating_uuid = uuid::Uuid::parse_str(&rotating_id).unwrap();
+    let active_successors: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM aw.api_tokens
+         WHERE workspace_id = $1 AND previous_token_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(workspace_uuid)
+    .bind(rotating_uuid)
+    .fetch_one(&runtime)
+    .await
+    .unwrap();
+    assert_eq!(active_successors, 1);
+    let predecessor_active: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL FROM aw.api_tokens
+         WHERE workspace_id = $1 AND api_token_id = $2",
+    )
+    .bind(workspace_uuid)
+    .bind(rotating_uuid)
+    .fetch_one(&runtime)
+    .await
+    .unwrap();
+    assert!(!predecessor_active);
+    runtime.close().await;
 
     let protected = hub.get(&format!("/v1/workspaces/{workspace_a}"));
     let revoke = hub.post(&format!(

@@ -97,6 +97,14 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
         credential_id: [u8; 16],
     ) -> impl Future<Output = Result<CredentialRow, IdentityError>> + Send;
 
+    /// Atomically revoke the named active credential and insert its replacement.
+    fn rotate_credential(
+        &self,
+        workspace_id: [u8; 16],
+        actor_principal: [u8; 16],
+        credential_id: [u8; 16],
+    ) -> impl Future<Output = Result<IssuedCredential, IdentityError>> + Send;
+
     fn create_project(
         &self,
         workspace_id: [u8; 16],
