@@ -4,19 +4,21 @@ use aw_application::{
     access::{self, Decision},
     operation::OperationKind,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CreateTask, HoldTask, ListConflicts, ListReady,
-        Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
-        ReadResult, ReadTask, ReleaseLock, ReplaceDependencies, ResumeTask, ReviewPolicy,
-        StartTask, TaskFailure, TaskOutcome, TaskStore,
+        AssignTask, CapabilityReport, ClaimTask, CreateTask, EventPoll, EventSnapshot, HoldTask,
+        ListConflicts, ListReady, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
+        ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
+        RenewLease, ReplaceDependencies, ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask,
+        TaskFailure, TaskOutcome, TaskStore,
     },
 };
 use aw_domain::{
     graph,
     identity::{Action, CredentialClass, PrincipalKind},
     resource::OVERRIDE_SECONDS,
-    task::{self, LEASE_SECONDS},
+    task::{self, LEASE_SECONDS, RenewIdle},
     workspace::Role,
 };
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -680,6 +682,7 @@ struct LiveLease {
     generation: i64,
     revision: i64,
     state: String,
+    issued_at: OffsetDateTime,
     expires_at: OffsetDateTime,
     owner_id: Uuid,
     session_id: Option<Uuid>,
@@ -701,13 +704,14 @@ async fn live_lease(
         i64,
         String,
         OffsetDateTime,
+        OffsetDateTime,
         Uuid,
         Option<Uuid>,
         Option<Uuid>,
         Option<Uuid>,
         Option<Uuid>,
     )> = sqlx::query_as(
-        "SELECT l.lease_id, l.attempt_id, l.generation, l.revision, l.state, l.expires_at,
+        "SELECT l.lease_id, l.attempt_id, l.generation, l.revision, l.state, l.issued_at, l.expires_at,
                 a.owner_principal_id, a.session_id, a.api_token_id, a.user_id, a.web_session_id
          FROM aw.task_leases l
          JOIN aw.task_attempts a ON a.workspace_id = l.workspace_id AND a.attempt_id = l.attempt_id
@@ -725,12 +729,13 @@ async fn live_lease(
         generation: row.2,
         revision: row.3,
         state: row.4,
-        expires_at: row.5,
-        owner_id: row.6,
-        session_id: row.7,
-        token_id: row.8,
-        user_id: row.9,
-        web_session_id: row.10,
+        issued_at: row.5,
+        expires_at: row.6,
+        owner_id: row.7,
+        session_id: row.8,
+        token_id: row.9,
+        user_id: row.10,
+        web_session_id: row.11,
     }))
 }
 
@@ -972,21 +977,37 @@ fn failure_body(failure: TaskFailure) -> Value {
     })
 }
 
-async fn expire_if_due(
+struct ClosedAttempt {
+    recovery_id: Uuid,
+    lease_id: Uuid,
+    lease_revision: i64,
+}
+
+type FactRow = (&'static str, &'static str, Uuid, i64, &'static str);
+
+#[allow(clippy::too_many_arguments)]
+async fn close_lease(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
     task_id: Uuid,
     at: OffsetDateTime,
-) -> Result<Option<Vec<(&'static str, &'static str, Uuid, i64, &'static str)>>, TaskFailure> {
+    lease_state: &str,
+    end_reason: &str,
+    cause: &str,
+) -> Result<Option<ClosedAttempt>, TaskFailure> {
     let Some(lease) = live_lease(tx, workspace_id, task_id).await? else {
         return Ok(None);
     };
-    if lease.expires_at > at {
-        return Ok(None);
-    }
     sqlx::query(
-        "UPDATE aw.task_leases SET state = 'expired', ended_at = $3, end_reason = 'deadline'
-         WHERE workspace_id = $1 AND lease_id = $2 AND ended_at IS NULL",
+        "UPDATE aw.resource_locks AS held
+         SET released_at = $3
+         WHERE held.workspace_id = $1 AND held.lease_id = $2 AND held.released_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM aw.resource_quarantines quarantine
+             WHERE quarantine.workspace_id = held.workspace_id
+               AND quarantine.resource_claim_id = held.resource_claim_id
+               AND quarantine.released_at IS NULL
+           )",
     )
     .bind(workspace_id)
     .bind(lease.lease_id)
@@ -995,35 +1016,199 @@ async fn expire_if_due(
     .await
     .map_err(unavailable)?;
     sqlx::query(
-        "UPDATE aw.task_attempts SET ended_at = $3, end_reason = 'deadline'
+        "UPDATE aw.task_leases
+         SET state = $4, ended_at = $3, end_reason = $5
+         WHERE workspace_id = $1 AND lease_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(lease.lease_id)
+    .bind(at)
+    .bind(lease_state)
+    .bind(end_reason)
+    .execute(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    sqlx::query(
+        "UPDATE aw.task_attempts SET ended_at = $3, end_reason = $4
          WHERE workspace_id = $1 AND attempt_id = $2 AND ended_at IS NULL",
     )
     .bind(workspace_id)
     .bind(lease.attempt_id)
     .bind(at)
+    .bind(end_reason)
     .execute(&mut **tx)
     .await
     .map_err(unavailable)?;
+    #[allow(clippy::type_complexity)]
+    let evidence: Option<(Option<Uuid>, Option<String>, Option<Uuid>, i64)> = sqlx::query_as(
+        "SELECT a.current_checkpoint_id, c.recovery_completeness, c.git_link_id,
+                (SELECT count(*) FROM aw.checkpoint_artifacts art
+                 WHERE c.checkpoint_id IS NOT NULL AND art.workspace_id = c.workspace_id
+                   AND art.checkpoint_id = c.checkpoint_id)
+         FROM aw.task_attempts a
+         LEFT JOIN aw.checkpoints c
+           ON c.workspace_id = a.workspace_id AND c.checkpoint_id = a.current_checkpoint_id
+         WHERE a.workspace_id = $1 AND a.attempt_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(lease.attempt_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let (checkpoint_id, completeness) = match evidence {
+        Some((Some(checkpoint_id), Some(recorded), git_link, artifacts)) => {
+            let verified = git_link.is_some() || artifacts > 0;
+            let completeness = if verified || recorded == "partial" {
+                "partial"
+            } else {
+                "unknown"
+            };
+            (Some(checkpoint_id), completeness)
+        }
+        _ => (None, "unknown"),
+    };
+    let recovery_id = Uuid::new_v4();
+    let missing = json!({
+        "items": ["artifact bytes were not verified", "git evidence is absent"]
+    });
+    sqlx::query(
+        "INSERT INTO aw.recovery_packages (
+            workspace_id, recovery_package_id, task_id, attempt_id, checkpoint_id, state,
+            completeness, observed_loss_cause, missing_evidence, revision, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,'blocked',$6,$7,$8,1,$9,$9)",
+    )
+    .bind(workspace_id)
+    .bind(recovery_id)
+    .bind(task_id)
+    .bind(lease.attempt_id)
+    .bind(checkpoint_id)
+    .bind(completeness)
+    .bind(cause)
+    .bind(&missing)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    for (kind, reason) in [
+        ("artifact_bytes", "artifact bytes were not verified"),
+        ("git", "git evidence is absent"),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.recovery_components (
+                workspace_id, recovery_package_id, component_id, component_kind, status, reason
+             ) VALUES ($1,$2,$3,$4,'unknown',$5)",
+        )
+        .bind(workspace_id)
+        .bind(recovery_id)
+        .bind(Uuid::new_v4())
+        .bind(kind)
+        .bind(reason)
+        .execute(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    }
+    sqlx::query(
+        "INSERT INTO aw.jobs (
+            workspace_id, job_id, job_kind, dedup_key, arguments, state, max_attempts, next_run_at, created_at
+         ) VALUES ($1,$2,'task_recovery',$3,$4,'ready',5,$5,$5)",
+    )
+    .bind(workspace_id)
+    .bind(Uuid::new_v4())
+    .bind(lease.attempt_id.to_string())
+    .bind(json!({
+        "recovery_package_id": recovery_id.to_string(),
+        "task_id": task_id.to_string(),
+        "attempt_id": lease.attempt_id.to_string()
+    }))
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(Some(ClosedAttempt {
+        recovery_id,
+        lease_id: lease.lease_id,
+        lease_revision: lease.revision,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_loss(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    at: OffsetDateTime,
+    lease_state: &'static str,
+    end_reason: &str,
+    cause: &str,
+    lease_event: &'static str,
+) -> Result<Option<Vec<FactRow>>, TaskFailure> {
+    let Some(closed) = close_lease(
+        tx,
+        workspace_id,
+        task_id,
+        at,
+        lease_state,
+        end_reason,
+        cause,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     let revision: i64 = sqlx::query_scalar(
-        "UPDATE aw.tasks SET state = 'worker_lost', revision = revision + 1, updated_at = $3
+        "UPDATE aw.tasks
+         SET state = 'worker_lost', revision = revision + 1, updated_at = $3, current_recovery_id = $4
          WHERE workspace_id = $1 AND task_id = $2 RETURNING revision",
     )
     .bind(workspace_id)
     .bind(task_id)
     .bind(at)
+    .bind(closed.recovery_id)
     .fetch_one(&mut **tx)
     .await
     .map_err(unavailable)?;
     Ok(Some(vec![
         (
-            "lease.expired",
+            lease_event,
             "lease",
-            lease.lease_id,
-            lease.revision,
+            closed.lease_id,
+            closed.lease_revision,
             "updated",
         ),
         ("task.worker_lost", "task", task_id, revision, "updated"),
+        (
+            "recovery.changed",
+            "recovery",
+            closed.recovery_id,
+            1,
+            "created",
+        ),
     ]))
+}
+
+async fn expire_if_due(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<Option<Vec<FactRow>>, TaskFailure> {
+    let Some(lease) = live_lease(tx, workspace_id, task_id).await? else {
+        return Ok(None);
+    };
+    if lease.expires_at > at {
+        return Ok(None);
+    }
+    finish_loss(
+        tx,
+        workspace_id,
+        task_id,
+        at,
+        "expired",
+        "deadline",
+        "lease_expired",
+        "lease.expired",
+    )
+    .await
 }
 
 fn validate_policy(policy: &ReviewPolicy) -> Result<(), TaskFailure> {
@@ -1103,7 +1288,12 @@ impl TaskStore for TaskAdapter {
                 "tasks.update" => Some(Action::TasksUpdate),
                 "tasks.assign" => Some(Action::TasksAssign),
                 "tasks.claim" => Some(Action::TasksClaim),
+                "tasks.renew" => Some(Action::TasksRenew),
+                "tasks.checkpoint" => Some(Action::TasksCheckpoint),
+                "tasks.handoff" => Some(Action::TasksHandoff),
                 "tasks.result" => Some(Action::TasksResult),
+                "recovery.read" => Some(Action::RecoveryRead),
+                "events.read" => Some(Action::EventsRead),
                 "tasks.pause" => Some(Action::TasksPause),
                 "resources.read" => Some(Action::ResourcesRead),
                 "resources.declare" => Some(Action::ResourcesDeclare),
@@ -2013,6 +2203,30 @@ impl TaskStore for TaskAdapter {
     ) -> Result<TaskOutcome, TaskFailure> {
         override_conflict(&self.pool, command).await
     }
+
+    async fn renew_lease(&self, command: RenewLease) -> Result<TaskOutcome, TaskFailure> {
+        renew_lease(&self.pool, command).await
+    }
+
+    async fn save_checkpoint(&self, command: SaveCheckpoint) -> Result<TaskOutcome, TaskFailure> {
+        save_checkpoint(&self.pool, command).await
+    }
+
+    async fn release_lease(&self, command: ReleaseLease) -> Result<TaskOutcome, TaskFailure> {
+        release_lease(&self.pool, command).await
+    }
+
+    async fn get_recovery(&self, command: ReadRecovery) -> Result<TaskOutcome, TaskFailure> {
+        get_recovery(&self.pool, command).await
+    }
+
+    async fn event_snapshot(&self, command: EventSnapshot) -> Result<TaskOutcome, TaskFailure> {
+        event_snapshot(&self.pool, command).await
+    }
+
+    async fn poll_events(&self, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
+        poll_events(&self.pool, command).await
+    }
 }
 
 async fn read_task_or_context(
@@ -2449,59 +2663,17 @@ async fn end_owned_lease(
     at: OffsetDateTime,
     reason: &str,
 ) -> Result<Option<Uuid>, TaskFailure> {
-    let Some(lease) = live_lease(tx, workspace_id, task_id).await? else {
-        return Ok(None);
-    };
-    sqlx::query(
-        "UPDATE aw.resource_locks SET released_at = $3
-         WHERE workspace_id = $1 AND lease_id = $2 AND released_at IS NULL",
+    Ok(close_lease(
+        tx,
+        workspace_id,
+        task_id,
+        at,
+        "released",
+        reason,
+        "released",
     )
-    .bind(workspace_id)
-    .bind(lease.lease_id)
-    .bind(at)
-    .execute(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    sqlx::query(
-        "UPDATE aw.task_leases
-         SET state = 'released', ended_at = $3, end_reason = $4
-         WHERE workspace_id = $1 AND lease_id = $2 AND ended_at IS NULL",
-    )
-    .bind(workspace_id)
-    .bind(lease.lease_id)
-    .bind(at)
-    .bind(reason)
-    .execute(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    sqlx::query(
-        "UPDATE aw.task_attempts SET ended_at = $3, end_reason = $4
-         WHERE workspace_id = $1 AND attempt_id = $2 AND ended_at IS NULL",
-    )
-    .bind(workspace_id)
-    .bind(lease.attempt_id)
-    .bind(at)
-    .bind(reason)
-    .execute(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    let recovery_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO aw.recovery_packages (
-            workspace_id, recovery_package_id, task_id, attempt_id, state, completeness,
-            observed_loss_cause, missing_evidence, revision, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,'blocked','unknown',$5,'{\"work_state\":\"unknown\"}'::jsonb,1,$6,$6)",
-    )
-    .bind(workspace_id)
-    .bind(recovery_id)
-    .bind(task_id)
-    .bind(lease.attempt_id)
-    .bind(reason)
-    .bind(at)
-    .execute(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    Ok(Some(recovery_id))
+    .await?
+    .map(|closed| closed.recovery_id))
 }
 
 async fn replace_dependencies(
@@ -3537,7 +3709,7 @@ async fn release_lock(pool: &PgPool, command: ReleaseLock) -> Result<TaskOutcome
                 c.revision AS claim_revision, c.repository_id AS repository_id,
                 c.worktree_id AS worktree_id, c.canonical_branch AS branch,
                 c.resource_kind AS kind, c.selector AS selector, c.access_mode AS access_mode,
-                ls.state AS lease_state, ls.expires_at AS lease_expires, ls.ended_at AS lease_ended,
+                ls.state AS lease_state, ls.issued_at AS lease_issued, ls.expires_at AS lease_expires, ls.ended_at AS lease_ended,
                 ls.generation AS generation, ls.attempt_id AS attempt_id,
                 a.owner_principal_id AS owner_id, a.session_id AS session_id,
                 a.api_token_id AS token_id, a.user_id AS user_id, a.web_session_id AS web_session_id
@@ -3571,6 +3743,7 @@ async fn release_lock(pool: &PgPool, command: ReleaseLock) -> Result<TaskOutcome
     let selector: String = row.try_get("selector").map_err(unavailable)?;
     let access_mode: String = row.try_get("access_mode").map_err(unavailable)?;
     let lease_state: String = row.try_get("lease_state").map_err(unavailable)?;
+    let lease_issued: OffsetDateTime = row.try_get("lease_issued").map_err(unavailable)?;
     let lease_expires: OffsetDateTime = row.try_get("lease_expires").map_err(unavailable)?;
     let lease_ended: Option<OffsetDateTime> = row.try_get("lease_ended").map_err(unavailable)?;
     let generation: i64 = row.try_get("generation").map_err(unavailable)?;
@@ -3626,6 +3799,7 @@ async fn release_lock(pool: &PgPool, command: ReleaseLock) -> Result<TaskOutcome
         generation,
         revision: 1,
         state: lease_state.clone(),
+        issued_at: lease_issued,
         expires_at: lease_expires,
         owner_id,
         session_id,
@@ -3883,4 +4057,1192 @@ async fn override_conflict(
         at,
     )
     .await
+}
+
+fn epoch_us(value: OffsetDateTime) -> Result<i128, TaskFailure> {
+    value
+        .unix_timestamp_nanos()
+        .checked_div(1_000)
+        .ok_or(TaskFailure::Unavailable)
+}
+
+fn from_epoch_us(micros: i128) -> Result<OffsetDateTime, TaskFailure> {
+    let nanos = micros.checked_mul(1_000).ok_or(TaskFailure::Unavailable)?;
+    OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| TaskFailure::Unavailable)
+}
+
+fn owned_by(
+    lease: &LiveLease,
+    attempt_id: [u8; 16],
+    lease_id: [u8; 16],
+    generation: i64,
+    access: &Access,
+) -> bool {
+    lease.attempt_id.as_bytes() == &attempt_id
+        && lease.lease_id.as_bytes() == &lease_id
+        && lease.generation == generation
+        && binding_matches(access, lease)
+}
+
+fn loss_cause(stored: &str) -> &'static str {
+    match stored {
+        "lease_expired" | "deadline" => "lease_expired",
+        "revoked" => "revoked",
+        "released" | "release_for_recovery" => "released",
+        "quota" => "quota",
+        "confirmed_stop" => "confirmed_stop",
+        _ => "unknown",
+    }
+}
+
+fn bounded_completeness(stored: &str) -> &'static str {
+    match stored {
+        "partial" => "partial",
+        "unknown" => "unknown",
+        _ => "partial",
+    }
+}
+
+async fn hold_ceiling(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    lease_id: Uuid,
+) -> Result<Option<OffsetDateTime>, TaskFailure> {
+    sqlx::query_scalar(
+        "SELECT renew_until FROM aw.task_holds
+         WHERE workspace_id = $1 AND task_id = $2 AND cleared_at IS NULL AND retained_lease_id = $3",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .bind(lease_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)
+}
+
+async fn lease_body(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    lease: &LiveLease,
+    expires_at: OffsetDateTime,
+    revision: i64,
+) -> Result<Value, TaskFailure> {
+    let owner = actor_value(tx, workspace_id, lease.owner_id, lease.session_id).await?;
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(lease.owner_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(json!({
+        "lease_id": lease.lease_id.to_string(),
+        "attempt_id": lease.attempt_id.to_string(),
+        "task_id": task_id.to_string(),
+        "agent_id": kind.as_deref().filter(|kind| *kind == "agent").map(|_| lease.owner_id.to_string()),
+        "session_id": lease.session_id.map(|id| id.to_string()),
+        "generation": lease.generation.to_string(),
+        "revision": revision.to_string(),
+        "status": "active",
+        "expires_at": format_ts(expires_at),
+        "owner": owner,
+    }))
+}
+
+#[allow(clippy::type_complexity)]
+async fn recovery_body(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    recovery_id: Uuid,
+) -> Result<Value, TaskFailure> {
+    let row: Option<(
+        Uuid,
+        i64,
+        String,
+        String,
+        String,
+        Value,
+        OffsetDateTime,
+        Option<Uuid>,
+        Uuid,
+        Option<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT p.attempt_id, p.revision, p.state, p.completeness, p.observed_loss_cause,
+                p.missing_evidence, p.created_at, p.checkpoint_id, a.owner_principal_id, a.session_id
+         FROM aw.recovery_packages p
+         JOIN aw.task_attempts a ON a.workspace_id = p.workspace_id AND a.attempt_id = p.attempt_id
+         WHERE p.workspace_id = $1 AND p.task_id = $2 AND p.recovery_package_id = $3",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .bind(recovery_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let Some((
+        attempt_id,
+        revision,
+        state,
+        completeness,
+        cause,
+        missing,
+        created,
+        checkpoint,
+        owner,
+        _session,
+    )) = row
+    else {
+        return Err(TaskFailure::NotFound);
+    };
+    let owner_body = actor_value(tx, workspace_id, owner, None).await?;
+    let kind = owner_body.get("kind").and_then(Value::as_str);
+    let gaps = missing
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|item| !item.contains('/') && !item.contains('\\'))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "artifact bytes were not verified".to_owned(),
+                "git evidence is absent".to_owned(),
+            ]
+        });
+    let components: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT component_kind, status, reason
+         FROM aw.recovery_components
+         WHERE workspace_id = $1 AND recovery_package_id = $2
+         ORDER BY component_kind",
+    )
+    .bind(workspace_id)
+    .bind(recovery_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let components = components
+        .into_iter()
+        .map(|(kind, status, reason)| {
+            let status = match status.as_str() {
+                "reported" | "missing" | "unavailable" | "unknown" => status,
+                _ => "unknown".to_owned(),
+            };
+            let mut item = json!({"kind": kind, "status": status});
+            if let Some(reason) = reason
+                .filter(|value| !value.is_empty() && !value.contains('/') && !value.contains('\\'))
+            {
+                item["reason"] = json!(reason);
+            }
+            item
+        })
+        .collect::<Vec<_>>();
+    let mut body = json!({
+        "recovery_id": recovery_id.to_string(),
+        "task_id": task_id.to_string(),
+        "attempt_id": attempt_id.to_string(),
+        "revision": revision.to_string(),
+        "status": state,
+        "completeness": bounded_completeness(&completeness),
+        "cause": loss_cause(&cause),
+        "missing": gaps,
+        "created_at": format_ts(created),
+        "prior_owner": owner_body,
+        "components": components,
+    });
+    if kind == Some("agent") {
+        body["prior_agent_id"] = json!(owner.to_string());
+    } else {
+        body["prior_agent_id"] = Value::Null;
+    }
+    if let Some(checkpoint) = checkpoint {
+        body["checkpoint_id"] = json!(checkpoint.to_string());
+    }
+    Ok(body)
+}
+
+fn cursor_mac(
+    key: &[u8; 32],
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    epoch: i64,
+    position: i64,
+    task_id: Uuid,
+) -> Result<[u8; 32], TaskFailure> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| TaskFailure::Unavailable)?;
+    mac.update(b"aw/event-cursor/v1\0");
+    mac.update(workspace_id.as_bytes());
+    mac.update(principal_id.as_bytes());
+    mac.update(&epoch.to_le_bytes());
+    mac.update(&position.to_le_bytes());
+    mac.update(b"task");
+    mac.update(task_id.as_bytes());
+    Ok(mac.finalize().into_bytes().into())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn hex_decode<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = hex_nibble(bytes[index * 2])?;
+        let low = hex_nibble(bytes[index * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(out)
+}
+
+fn encode_cursor(
+    key: &[u8; 32],
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    epoch: i64,
+    position: i64,
+    task_id: Uuid,
+) -> Result<String, TaskFailure> {
+    let mac = cursor_mac(key, workspace_id, principal_id, epoch, position, task_id)?;
+    Ok(format!(
+        "ev1.{epoch}.{position}.{}.{}",
+        hex_encode(task_id.as_bytes()),
+        hex_encode(&mac)
+    ))
+}
+
+fn decode_cursor(
+    key: &[u8; 32],
+    workspace_id: Uuid,
+    principal_id: Uuid,
+    task_id: Uuid,
+    token: &str,
+) -> Result<(i64, i64), TaskFailure> {
+    let mut parts = token.split('.');
+    let (Some("ev1"), Some(epoch), Some(position), Some(task_hex), Some(mac_hex), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(TaskFailure::Cursor);
+    };
+    let epoch: i64 = epoch.parse().map_err(|_| TaskFailure::Cursor)?;
+    let position: i64 = position.parse().map_err(|_| TaskFailure::Cursor)?;
+    if epoch < 0 || position < 0 {
+        return Err(TaskFailure::Cursor);
+    }
+    let task_bytes: [u8; 16] = hex_decode(task_hex).ok_or(TaskFailure::Cursor)?;
+    let presented: [u8; 32] = hex_decode(mac_hex).ok_or(TaskFailure::Cursor)?;
+    if task_bytes != *task_id.as_bytes() {
+        return Err(TaskFailure::Cursor);
+    }
+    let expected = cursor_mac(key, workspace_id, principal_id, epoch, position, task_id)?;
+    if !bool::from(expected.ct_eq(&presented)) {
+        return Err(TaskFailure::Cursor);
+    }
+    Ok((epoch, position))
+}
+
+async fn clock_marks(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+) -> Result<(i64, i64), TaskFailure> {
+    sqlx::query_as(
+        "SELECT high_water, retained_through FROM aw.workspace_clocks WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)
+}
+
+async fn renew_lease(pool: &PgPool, command: RenewLease) -> Result<TaskOutcome, TaskFailure> {
+    if command.expected_lease_revision < 1 || command.lease_id != command.ownership.lease_id {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let operation_id = uuid_of(command.operation_id);
+    let canonical = json!({
+        "attempt_id": uuid_of(command.ownership.attempt_id).to_string(),
+        "expected_lease_revision": command.expected_lease_revision,
+        "generation": command.ownership.generation,
+        "lease_id": uuid_of(command.lease_id).to_string(),
+        "task_id": task_id.to_string(),
+    });
+    let digest = fingerprint(OperationKind::RenewLease.as_str(), &canonical)?;
+    let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::TasksRenew,
+            at,
+        )
+        .await?,
+    )?;
+    let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::RenewLease,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body: failure_body(failure),
+                target_type: "task",
+                succeeded: false,
+                action: "tasks.renew",
+                version: record.revision,
+                session_id: None,
+                facts,
+            },
+            at,
+        )
+    };
+    if let Some(facts) = expire_if_due(&mut tx, workspace_id, task_id, at).await? {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            facts,
+        )
+        .await;
+    }
+    let Some(lease) = live_lease(&mut tx, workspace_id, task_id).await? else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    };
+    if !owned_by(
+        &lease,
+        command.ownership.attempt_id,
+        command.ownership.lease_id,
+        command.ownership.generation,
+        &access,
+    ) {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    }
+    if lease.revision != command.expected_lease_revision {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
+            Vec::new(),
+        )
+        .await;
+    }
+    let ceiling = hold_ceiling(&mut tx, workspace_id, task_id, lease.lease_id).await?;
+    let decision = task::renew_idle(
+        epoch_us(at)?,
+        epoch_us(lease.issued_at)?,
+        epoch_us(lease.expires_at)?,
+        ceiling.map(epoch_us).transpose()?,
+    );
+    let next = match decision {
+        RenewIdle::Advance(micros) => from_epoch_us(micros)?,
+        RenewIdle::Expired => {
+            let facts = finish_loss(
+                &mut tx,
+                workspace_id,
+                task_id,
+                at,
+                "expired",
+                "absolute_fence",
+                "lease_expired",
+                "lease.expired",
+            )
+            .await?
+            .unwrap_or_default();
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+                facts,
+            )
+            .await;
+        }
+        RenewIdle::FenceBlocks => {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::InvalidTransition),
+                Vec::new(),
+            )
+            .await;
+        }
+    };
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE aw.task_leases SET expires_at = $3, revision = revision + 1
+         WHERE workspace_id = $1 AND lease_id = $2 AND ended_at IS NULL AND revision = $4
+         RETURNING revision",
+    )
+    .bind(workspace_id)
+    .bind(lease.lease_id)
+    .bind(next)
+    .bind(lease.revision)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(TaskFailure::Conflict(
+        aw_application::task::TaskConflict::Revision,
+    ))?;
+    sqlx::query(
+        "UPDATE aw.resource_locks SET expires_at = $3
+         WHERE workspace_id = $1 AND lease_id = $2 AND released_at IS NULL AND expires_at < $3",
+    )
+    .bind(workspace_id)
+    .bind(lease.lease_id)
+    .bind(next)
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let body = lease_body(&mut tx, workspace_id, task_id, &lease, next, revision).await?;
+    commit_effect(
+        tx,
+        &access,
+        workspace_id,
+        operation_id,
+        Effect {
+            kind: OperationKind::RenewLease,
+            fingerprint: &digest,
+            target_id: task_id,
+            project_id: record.project_id,
+            status: 200,
+            body,
+            target_type: "task",
+            succeeded: true,
+            action: "tasks.renew",
+            version: record.revision,
+            session_id: lease.session_id,
+            facts: vec![(
+                "lease.renewed",
+                "lease",
+                lease.lease_id,
+                revision,
+                "updated",
+            )],
+        },
+        at,
+    )
+    .await
+}
+
+fn checkpoint_text(
+    items: &[String],
+    current: &str,
+    blocker: Option<&str>,
+) -> Result<(), TaskFailure> {
+    if items.len() > 60 || current.chars().count() > 16_000 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    task::body_text(current).map_err(|_| TaskFailure::InvalidRequest)?;
+    for item in items {
+        task::body_text(item).map_err(|_| TaskFailure::InvalidRequest)?;
+    }
+    if let Some(blocker) = blocker {
+        reason_text(blocker)?;
+    }
+    Ok(())
+}
+
+async fn save_checkpoint(
+    pool: &PgPool,
+    command: SaveCheckpoint,
+) -> Result<TaskOutcome, TaskFailure> {
+    if command.expected_revision < 1
+        || !matches!(
+            command.dirty_state.as_str(),
+            "clean" | "portable" | "unavailable" | "unknown"
+        )
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    if command.completed.len() > 30 || command.remaining.len() > 30 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let mut lines = command.completed.clone();
+    lines.extend(command.remaining.iter().cloned());
+    checkpoint_text(&lines, &command.current, command.blocker.as_deref())?;
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let operation_id = uuid_of(command.operation_id);
+    let canonical = json!({
+        "attempt_id": uuid_of(command.ownership.attempt_id).to_string(),
+        "blocker": command.blocker,
+        "completed": command.completed,
+        "current": command.current,
+        "dirty_state": command.dirty_state,
+        "evidence_refs": command.evidence_refs,
+        "expected_revision": command.expected_revision,
+        "generation": command.ownership.generation,
+        "lease_id": uuid_of(command.ownership.lease_id).to_string(),
+        "remaining": command.remaining,
+        "task_id": task_id.to_string(),
+    });
+    let digest = fingerprint(OperationKind::SaveCheckpoint.as_str(), &canonical)?;
+    let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::TasksCheckpoint,
+            at,
+        )
+        .await?,
+    )?;
+    let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::SaveCheckpoint,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body: failure_body(failure),
+                target_type: "task",
+                succeeded: false,
+                action: "tasks.checkpoint",
+                version: record.revision,
+                session_id: None,
+                facts,
+            },
+            at,
+        )
+    };
+    if let Some(facts) = expire_if_due(&mut tx, workspace_id, task_id, at).await? {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            facts,
+        )
+        .await;
+    }
+    let Some(lease) = live_lease(&mut tx, workspace_id, task_id).await? else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    };
+    if !owned_by(
+        &lease,
+        command.ownership.attempt_id,
+        command.ownership.lease_id,
+        command.ownership.generation,
+        &access,
+    ) {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    }
+    if record.revision != command.expected_revision {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
+            Vec::new(),
+        )
+        .await;
+    }
+    if command.evidence_refs {
+        return reject(
+            tx,
+            TaskFailure::Unprocessable("invalid_reference"),
+            Vec::new(),
+        )
+        .await;
+    }
+    let completeness = if matches!(command.dirty_state.as_str(), "unavailable" | "portable") {
+        "partial"
+    } else {
+        "unknown"
+    };
+    let progress = json!({
+        "blocker": command.blocker,
+        "completed": command.completed,
+        "current": command.current,
+        "dirty_state": command.dirty_state,
+        "artifact_bytes": "absent",
+        "git": "absent",
+        "remaining": command.remaining,
+    });
+    if serde_json::to_vec(&progress)
+        .map_err(|_| TaskFailure::Unavailable)?
+        .len()
+        > 256 * 1024
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let version: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(version), 0) + 1 FROM aw.checkpoints
+         WHERE workspace_id = $1 AND attempt_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(lease.attempt_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let checkpoint_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.checkpoints (
+            workspace_id, checkpoint_id, task_id, attempt_id, generation, version,
+            author_principal_id, progress, recovery_completeness, created_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    )
+    .bind(workspace_id)
+    .bind(checkpoint_id)
+    .bind(task_id)
+    .bind(lease.attempt_id)
+    .bind(lease.generation)
+    .bind(version)
+    .bind(access.principal_id)
+    .bind(&progress)
+    .bind(completeness)
+    .bind(at)
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    sqlx::query(
+        "UPDATE aw.task_attempts SET current_checkpoint_id = $3
+         WHERE workspace_id = $1 AND attempt_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(lease.attempt_id)
+    .bind(checkpoint_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let task_revision = save_revision(&mut tx, workspace_id, task_id, at, None, None).await?;
+    let author = actor_value(&mut tx, workspace_id, access.principal_id, lease.session_id).await?;
+    let mut body = json!({
+        "checkpoint_id": checkpoint_id.to_string(),
+        "task_id": task_id.to_string(),
+        "attempt_id": lease.attempt_id.to_string(),
+        "generation": lease.generation.to_string(),
+        "revision": version.to_string(),
+        "author": author,
+        "created_at": format_ts(at),
+        "completeness": completeness,
+        "completed": command.completed,
+        "current": command.current,
+        "remaining": command.remaining,
+        "dirty_state": command.dirty_state,
+    });
+    if let Some(blocker) = &command.blocker {
+        body["blocker"] = json!(blocker);
+    }
+    commit_effect(
+        tx,
+        &access,
+        workspace_id,
+        operation_id,
+        Effect {
+            kind: OperationKind::SaveCheckpoint,
+            fingerprint: &digest,
+            target_id: task_id,
+            project_id: record.project_id,
+            status: 201,
+            body,
+            target_type: "task",
+            succeeded: true,
+            action: "tasks.checkpoint",
+            version: task_revision,
+            session_id: lease.session_id,
+            facts: vec![
+                (
+                    "checkpoint.saved",
+                    "checkpoint",
+                    checkpoint_id,
+                    version,
+                    "created",
+                ),
+                ("task.changed", "task", task_id, task_revision, "updated"),
+            ],
+        },
+        at,
+    )
+    .await
+}
+
+async fn release_lease(pool: &PgPool, command: ReleaseLease) -> Result<TaskOutcome, TaskFailure> {
+    reason_text(&command.reason)?;
+    if command.expected_revision < 1 || command.lease_id != command.ownership.lease_id {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let operation_id = uuid_of(command.operation_id);
+    let checkpoint_id = command.checkpoint_id.map(uuid_of);
+    let canonical = json!({
+        "attempt_id": uuid_of(command.ownership.attempt_id).to_string(),
+        "checkpoint_id": checkpoint_id.map(|id| id.to_string()),
+        "expected_revision": command.expected_revision,
+        "generation": command.ownership.generation,
+        "lease_id": uuid_of(command.lease_id).to_string(),
+        "reason": command.reason,
+        "task_id": task_id.to_string(),
+    });
+    let digest = fingerprint(OperationKind::ReleaseLease.as_str(), &canonical)?;
+    let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::TasksHandoff,
+            at,
+        )
+        .await?,
+    )?;
+    let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::ReleaseLease,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body: failure_body(failure),
+                target_type: "task",
+                succeeded: false,
+                action: "tasks.handoff",
+                version: record.revision,
+                session_id: None,
+                facts,
+            },
+            at,
+        )
+    };
+    if let Some(facts) = expire_if_due(&mut tx, workspace_id, task_id, at).await? {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            facts,
+        )
+        .await;
+    }
+    let Some(lease) = live_lease(&mut tx, workspace_id, task_id).await? else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    };
+    if !owned_by(
+        &lease,
+        command.ownership.attempt_id,
+        command.ownership.lease_id,
+        command.ownership.generation,
+        &access,
+    ) {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    }
+    if record.revision != command.expected_revision {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
+            Vec::new(),
+        )
+        .await;
+    }
+    if let Some(checkpoint_id) = checkpoint_id {
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT current_checkpoint_id FROM aw.task_attempts
+             WHERE workspace_id = $1 AND attempt_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(lease.attempt_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if current != Some(checkpoint_id) {
+            return reject(
+                tx,
+                TaskFailure::Unprocessable("invalid_reference"),
+                Vec::new(),
+            )
+            .await;
+        }
+    }
+    let Some(closed) = close_lease(
+        &mut tx,
+        workspace_id,
+        task_id,
+        at,
+        "released",
+        &command.reason,
+        "released",
+    )
+    .await?
+    else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    };
+    let revision = save_revision(
+        &mut tx,
+        workspace_id,
+        task_id,
+        at,
+        Some("worker_lost"),
+        Some(closed.recovery_id),
+    )
+    .await?;
+    let record = load_task(&mut tx, workspace_id, task_id, false)
+        .await?
+        .ok_or(TaskFailure::Unavailable)?;
+    let body = json!({
+        "task": task_document(&mut tx, workspace_id, task_id, &record).await?,
+        "recovery": recovery_body(&mut tx, workspace_id, task_id, closed.recovery_id).await?,
+    });
+    commit_effect(
+        tx,
+        &access,
+        workspace_id,
+        operation_id,
+        Effect {
+            kind: OperationKind::ReleaseLease,
+            fingerprint: &digest,
+            target_id: task_id,
+            project_id: record.project_id,
+            status: 200,
+            body,
+            target_type: "task",
+            succeeded: true,
+            action: "tasks.handoff",
+            version: revision,
+            session_id: lease.session_id,
+            facts: vec![
+                (
+                    "lease.released",
+                    "lease",
+                    closed.lease_id,
+                    closed.lease_revision,
+                    "updated",
+                ),
+                ("task.worker_lost", "task", task_id, revision, "updated"),
+                (
+                    "recovery.changed",
+                    "recovery",
+                    closed.recovery_id,
+                    1,
+                    "created",
+                ),
+            ],
+        },
+        at,
+    )
+    .await
+}
+
+async fn get_recovery(pool: &PgPool, command: ReadRecovery) -> Result<TaskOutcome, TaskFailure> {
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let recovery_id = uuid_of(command.recovery_id);
+    let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, false).await?;
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::RecoveryRead,
+            at,
+        )
+        .await?,
+    )?;
+    let body = recovery_body(&mut tx, workspace_id, task_id, recovery_id).await?;
+    let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(TaskOutcome {
+        status: 200,
+        body_json,
+        replay: false,
+    })
+}
+
+async fn event_snapshot(pool: &PgPool, command: EventSnapshot) -> Result<TaskOutcome, TaskFailure> {
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let (mut tx, access, at, epoch) = begin(pool, &command.proof, workspace_id, false).await?;
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::EventsRead,
+            at,
+        )
+        .await?,
+    )?;
+    let (high_water, _) = clock_marks(&mut tx, workspace_id).await?;
+    let task_body = task_document(&mut tx, workspace_id, task_id, &record).await?;
+    let cursor = encode_cursor(
+        &command.cursor_key,
+        workspace_id,
+        access.principal_id,
+        epoch,
+        high_water,
+        task_id,
+    )?;
+    let body = json!({
+        "snapshot_id": Uuid::new_v4().to_string(),
+        "projection": {"kind": "task", "task_id": task_id.to_string()},
+        "as_of": format_ts(at),
+        "items": [{
+            "ref": {
+                "kind": "task",
+                "id": task_id.to_string(),
+                "project_id": record.project_id.to_string(),
+                "revision": record.revision.to_string()
+            },
+            "scope": "visible",
+            "value": task_body
+        }],
+        "next_cursor": Value::Null,
+        "resume_cursor": cursor,
+    });
+    let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(TaskOutcome {
+        status: 200,
+        body_json,
+        replay: false,
+    })
+}
+
+#[allow(clippy::type_complexity)]
+async fn poll_events(pool: &PgPool, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
+    let cursor = match (&command.cursor, &command.last_event_id) {
+        (None, None) => return Err(TaskFailure::Precondition("precondition_required")),
+        (Some(cursor), Some(header)) if cursor != header => return Err(TaskFailure::Cursor),
+        (Some(cursor), _) | (_, Some(cursor)) => cursor,
+    };
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let (mut tx, access, at, epoch) = begin(pool, &command.proof, workspace_id, false).await?;
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::EventsRead,
+            at,
+        )
+        .await?,
+    )?;
+    let (cursor_epoch, position) = decode_cursor(
+        &command.cursor_key,
+        workspace_id,
+        access.principal_id,
+        task_id,
+        cursor,
+    )?;
+    if cursor_epoch != epoch {
+        return Err(TaskFailure::Conflict(
+            aw_application::task::TaskConflict::ScopeChanged,
+        ));
+    }
+    let (high_water, retained_through) = clock_marks(&mut tx, workspace_id).await?;
+    if position > high_water {
+        return Err(TaskFailure::Cursor);
+    }
+    if position < retained_through {
+        return Err(TaskFailure::Gone("cursor_expired"));
+    }
+    let rows: Vec<(
+        i64,
+        Uuid,
+        String,
+        String,
+        Uuid,
+        i64,
+        OffsetDateTime,
+        Value,
+        Option<Uuid>,
+        Option<Uuid>,
+        Uuid,
+        Option<Uuid>,
+        Option<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT e.event_position, e.event_id, e.event_type, e.aggregate_type, e.aggregate_id,
+                e.aggregate_version, e.occurred_at, e.payload, e.project_id, e.actor_principal_id,
+                e.correlation_id, e.operation_id, e.session_id
+         FROM aw.outbox_events e
+         WHERE e.workspace_id = $1 AND e.project_id = $2 AND e.event_position > $3
+           AND (
+             (e.aggregate_type = 'task' AND e.aggregate_id = $4)
+             OR (e.aggregate_type = 'lease' AND EXISTS (
+                 SELECT 1 FROM aw.task_leases l
+                 WHERE l.workspace_id = e.workspace_id AND l.lease_id = e.aggregate_id AND l.task_id = $4))
+             OR (e.aggregate_type = 'checkpoint' AND EXISTS (
+                 SELECT 1 FROM aw.checkpoints c
+                 WHERE c.workspace_id = e.workspace_id AND c.checkpoint_id = e.aggregate_id AND c.task_id = $4))
+             OR (e.aggregate_type = 'recovery' AND EXISTS (
+                 SELECT 1 FROM aw.recovery_packages r
+                 WHERE r.workspace_id = e.workspace_id AND r.recovery_package_id = e.aggregate_id
+                   AND r.task_id = $4))
+           )
+         ORDER BY e.event_position
+         LIMIT 50",
+    )
+    .bind(workspace_id)
+    .bind(record.project_id)
+    .bind(position)
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let truncated = rows.len() == 50;
+    let mut events = Vec::with_capacity(rows.len());
+    let mut last_position = position;
+    for row in rows {
+        let change = row
+            .7
+            .get("change")
+            .and_then(Value::as_str)
+            .filter(|change| matches!(*change, "created" | "updated" | "removed" | "invalidated"))
+            .ok_or(TaskFailure::Unavailable)?;
+        let mut event = json!({
+            "event_id": row.1.to_string(),
+            "schema_version": "1.0",
+            "type": row.2,
+            "workspace_id": workspace_id.to_string(),
+            "occurred_at": format_ts(row.6),
+            "aggregate": {
+                "kind": row.3,
+                "id": row.4.to_string(),
+                "revision": row.5.to_string()
+            },
+            "payload": {"change": change},
+            "correlation_id": row.10.to_string(),
+        });
+        if let Some(project_id) = row.8 {
+            event["project_id"] = json!(project_id.to_string());
+        }
+        if let Some(actor_id) = row.9 {
+            event["actor"] = actor_value(&mut tx, workspace_id, actor_id, row.12).await?;
+        }
+        if let Some(operation_id) = row.11 {
+            event["operation_id"] = json!(operation_id.to_string());
+        }
+        events.push(event);
+        last_position = row.0;
+    }
+    let resume_at = if truncated { last_position } else { high_water };
+    let resume_cursor = encode_cursor(
+        &command.cursor_key,
+        workspace_id,
+        access.principal_id,
+        epoch,
+        resume_at,
+        task_id,
+    )?;
+    let body = json!({
+        "delivery": "bounded_poll",
+        "live": false,
+        "events": events,
+        "resume_cursor": resume_cursor,
+    });
+    let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(TaskOutcome {
+        status: 200,
+        body_json,
+        replay: false,
+    })
 }

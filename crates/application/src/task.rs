@@ -138,6 +138,7 @@ impl TaskFailure {
             Self::VersionUnsupported => "The requested contract version is unavailable.",
             Self::Conflict(conflict) => conflict.message(),
             Self::Gone("idempotency_expired") => "The stored operation result has expired.",
+            Self::Gone("cursor_expired") => "The event cursor is outside the retained prefix.",
             Self::Gone(_) => "The requested resource is no longer available.",
             Self::Precondition("precondition_required") => {
                 "The request is missing a required precondition."
@@ -335,6 +336,66 @@ pub struct ReadOperation {
     pub operation_id: [u8; 16],
 }
 
+pub struct RenewLease {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub lease_id: [u8; 16],
+    pub expected_lease_revision: i64,
+    pub ownership: Ownership,
+}
+
+pub struct SaveCheckpoint {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub completed: Vec<String>,
+    pub current: String,
+    pub remaining: Vec<String>,
+    pub dirty_state: String,
+    pub blocker: Option<String>,
+    pub evidence_refs: bool,
+}
+
+pub struct ReleaseLease {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub lease_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub reason: String,
+    pub checkpoint_id: Option<[u8; 16]>,
+}
+
+pub struct ReadRecovery {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub recovery_id: [u8; 16],
+}
+
+pub struct EventSnapshot {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub cursor_key: [u8; 32],
+}
+
+pub struct EventPoll {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub cursor: Option<String>,
+    pub last_event_id: Option<String>,
+    pub cursor_key: [u8; 32],
+}
+
 pub trait TaskStore: Clone + Send + Sync + 'static {
     fn negotiate(
         &self,
@@ -424,5 +485,35 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn override_conflict(
         &self,
         command: OverrideConflict,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn renew_lease(
+        &self,
+        command: RenewLease,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn save_checkpoint(
+        &self,
+        command: SaveCheckpoint,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn release_lease(
+        &self,
+        command: ReleaseLease,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn get_recovery(
+        &self,
+        command: ReadRecovery,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn event_snapshot(
+        &self,
+        command: EventSnapshot,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn poll_events(
+        &self,
+        command: EventPoll,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

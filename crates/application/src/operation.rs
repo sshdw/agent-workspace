@@ -12,6 +12,9 @@ pub enum OperationKind {
     ResumeTask,
     ReleaseLock,
     OverrideConflict,
+    RenewLease,
+    SaveCheckpoint,
+    ReleaseLease,
 }
 
 impl OperationKind {
@@ -27,6 +30,9 @@ impl OperationKind {
             Self::ResumeTask => "resumeTaskScheduling",
             Self::ReleaseLock => "releaseTaskLock",
             Self::OverrideConflict => "overrideResourceConflict",
+            Self::RenewLease => "renewTaskLease",
+            Self::SaveCheckpoint => "saveTaskCheckpoint",
+            Self::ReleaseLease => "releaseTaskLease",
         }
     }
 }

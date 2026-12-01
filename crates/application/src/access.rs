@@ -73,7 +73,12 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::TasksUpdate
         | Action::TasksAssign
         | Action::TasksClaim
+        | Action::TasksRenew
+        | Action::TasksCheckpoint
+        | Action::TasksHandoff
         | Action::TasksResult
+        | Action::RecoveryRead
+        | Action::EventsRead
         | Action::ResourcesRead
         | Action::ResourcesDeclare
         | Action::OperationsRead => match actor.kind {

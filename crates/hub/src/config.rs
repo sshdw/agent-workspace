@@ -101,6 +101,17 @@ impl IdentitySettings {
         Ok(hex_lower(&mac.finalize().into_bytes()))
     }
 
+    /// Purpose-separated key for event cursors. It is not a CSRF proof.
+    pub fn event_cursor_key(&self) -> Result<[u8; 32], &'static str> {
+        let Self::Enabled(enabled) = self else {
+            return Err("identity is not configured");
+        };
+        let mut sha = Sha256::new();
+        sha.update(b"aw/event-cursor-key/v1\0");
+        sha.update(enabled.csrf_hmac_key);
+        Ok(sha.finalize().into())
+    }
+
     pub fn csrf_matches(&self, cookie_proof_hex: &str, session_id: Uuid, presented: &str) -> bool {
         let Ok(expected) = self.csrf_proof(cookie_proof_hex, session_id) else {
             return false;
