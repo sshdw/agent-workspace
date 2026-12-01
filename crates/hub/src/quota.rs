@@ -607,7 +607,7 @@ fn create_pool_command(
     })
 }
 
-fn report_command(
+pub(crate) fn report_command(
     workspace_id: Uuid,
     pool_id: Uuid,
     proof: aw_application::task::Proof,
@@ -662,7 +662,7 @@ fn report_command(
         availability: required_string(body, "availability")?,
         rate_limited: required_bool(body, "rate_limited")?,
         attributable_increment: optional_string(body, "attributable_increment")?,
-        model: nullable_string(body, "model")?,
+        model: optional_nullable_string(body, "model")?,
         overage_basis: optional_string(body, "overage_basis")?,
         source_observation_id: optional_string(body, "source_observation_id")?,
     })
@@ -788,6 +788,14 @@ fn nullable_string(value: &Value, key: &str) -> Result<Option<String>, TaskFailu
     }
 }
 
+fn optional_nullable_string(value: &Value, key: &str) -> Result<Option<String>, TaskFailure> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        _ => Err(TaskFailure::InvalidRequest),
+    }
+}
+
 fn nullable_i64(value: &Value, key: &str) -> Result<Option<i64>, TaskFailure> {
     match value.get(key) {
         Some(Value::Null) => Ok(None),
@@ -845,4 +853,49 @@ fn parse_uuid(value: &str) -> Result<Uuid, TaskFailure> {
         return Err(TaskFailure::InvalidRequest);
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aw_application::task::{Proof, ProofClass};
+
+    #[test]
+    fn shared_fixture_observation_parses() {
+        let pool = Uuid::nil();
+        let body = serde_json::json!({
+            "pool_id": pool.to_string(),
+            "metric": "tokens",
+            "unit": "tokens",
+            "window": {
+                "kind": "five_hour",
+                "semantics": "rolling",
+                "duration_seconds": 18000,
+                "reset_at": null
+            },
+            "observed_at": "2026-12-01T16:15:00.000000Z",
+            "source_kind": "official_api",
+            "source_ref": "aw.fixture.quota.nonproduction",
+            "confidence": "reported",
+            "used": null,
+            "limit": "100",
+            "remaining": "40",
+            "utilization": "60",
+            "availability": "available",
+            "rate_limited": false,
+            "source_observation_id": "shared-1",
+            "attributable_increment": "1"
+        });
+        let parsed = report_command(
+            pool,
+            pool,
+            Proof {
+                class: ProofClass::WebSession,
+                hex: "ab".repeat(32),
+            },
+            [0; 16],
+            &body,
+        );
+        assert!(parsed.is_ok());
+    }
 }

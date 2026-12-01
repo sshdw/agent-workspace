@@ -2743,3 +2743,54 @@ async fn other_agents(
     .await
     .map_err(map_db)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_fixture_report_passes_pre_database_checks() {
+        let window = WindowInput {
+            kind: "five_hour".to_owned(),
+            semantics: "rolling".to_owned(),
+            duration_seconds: Some(18_000),
+            reset_at: None,
+        };
+        let created = checked_window(&window, false).expect("pool window");
+        let reported = checked_window(&window, true).expect("observation window");
+        assert_eq!(created.kind, reported.kind);
+        assert_eq!(created.semantics, reported.semantics);
+        assert_eq!(created.duration, reported.duration);
+        let scope = encode_scope("shared", created.semantics, None, None);
+        assert_eq!(decode_scope(&scope).semantics, reported.semantics);
+        assert!(safe_label("aw.fixture.quota.nonproduction"));
+        assert_eq!(
+            quota::derive_confidence(
+                "official_api",
+                quota::NON_PRODUCTION_FIXTURE_SOURCE,
+                "reported"
+            ),
+            Some("verified")
+        );
+        let limit = quota::parse_amount("100").unwrap();
+        let remaining = quota::parse_amount("40").unwrap();
+        let utilization = quota::parse_amount("60").unwrap();
+        let attributable = quota::parse_amount("1").unwrap();
+        assert!(quota::amounts_match(&AmountSet {
+            used: None,
+            limit: Some(&limit),
+            remaining: Some(&remaining),
+            utilization: Some(&utilization),
+            overage: false,
+        }));
+        assert_eq!(
+            quota::derive_availability(true, false, false, true, Some(false), "available"),
+            Some("available")
+        );
+        let observed = parse_ts("2026-12-01T16:15:00.000000Z").expect("timestamp");
+        let fresh_until = fixture_deadline(true, Some(observed), None).expect("fresh_until");
+        assert!(fresh_until >= observed);
+        assert!(quota::bounded_text("shared-1", 200));
+        assert_eq!(attributable.canonical(), "1");
+    }
+}
