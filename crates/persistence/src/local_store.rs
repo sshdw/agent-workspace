@@ -6,10 +6,13 @@
 //! This store adds its own root confinement and does not import that module.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
+
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
 
 use aw_domain::artifact::{self, RejectedKey};
 use sha2::{Digest, Sha256};
@@ -306,6 +309,7 @@ fn sync_parent(_path: &Path) -> Result<(), StoreError> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     fn root() -> PathBuf {
         let path = std::env::temp_dir().join(format!("aw-store-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
