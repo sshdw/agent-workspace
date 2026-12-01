@@ -1677,7 +1677,7 @@ impl TaskStore for TaskAdapter {
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
-            let failure = TaskFailure::Conflict(aw_application::task::TaskConflict::Quota);
+            let failure = TaskFailure::Conflict(aw_application::task::TaskConflict::ClaimQuota);
             let mut body = failure_body(failure);
             body["error"]["details"] = json!({ "reason": block.reason });
             return commit_effect(
