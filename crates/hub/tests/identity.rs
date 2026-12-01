@@ -23,6 +23,47 @@ const PASSWORD: &str = "fixture passphrase exact";
 const CSRF_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const INCARNATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
+/// Credential expiry inside the 30-day ceiling. A year-2099 timestamp is `invalid_request`.
+fn credential_expiry() -> String {
+    const DAY: u64 = 86_400;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+    let target = now + 7 * DAY;
+    let (year, month, day) = civil_from_unix_days(target / DAY);
+    let sod = target % DAY;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000000Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn civil_from_unix_days(days: u64) -> (i32, u32, u32) {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year as i32, month as u32, day as u32)
+}
+
+#[test]
+fn civil_dates_match_known_unix_days() {
+    assert_eq!(civil_from_unix_days(0), (1970, 1, 1));
+    assert_eq!(civil_from_unix_days(20_788), (2026, 12, 1));
+    let expiry = credential_expiry();
+    assert_eq!(expiry.len(), "2026-12-08T00:00:00.000000Z".len());
+    assert!(expiry.ends_with(".000000Z"));
+}
+
 fn bootstrap_digest() -> String {
     let mut sha = Sha256::new();
     sha.update(b"aw/bootstrap/v1\0");
@@ -145,11 +186,40 @@ fn proof_from_cookie(cookie: &str) -> &str {
     cookie.strip_prefix("__Host-aw_session=").unwrap()
 }
 
+fn public_error(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            let error = value.get("error")?;
+            Some(format!(
+                "code={} message={}",
+                error.get("code").and_then(Value::as_str).unwrap_or(""),
+                error.get("message").and_then(Value::as_str).unwrap_or("")
+            ))
+        })
+        .unwrap_or_else(|| "non-envelope body omitted".to_owned())
+}
+
 async fn json_ok(response: Response, status: StatusCode) -> Value {
-    assert_eq!(response.status(), status);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(response.headers()["x-aw-version"], "1.0");
-    response.json().await.unwrap()
+    let actual = response.status();
+    let url = response.url().clone();
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let version = response
+        .headers()
+        .get("x-aw-version")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(actual, status, "{url} {}", public_error(&body));
+    assert_eq!(cache, "no-store");
+    assert_eq!(version, "1.0");
+    serde_json::from_str(&body).unwrap()
 }
 
 async fn json_error(response: Response, status: StatusCode, code: &str) -> Value {
@@ -258,7 +328,7 @@ async fn identity_auth_acl_and_revocation() {
     .await;
 
     let hub = Hub::launch(runtime_url.as_str()).await;
-    let expires = "2099-01-01T00:00:00.000000Z";
+    let expires = credential_expiry();
 
     let wrong_origin = hub
         .post("/v1/auth/bootstrap")
