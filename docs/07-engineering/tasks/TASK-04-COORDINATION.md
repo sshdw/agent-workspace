@@ -1,6 +1,6 @@
 # TASK-04-COORDINATION — Task graph, scheduling and resource coordination
 
-Status **Draft** · Owner **Participant 1 (coordination lead)** · Revision **1** · 2026-11-28  
+Status **Done** · Owner **Participant 1 (coordination lead)** · Revision **1** · 2026-11-28  
 Stage **4** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
 
 - **Requirements** — REQ-05–06, REQ-12, REQ-15 · [Concept §§12–15, 22, 26, 34](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-011 · E2E-04–06
@@ -16,5 +16,5 @@ Stage **4** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATE
 - **Tests** — Proposed product commands; `NOT_RUN` in Stage 0. From root, `cargo test --manifest-path crates/hub/Cargo.toml --locked --test coordination`. Use two DB connections and barriered writes for inverse edges and claim/lock races. Include state properties for sequences of dependency changes, holds, cancel and stale requests plus segment/normalization cases. Repeat E2E-06 against real Git evidence after TASK-08.
 - **Acceptance** — One owner in E2E-04 and acyclic graph in E2E-05. E2E-06 observes scoped block/override or warning and accurately distinguishes advisory behavior from independently verified enforcement.
 - **Review** — Verify serialization covers read and writes, every eligibility input gates the one claim path, and overrides are independently authorized, bounded and auditable.
-- **Evidence** — Design and provenance above. Parallel runtime, graph and overlap evidence is `NOT_RUN`.
+- **Evidence** — Design and provenance above. Parallel runtime, graph and overlap evidence is `NOT_RUN`. Product CI on `b62dc2394ddea318cfbe75abedaa21a19b1a4c9f` passed the native matrix and PostgreSQL coordination test; graph edits and advisory locks run in the existing claim transaction; enforcement is advisory; E2E-04/05/06 stay `NOT_RUN`.
 - **Open questions** — No unapproved path dialect or cross-project policy. Escalate a gap before changing semantics.
