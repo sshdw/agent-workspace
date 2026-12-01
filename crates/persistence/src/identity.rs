@@ -1370,13 +1370,13 @@ impl RegistryStore for IdentityAdapter {
         if let Some(parent) = parent_agent_id {
             let depth: i64 = sqlx::query_scalar(
                 "WITH RECURSIVE lineage AS (
-                    SELECT agent_id, parent_agent_id, 1 AS depth
+                    SELECT agent_id, parent_agent_id, 1::bigint AS depth
                     FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2
                     UNION ALL
-                    SELECT a.agent_id, a.parent_agent_id, l.depth + 1
+                    SELECT a.agent_id, a.parent_agent_id, l.depth + 1::bigint
                     FROM aw.agents a JOIN lineage l ON a.agent_id = l.parent_agent_id
                     WHERE a.workspace_id = $1 AND l.depth < 8
-                 ) SELECT COALESCE(max(depth), 0) FROM lineage",
+                 ) SELECT COALESCE(max(depth), 0::bigint) FROM lineage",
             )
             .bind(uuid_of(workspace_id))
             .bind(uuid_of(parent))
