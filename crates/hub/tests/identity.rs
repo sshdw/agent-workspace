@@ -170,61 +170,84 @@ async fn admin_sql(pool: &PgPool, sql: &'static str) {
     sqlx::raw_sql(sql).execute(pool).await.unwrap();
 }
 
+async fn admin_stmt(pool: &PgPool, sql: &'static str) {
+    sqlx::query(sql).execute(pool).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated disposable PostgreSQL 18.7 service; product CI runs explicitly"]
 async fn identity_auth_acl_and_revocation() {
     let fixture = env::var(IDENTITY_ADMIN_DSN)
         .or_else(|_| env::var(ADMIN_DSN))
         .expect("provide the dedicated disposable test database URL");
-    let mut url = reqwest::Url::parse(&fixture).unwrap();
-    url.set_path("/postgres");
+    let url = reqwest::Url::parse(&fixture).unwrap();
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
+    assert_eq!(url.path(), "/aw_foundation_test");
+    assert_eq!(url.username(), "aw_foundation_admin");
+    assert!(url.password() == Some("foundation-admin-fixture"));
+    assert_eq!(url.query(), Some("sslmode=disable"));
+    let mut maintenance_url = url.clone();
+    maintenance_url.set_path("/postgres");
+    let maintenance = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(maintenance_url.as_str())
+        .await
+        .unwrap();
+    admin_stmt(
+        &maintenance,
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE datname = 'aw_foundation_test' AND pid <> pg_backend_pid()",
+    )
+    .await;
+    admin_stmt(
+        &maintenance,
+        "DROP DATABASE IF EXISTS aw_foundation_test WITH (FORCE)",
+    )
+    .await;
+    admin_stmt(&maintenance, "CREATE DATABASE aw_foundation_test").await;
+    maintenance.close().await;
     let admin = PgPoolOptions::new()
         .max_connections(4)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(url.as_str())
+        .connect(fixture.as_str())
         .await
         .unwrap();
     admin_sql(
         &admin,
         "
-        SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-         WHERE datname = 'aw_identity_test' AND pid <> pg_backend_pid();
-        DROP DATABASE IF EXISTS aw_identity_test;
-        CREATE DATABASE aw_identity_test;
-        ",
-    )
-    .await;
-    url.set_path("/aw_identity_test");
-    let db = PgPoolOptions::new().connect(url.as_str()).await.unwrap();
-    admin_sql(
-        &db,
-        "
-        CREATE ROLE aw_identity_migration LOGIN PASSWORD 'identity-migration-fixture';
-        CREATE ROLE aw_identity_runtime LOGIN PASSWORD 'identity-runtime-fixture';
-        GRANT CREATE ON DATABASE aw_identity_test TO aw_identity_migration;
-        GRANT CREATE ON SCHEMA public TO aw_identity_migration;
+        DO $$ BEGIN
+            CREATE ROLE aw_foundation_migration LOGIN PASSWORD 'foundation-migration-fixture';
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            CREATE ROLE aw_foundation_runtime LOGIN PASSWORD 'foundation-runtime-fixture';
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_migration;
+        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;
         ",
     )
     .await;
     let mut migration_url = url.clone();
-    migration_url.set_username("aw_identity_migration").unwrap();
     migration_url
-        .set_password(Some("identity-migration-fixture"))
+        .set_username("aw_foundation_migration")
+        .unwrap();
+    migration_url
+        .set_password(Some("foundation-migration-fixture"))
         .unwrap();
     let mut runtime_url = url.clone();
-    runtime_url.set_username("aw_identity_runtime").unwrap();
+    runtime_url.set_username("aw_foundation_runtime").unwrap();
     runtime_url
-        .set_password(Some("identity-runtime-fixture"))
+        .set_password(Some("foundation-runtime-fixture"))
         .unwrap();
     migrate(migration_url.as_str());
     admin_sql(
-        &db,
+        &admin,
         "
-        GRANT USAGE ON SCHEMA aw TO aw_identity_runtime;
-        GRANT SELECT ON public._sqlx_migrations TO aw_identity_runtime;
+        GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
+        GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
         GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
-            TO aw_identity_runtime;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_identity_runtime;
+            TO aw_foundation_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;
         ",
     )
     .await;
