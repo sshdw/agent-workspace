@@ -41,6 +41,9 @@ pub enum TaskConflict {
     InvalidTransition,
     Idempotency,
     RecoveryBlocked,
+    DependencyCycle,
+    Resource,
+    ScopeChanged,
 }
 
 impl TaskConflict {
@@ -55,6 +58,9 @@ impl TaskConflict {
             Self::InvalidTransition => "invalid_transition",
             Self::Idempotency => "idempotency_conflict",
             Self::RecoveryBlocked => "recovery_blocked",
+            Self::DependencyCycle => "dependency_cycle",
+            Self::Resource => "resource_conflict",
+            Self::ScopeChanged => "scope_changed",
         }
     }
 
@@ -69,6 +75,9 @@ impl TaskConflict {
             Self::InvalidTransition => "The task state does not allow this transition.",
             Self::Idempotency => "The idempotency key belongs to a different request.",
             Self::RecoveryBlocked => "Recovery must finish before another claim.",
+            Self::DependencyCycle => "The dependency graph would contain a cycle.",
+            Self::Resource => "An exclusive resource lock conflicts with this request.",
+            Self::ScopeChanged => "The page cursor no longer matches this authorization.",
         }
     }
 }
@@ -186,6 +195,16 @@ pub struct ReadTask {
     pub cursor: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ResourceDeclaration {
+    pub repository_id: [u8; 16],
+    pub kind: String,
+    pub path: String,
+    pub access: String,
+    pub worktree_id: Option<[u8; 16]>,
+    pub branch: Option<String>,
+}
+
 pub struct ClaimTask {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -193,7 +212,85 @@ pub struct ClaimTask {
     pub task_id: [u8; 16],
     pub expected_revision: i64,
     pub session_id: Option<[u8; 16]>,
-    pub unsupported: bool,
+    pub resources: Vec<ResourceDeclaration>,
+    pub override_id: Option<[u8; 16]>,
+    pub recovery: bool,
+}
+
+pub struct ReplaceDependencies {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub predecessors: Vec<[u8; 16]>,
+}
+
+pub struct ListReady {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub project_id: Option<[u8; 16]>,
+    pub agent_id: Option<[u8; 16]>,
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+pub struct AssignTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub assignee: Option<[u8; 16]>,
+}
+
+pub struct HoldTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+    pub disposition: String,
+}
+
+pub struct ResumeTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
+pub struct ListConflicts {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub project_id: Option<[u8; 16]>,
+    pub task_id: Option<[u8; 16]>,
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+pub struct ReleaseLock {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub lock_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+    pub ownership: Option<Ownership>,
+}
+
+pub struct OverrideConflict {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub conflict_id: [u8; 16],
+    pub expected_revision: i64,
+    pub task_id: [u8; 16],
+    pub reason: String,
 }
 
 pub struct ReadLease {
@@ -287,5 +384,45 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn get_operation(
         &self,
         command: ReadOperation,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn replace_dependencies(
+        &self,
+        command: ReplaceDependencies,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn list_ready(
+        &self,
+        command: ListReady,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn assign_task(
+        &self,
+        command: AssignTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn hold_task(
+        &self,
+        command: HoldTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn resume_task(
+        &self,
+        command: ResumeTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn list_conflicts(
+        &self,
+        command: ListConflicts,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn release_lock(
+        &self,
+        command: ReleaseLock,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn override_conflict(
+        &self,
+        command: OverrideConflict,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

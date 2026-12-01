@@ -31,6 +31,7 @@ pub(crate) struct Audit<'a> {
     pub target_version: i64,
     pub action: &'a str,
     pub result: &'a str,
+    pub reason: Option<&'a str>,
     pub at: OffsetDateTime,
 }
 
@@ -77,15 +78,23 @@ pub(crate) async fn insert_audit(
     tx: &mut Transaction<'_, Postgres>,
     audit: Audit<'_>,
 ) -> Result<(), sqlx::Error> {
+    insert_audit_id(tx, Uuid::new_v4(), audit).await
+}
+
+pub(crate) async fn insert_audit_id(
+    tx: &mut Transaction<'_, Postgres>,
+    audit_id: Uuid,
+    audit: Audit<'_>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO aw.audit_records (
             workspace_id, audit_id, project_id, actor_principal_id, session_id, operation_id,
             source_kind, correlation_id, target_type, target_id, target_version, action, result,
-            metadata, occurred_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, 'hub', $7, $8, $9, $10, $11, $12, '{}'::jsonb, $13)",
+            reason, metadata, occurred_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'hub', $7, $8, $9, $10, $11, $12, $13, '{}'::jsonb, $14)",
     )
     .bind(audit.workspace_id)
-    .bind(Uuid::new_v4())
+    .bind(audit_id)
     .bind(audit.project_id)
     .bind(audit.actor_id)
     .bind(audit.session_id)
@@ -96,6 +105,7 @@ pub(crate) async fn insert_audit(
     .bind(audit.target_version)
     .bind(audit.action)
     .bind(audit.result)
+    .bind(audit.reason)
     .bind(audit.at)
     .execute(&mut **tx)
     .await?;

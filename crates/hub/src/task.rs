@@ -1,9 +1,10 @@
 //! REST task baseline. Authentication, CSRF and ceilings match the identity routes.
 
 use aw_application::task::{
-    CapabilityReport, ClaimTask, CreateTask, Negotiate, Proof, ProofClass, PublishResult,
-    ReadLease, ReadOperation, ReadResult, ReadTask, ReviewPolicy, StartTask, TaskFailure,
-    TaskOutcome, TaskStore,
+    AssignTask, CapabilityReport, ClaimTask, CreateTask, HoldTask, ListConflicts, ListReady,
+    Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
+    ReadResult, ReadTask, ReleaseLock, ReplaceDependencies, ResourceDeclaration, ResumeTask,
+    ReviewPolicy, StartTask, TaskFailure, TaskOutcome, TaskStore,
 };
 use aw_domain::ownership::Ownership;
 use axum::{
@@ -11,7 +12,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,8 +28,20 @@ pub fn routes() -> Router<health::HubState> {
         .route("/v1/workspaces/{workspace_id}/negotiate", post(negotiate))
         .route("/v1/workspaces/{workspace_id}/tasks", post(create_task))
         .route(
+            "/v1/workspaces/{workspace_id}/available-tasks",
+            get(list_ready),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}",
             get(get_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/dependencies",
+            put(replace_dependencies),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/assignment",
+            put(assign_task),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/context",
@@ -45,6 +58,26 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/start",
             post(start_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/hold",
+            post(hold_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/resume",
+            post(resume_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/conflicts",
+            get(list_conflicts),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks/{resource_lock_id}/release",
+            post(release_lock),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/conflicts/{conflict_id}/override",
+            post(override_conflict),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/results",
@@ -413,16 +446,45 @@ async fn read_task(
 }
 
 #[derive(Deserialize)]
+struct ResourceBody {
+    repository_id: Uuid,
+    kind: String,
+    path: String,
+    access: String,
+    #[serde(default)]
+    worktree_id: Option<Uuid>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    evidence_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
 struct ClaimBody {
     expected_revision: String,
     #[serde(default)]
     session_id: Option<Uuid>,
     #[serde(default)]
-    resource_set: Vec<Value>,
+    resource_set: Vec<ResourceBody>,
     #[serde(default)]
     recovery_id: Option<Uuid>,
     #[serde(default)]
     override_id: Option<Uuid>,
+}
+
+fn declarations(items: Vec<ResourceBody>) -> Vec<ResourceDeclaration> {
+    items
+        .into_iter()
+        .map(|item| ResourceDeclaration {
+            repository_id: *item.repository_id.as_bytes(),
+            kind: item.kind,
+            path: item.path,
+            access: item.access,
+            worktree_id: item.worktree_id.map(|id| *id.as_bytes()),
+            branch: item.branch,
+        })
+        .collect()
 }
 
 async fn claim_task(
@@ -450,9 +512,9 @@ async fn claim_task(
                 task_id: *task_id.as_bytes(),
                 expected_revision,
                 session_id: body.session_id.map(|id| *id.as_bytes()),
-                unsupported: !body.resource_set.is_empty()
-                    || body.recovery_id.is_some()
-                    || body.override_id.is_some(),
+                resources: declarations(body.resource_set),
+                override_id: body.override_id.map(|id| *id.as_bytes()),
+                recovery: body.recovery_id.is_some(),
             })
             .await,
     )
@@ -659,6 +721,364 @@ async fn get_operation(
                 proof,
                 workspace_id: *workspace_id.as_bytes(),
                 operation_id: *operation_id.as_bytes(),
+            })
+            .await,
+    )
+}
+
+fn query_param(uri: &axum::http::Uri, key: &str) -> Option<String> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key && !value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+fn page_limit(limit: Option<i64>) -> Result<i64, TaskFailure> {
+    match limit {
+        None => Ok(50),
+        Some(value) if (1..=200).contains(&value) => Ok(value),
+        Some(_) => Err(TaskFailure::InvalidRequest),
+    }
+}
+
+async fn authorized_read(
+    state: &health::HubState,
+    headers: &HeaderMap,
+) -> Result<(String, Proof), Response> {
+    let prepared = identity::prepare(state, headers)?;
+    let caller = match identity::authenticate(state, headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return Err(identity::fail(&prepared.request_id, error)),
+    };
+    let proof = match proof_of(&caller, headers) {
+        Ok(proof) => proof,
+        Err(error) => return Err(task_fail(&prepared.request_id, error)),
+    };
+    Ok((prepared.request_id, proof))
+}
+
+async fn list_ready(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let (request_id, proof) = match authorized_read(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let limit = match query_param(&uri, "limit")
+        .map(|value| value.parse())
+        .transpose()
+    {
+        Ok(value) => match page_limit(value) {
+            Ok(value) => value,
+            Err(error) => return task_fail(&request_id, error),
+        },
+        Err(_) => return task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    let project_id = match query_param(&uri, "project_id").map(|value| Uuid::parse_str(&value)) {
+        Some(Ok(id)) => Some(*id.as_bytes()),
+        Some(Err(_)) => return task_fail(&request_id, TaskFailure::InvalidRequest),
+        None => None,
+    };
+    let agent_id = match query_param(&uri, "agent_id").map(|value| Uuid::parse_str(&value)) {
+        Some(Ok(id)) => Some(*id.as_bytes()),
+        Some(Err(_)) => return task_fail(&request_id, TaskFailure::InvalidRequest),
+        None => None,
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .list_ready(ListReady {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                project_id,
+                agent_id,
+                limit,
+                cursor: query_param(&uri, "page_cursor"),
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct DependencyBody {
+    expected_revision: String,
+    predecessor_task_ids: Vec<Uuid>,
+}
+
+async fn replace_dependencies(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<DependencyBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .replace_dependencies(ReplaceDependencies {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                predecessors: body
+                    .predecessor_task_ids
+                    .iter()
+                    .map(|id| *id.as_bytes())
+                    .collect(),
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct AssignBody {
+    expected_revision: String,
+    assignee_principal_id: Option<Uuid>,
+}
+
+async fn assign_task(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<AssignBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .assign_task(AssignTask {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                assignee: body.assignee_principal_id.map(|id| *id.as_bytes()),
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct HoldBody {
+    expected_revision: String,
+    reason: String,
+    lease_disposition: String,
+}
+
+async fn hold_task(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<HoldBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .hold_task(HoldTask {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                reason: body.reason,
+                disposition: body.lease_disposition,
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct ReasonBody {
+    expected_revision: String,
+    reason: String,
+}
+
+async fn resume_task(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<ReasonBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .resume_task(ResumeTask {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                reason: body.reason,
+            })
+            .await,
+    )
+}
+
+async fn list_conflicts(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let (request_id, proof) = match authorized_read(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let limit = match query_param(&uri, "limit")
+        .map(|value| value.parse())
+        .transpose()
+    {
+        Ok(value) => match page_limit(value) {
+            Ok(value) => value,
+            Err(error) => return task_fail(&request_id, error),
+        },
+        Err(_) => return task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    let project_id = match query_param(&uri, "project_id").map(|value| Uuid::parse_str(&value)) {
+        Some(Ok(id)) => Some(*id.as_bytes()),
+        Some(Err(_)) => return task_fail(&request_id, TaskFailure::InvalidRequest),
+        None => None,
+    };
+    let task_filter = match query_param(&uri, "task_id").map(|value| Uuid::parse_str(&value)) {
+        Some(Ok(id)) => Some(*id.as_bytes()),
+        Some(Err(_)) => return task_fail(&request_id, TaskFailure::InvalidRequest),
+        None => None,
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .list_conflicts(ListConflicts {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                project_id,
+                task_id: task_filter,
+                limit,
+                cursor: query_param(&uri, "page_cursor"),
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct ReleaseBody {
+    expected_revision: String,
+    reason: String,
+    #[serde(default)]
+    ownership: Option<OwnershipBody>,
+}
+
+async fn release_lock(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id, resource_lock_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<ReleaseBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let ownership = match body.ownership {
+        Some(ownership) => match ownership_of(&ownership) {
+            Ok(value) => Some(value),
+            Err(error) => return task_fail(&request_id, error),
+        },
+        None => None,
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .release_lock(ReleaseLock {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                lock_id: *resource_lock_id.as_bytes(),
+                expected_revision,
+                reason: body.reason,
+                ownership,
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct OverrideBody {
+    expected_revision: String,
+    reason: String,
+    task_id: Uuid,
+}
+
+async fn override_conflict(
+    State(state): State<health::HubState>,
+    Path((workspace_id, conflict_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<OverrideBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .override_conflict(OverrideConflict {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                conflict_id: *conflict_id.as_bytes(),
+                expected_revision,
+                task_id: *body.task_id.as_bytes(),
+                reason: body.reason,
             })
             .await,
     )

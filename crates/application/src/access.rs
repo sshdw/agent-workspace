@@ -61,11 +61,21 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         Action::WorkspaceRead | Action::ProjectsRead | Action::AgentsRead => {
             role_decision(actor.role, action)
         }
+        Action::TasksPause | Action::ResourcesOverride => {
+            if actor.kind != PrincipalKind::Human {
+                Decision::Deny
+            } else {
+                role_decision(actor.role, action)
+            }
+        }
         Action::TasksRead
         | Action::TasksCreate
         | Action::TasksUpdate
+        | Action::TasksAssign
         | Action::TasksClaim
         | Action::TasksResult
+        | Action::ResourcesRead
+        | Action::ResourcesDeclare
         | Action::OperationsRead => match actor.kind {
             // Agents are not members. Their owner is evaluated by `task_decision`.
             PrincipalKind::Human => role_decision(actor.role, action),
@@ -83,6 +93,11 @@ pub fn task_decision(
     scopes: &[String],
     action: Action,
 ) -> Decision {
+    if matches!(action, Action::TasksPause | Action::ResourcesOverride)
+        && kind != PrincipalKind::Human
+    {
+        return Decision::Deny;
+    }
     let effective = match kind {
         PrincipalKind::Agent => Actor {
             kind: PrincipalKind::Human,
@@ -106,8 +121,10 @@ pub fn grant_covers(scopes: &[String], action: Action) -> bool {
     scopes.iter().any(|scope| {
         scope == action.scope()
             || scope == Action::ProjectsManage.scope()
-            || (matches!(action, Action::TasksRead | Action::OperationsRead)
-                && scope == Action::ProjectsRead.scope())
+            || (matches!(
+                action,
+                Action::TasksRead | Action::OperationsRead | Action::ResourcesRead
+            ) && scope == Action::ProjectsRead.scope())
     })
 }
 

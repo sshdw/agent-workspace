@@ -3,6 +3,7 @@
 pub mod credential;
 pub mod identity;
 pub mod outbox;
+pub mod resource;
 pub mod task;
 
 use std::{net::IpAddr, sync::OnceLock, time::Duration};

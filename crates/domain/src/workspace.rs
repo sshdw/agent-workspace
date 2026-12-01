@@ -40,12 +40,17 @@ impl Role {
             Action::ProjectsManage => matches!(self, Self::Owner | Self::Admin),
             Action::MembersManage | Action::WorkspaceManage => self == Self::Owner,
             Action::CredentialsManage => matches!(self, Self::Owner | Self::Admin | Self::Member),
-            Action::TasksRead | Action::OperationsRead => true,
+            Action::TasksRead | Action::OperationsRead | Action::ResourcesRead => true,
             Action::TasksCreate
             | Action::TasksUpdate
+            | Action::TasksAssign
             | Action::TasksClaim
-            | Action::TasksResult => {
+            | Action::TasksResult
+            | Action::ResourcesDeclare => {
                 matches!(self, Self::Owner | Self::Admin | Self::Member)
+            }
+            Action::TasksPause | Action::ResourcesOverride => {
+                matches!(self, Self::Owner | Self::Admin)
             }
         }
     }

@@ -6,6 +6,12 @@ pub enum OperationKind {
     ClaimTask,
     StartTask,
     PublishResult,
+    ReplaceDependencies,
+    AssignTask,
+    HoldTask,
+    ResumeTask,
+    ReleaseLock,
+    OverrideConflict,
 }
 
 impl OperationKind {
@@ -15,6 +21,12 @@ impl OperationKind {
             Self::ClaimTask => "claimTask",
             Self::StartTask => "startTask",
             Self::PublishResult => "publishTaskResult",
+            Self::ReplaceDependencies => "replaceTaskDependencies",
+            Self::AssignTask => "assignTask",
+            Self::HoldTask => "holdTask",
+            Self::ResumeTask => "resumeTaskScheduling",
+            Self::ReleaseLock => "releaseTaskLock",
+            Self::OverrideConflict => "overrideResourceConflict",
         }
     }
 }
