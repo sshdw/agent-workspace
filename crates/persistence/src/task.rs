@@ -2,6 +2,7 @@
 
 use aw_application::{
     access::{self, Decision},
+    context::CheckContext,
     operation::OperationKind,
     task::{
         AssignTask, CapabilityReport, ClaimTask, CreateTask, EventPoll, EventSnapshot, HoldTask,
@@ -41,15 +42,15 @@ impl TaskAdapter {
     }
 }
 
-fn unavailable(_: sqlx::Error) -> TaskFailure {
+pub(crate) fn unavailable(_: sqlx::Error) -> TaskFailure {
     TaskFailure::Unavailable
 }
 
-fn uuid_of(id: [u8; 16]) -> Uuid {
+pub(crate) fn uuid_of(id: [u8; 16]) -> Uuid {
     Uuid::from_bytes(id)
 }
 
-fn format_ts(value: OffsetDateTime) -> String {
+pub(crate) fn format_ts(value: OffsetDateTime) -> String {
     let utc = value.to_offset(time::UtcOffset::UTC);
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
@@ -63,7 +64,7 @@ fn format_ts(value: OffsetDateTime) -> String {
     )
 }
 
-fn fingerprint(kind: &str, body: &Value) -> Result<[u8; 32], TaskFailure> {
+pub(crate) fn fingerprint(kind: &str, body: &Value) -> Result<[u8; 32], TaskFailure> {
     let canonical = serde_json::to_vec(body).map_err(|_| TaskFailure::Unavailable)?;
     let mut sha = Sha256::new();
     sha.update(kind.as_bytes());
@@ -76,12 +77,16 @@ fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
-fn context_version(task_id: Uuid, revision: i64, epoch: i64) -> String {
+fn context_version(task_id: Uuid, revision: i64, epoch: i64, material: &str) -> String {
     let mut sha = Sha256::new();
     sha.update(b"aw/context/v1\0");
     sha.update(task_id.as_bytes());
     sha.update(revision.to_le_bytes());
     sha.update(epoch.to_le_bytes());
+    if !material.is_empty() {
+        sha.update([0]);
+        sha.update(material.as_bytes());
+    }
     let mut encoded = String::from("v1.");
     for byte in sha.finalize() {
         encoded.push_str(&format!("{byte:02x}"));
@@ -124,21 +129,21 @@ fn class_of(class: ProofClass) -> CredentialClass {
     }
 }
 
-struct Access {
-    principal_id: Uuid,
-    kind: PrincipalKind,
-    class: ProofClass,
-    role: Option<Role>,
-    owner_role: Option<Role>,
-    owner_principal_id: Option<Uuid>,
-    scopes: Vec<String>,
-    token_id: Option<Uuid>,
-    user_id: Option<Uuid>,
-    web_session_id: Option<Uuid>,
+pub(crate) struct Access {
+    pub(crate) principal_id: Uuid,
+    pub(crate) kind: PrincipalKind,
+    pub(crate) class: ProofClass,
+    pub(crate) role: Option<Role>,
+    pub(crate) owner_role: Option<Role>,
+    pub(crate) owner_principal_id: Option<Uuid>,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) token_id: Option<Uuid>,
+    pub(crate) user_id: Option<Uuid>,
+    pub(crate) web_session_id: Option<Uuid>,
 }
 
 impl Access {
-    fn allows(&self, action: Action) -> bool {
+    pub(crate) fn allows(&self, action: Action) -> bool {
         let owner_role = if self.kind == PrincipalKind::Agent {
             self.owner_role
         } else {
@@ -156,7 +161,7 @@ impl Access {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Gate {
+pub(crate) enum Gate {
     Allowed,
     Hidden,
     Denied,
@@ -404,7 +409,7 @@ async fn grants_cover(
         .any(|scope| access::grant_covers(&read_scopes(scope), action)))
 }
 
-async fn gate_project(
+pub(crate) async fn gate_project(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
     workspace_id: Uuid,
@@ -471,7 +476,7 @@ async fn gate_project(
     }
 }
 
-fn apply_gate(gate: Gate) -> Result<(), TaskFailure> {
+pub(crate) fn apply_gate(gate: Gate) -> Result<(), TaskFailure> {
     match gate {
         Gate::Allowed => Ok(()),
         Gate::Hidden => Err(TaskFailure::NotFound),
@@ -905,7 +910,7 @@ async fn commit_effect(
 }
 
 #[allow(clippy::type_complexity)]
-async fn replay(
+pub(crate) async fn replay(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
     workspace_id: Uuid,
@@ -971,7 +976,7 @@ async fn replay(
     }))
 }
 
-fn failure_body(failure: TaskFailure) -> Value {
+pub(crate) fn failure_body(failure: TaskFailure) -> Value {
     json!({
         "error": { "code": failure.code(), "message": failure.message() }
     })
@@ -1243,7 +1248,7 @@ fn policy_json(policy: Option<&ReviewPolicy>) -> Value {
     }
 }
 
-async fn begin(
+pub(crate) async fn begin(
     pool: &PgPool,
     proof: &Proof,
     workspace_id: Uuid,
@@ -1467,6 +1472,10 @@ impl TaskStore for TaskAdapter {
 
     async fn get_context(&self, command: ReadTask) -> Result<TaskOutcome, TaskFailure> {
         read_task_or_context(&self.pool, command, true).await
+    }
+
+    async fn check_context(&self, command: CheckContext) -> Result<TaskOutcome, TaskFailure> {
+        check_task_context(&self.pool, command).await
     }
 
     async fn claim_task(&self, command: ClaimTask) -> Result<TaskOutcome, TaskFailure> {
@@ -2255,30 +2264,102 @@ async fn read_task_or_context(
         .await?,
     )?;
     let body = if context {
-        json!({
-            "task_id": task_id.to_string(),
-            "task_revision": record.revision.to_string(),
-            "context_version": context_version(task_id, record.revision, epoch),
-            "complete": true,
-            "items": [{
-                "ref": {
-                    "kind": "task",
-                    "id": task_id.to_string(),
-                    "project_id": record.project_id.to_string(),
-                    "revision": record.revision.to_string()
-                },
-                "current": true,
-                "required": false,
-                "title": record.title,
-                "text": record.description
-            }],
-            "missing_required": [],
-            "next_cursor": Value::Null,
-            "generated_at": format_ts(at),
-        })
+        context_document(&mut tx, &access, workspace_id, task_id, &record, at, epoch).await?
     } else {
         task_document(&mut tx, workspace_id, task_id, &record).await?
     };
+    let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(TaskOutcome {
+        status: 200,
+        body_json,
+        replay: false,
+    })
+}
+
+async fn context_document(
+    tx: &mut Transaction<'_, Postgres>,
+    access: &Access,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    record: &TaskRecord,
+    at: OffsetDateTime,
+    epoch: i64,
+) -> Result<Value, TaskFailure> {
+    let knowledge = crate::knowledge::knowledge_context(
+        tx,
+        access,
+        workspace_id,
+        task_id,
+        record.project_id,
+        at,
+    )
+    .await?;
+    let mut items = vec![json!({
+        "ref": {
+            "kind": "task",
+            "id": task_id.to_string(),
+            "project_id": record.project_id.to_string(),
+            "revision": record.revision.to_string()
+        },
+        "current": true,
+        "required": false,
+        "title": record.title,
+        "text": record.description
+    })];
+    items.extend(knowledge.items);
+    Ok(json!({
+        "task_id": task_id.to_string(),
+        "task_revision": record.revision.to_string(),
+        "context_version": context_version(task_id, record.revision, epoch, &knowledge.material),
+        "complete": knowledge.missing.is_empty(),
+        "items": items,
+        "missing_required": knowledge.missing,
+        "next_cursor": Value::Null,
+        "generated_at": format_ts(at),
+    }))
+}
+
+async fn check_task_context(
+    pool: &PgPool,
+    command: CheckContext,
+) -> Result<TaskOutcome, TaskFailure> {
+    if command.task_revision < 1 || command.context_version.len() < 16 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let (mut tx, access, at, epoch) = begin(pool, &command.proof, workspace_id, false).await?;
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::TasksRead,
+            at,
+        )
+        .await?,
+    )?;
+    let body =
+        context_document(&mut tx, &access, workspace_id, task_id, &record, at, epoch).await?;
+    if record.revision != command.task_revision {
+        return Err(TaskFailure::Conflict(
+            aw_application::task::TaskConflict::Revision,
+        ));
+    }
+    let current = body
+        .get("context_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if current != command.context_version {
+        return Err(TaskFailure::Conflict(
+            aw_application::task::TaskConflict::ContextStale,
+        ));
+    }
     let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
     tx.commit().await.map_err(unavailable)?;
     Ok(TaskOutcome {
@@ -2462,7 +2543,16 @@ async fn fenced_transition(pool: &PgPool, command: Fenced) -> Result<TaskOutcome
         )
         .await;
     }
-    let current = context_version(command.task_id, record.revision, epoch);
+    let knowledge = crate::knowledge::knowledge_context(
+        &mut tx,
+        &access,
+        command.workspace_id,
+        command.task_id,
+        record.project_id,
+        at,
+    )
+    .await?;
+    let current = context_version(command.task_id, record.revision, epoch, &knowledge.material);
     if command.context_version != current {
         return reject(
             tx,

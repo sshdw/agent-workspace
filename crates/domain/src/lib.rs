@@ -1,7 +1,9 @@
 //! Shared domain values, independent of transport and persistence.
 
+pub mod artifact;
 pub mod graph;
 pub mod identity;
+pub mod knowledge;
 pub mod ownership;
 pub mod registry;
 pub mod resource;

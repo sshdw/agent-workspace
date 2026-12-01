@@ -82,3 +82,7 @@ jobs:
         env:
           AW_FOUNDATION_ADMIN_DATABASE_URL: postgres://aw_foundation_admin:foundation-admin-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aw_foundation_test?sslmode=disable
         run: cargo test --manifest-path crates/hub/Cargo.toml --locked --test reliability -- --include-ignored --nocapture
+      - name: Run the required knowledge and artifact integration
+        env:
+          AW_FOUNDATION_ADMIN_DATABASE_URL: postgres://aw_foundation_admin:foundation-admin-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aw_foundation_test?sslmode=disable
+        run: cargo test --manifest-path crates/hub/Cargo.toml --locked --test knowledge_artifacts -- --include-ignored --nocapture

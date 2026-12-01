@@ -1,11 +1,14 @@
 //! REST task baseline. Authentication, CSRF and ceilings match the identity routes.
 
-use aw_application::task::{
-    AssignTask, CapabilityReport, ClaimTask, CreateTask, EventPoll, EventSnapshot, HoldTask,
-    ListConflicts, ListReady, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
-    ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
-    RenewLease, ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint,
-    StartTask, TaskFailure, TaskOutcome, TaskStore,
+use aw_application::{
+    context::CheckContext,
+    task::{
+        AssignTask, CapabilityReport, ClaimTask, CreateTask, EventPoll, EventSnapshot, HoldTask,
+        ListConflicts, ListReady, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
+        ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
+        RenewLease, ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy,
+        SaveCheckpoint, StartTask, TaskFailure, TaskOutcome, TaskStore,
+    },
 };
 use aw_domain::ownership::Ownership;
 use axum::{
@@ -47,6 +50,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/context",
             get(get_context),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/context/check",
+            post(check_context),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/claim",
@@ -115,7 +122,7 @@ pub fn routes() -> Router<health::HubState> {
         )
 }
 
-fn task_fail(request_id: &str, error: TaskFailure) -> Response {
+pub(crate) fn task_fail(request_id: &str, error: TaskFailure) -> Response {
     let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = json!({
         "error": {
@@ -170,7 +177,7 @@ fn outcome_response(request_id: &str, outcome: TaskOutcome) -> Response {
     response
 }
 
-fn proof_of(caller: &Caller, headers: &HeaderMap) -> Result<Proof, TaskFailure> {
+pub(crate) fn proof_of(caller: &Caller, headers: &HeaderMap) -> Result<Proof, TaskFailure> {
     match caller {
         Caller::Bearer { .. } => {
             let hex = identity::bearer_proof(headers).ok_or(TaskFailure::InvalidCredential)?;
@@ -186,7 +193,7 @@ fn proof_of(caller: &Caller, headers: &HeaderMap) -> Result<Proof, TaskFailure> 
     }
 }
 
-fn operation_key(headers: &HeaderMap) -> Result<[u8; 16], TaskFailure> {
+pub(crate) fn operation_key(headers: &HeaderMap) -> Result<[u8; 16], TaskFailure> {
     let raw = headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -198,7 +205,7 @@ fn operation_key(headers: &HeaderMap) -> Result<[u8; 16], TaskFailure> {
     Ok(*id.as_bytes())
 }
 
-fn parse_revision(value: &str) -> Result<i64, TaskFailure> {
+pub(crate) fn parse_revision(value: &str) -> Result<i64, TaskFailure> {
     let parsed: i64 = value.parse().map_err(|_| TaskFailure::InvalidRequest)?;
     if parsed < 1 {
         Err(TaskFailure::InvalidRequest)
@@ -207,7 +214,10 @@ fn parse_revision(value: &str) -> Result<i64, TaskFailure> {
     }
 }
 
-fn into_response(request_id: &str, result: Result<TaskOutcome, TaskFailure>) -> Response {
+pub(crate) fn into_response(
+    request_id: &str,
+    result: Result<TaskOutcome, TaskFailure>,
+) -> Response {
     match result {
         Ok(outcome) => outcome_response(request_id, outcome),
         Err(error) => task_fail(request_id, error),
@@ -431,6 +441,41 @@ async fn get_context(
         true,
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct ContextCheckBody {
+    context_version: String,
+    task_revision: String,
+}
+
+async fn check_context(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<ContextCheckBody>,
+) -> Response {
+    let (request_id, proof) = match csrf_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let task_revision = match parse_revision(&body.task_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .check_context(CheckContext {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                task_id: *task_id.as_bytes(),
+                task_revision,
+                context_version: body.context_version,
+            })
+            .await,
+    )
 }
 
 async fn read_task(
@@ -1393,7 +1438,42 @@ async fn poll_events(
     )
 }
 
-async fn mutation_preface(
+pub(crate) async fn read_preface(
+    state: &health::HubState,
+    headers: &HeaderMap,
+) -> Result<(String, Proof), Response> {
+    let prepared = identity::prepare(state, headers)?;
+    let caller = match identity::authenticate(state, headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return Err(identity::fail(&prepared.request_id, error)),
+    };
+    let proof = match proof_of(&caller, headers) {
+        Ok(proof) => proof,
+        Err(error) => return Err(task_fail(&prepared.request_id, error)),
+    };
+    Ok((prepared.request_id, proof))
+}
+
+pub(crate) async fn csrf_preface(
+    state: &health::HubState,
+    headers: &HeaderMap,
+) -> Result<(String, Proof), Response> {
+    let prepared = identity::prepare(state, headers)?;
+    if let Err(error) = identity::require_json(headers) {
+        return Err(identity::fail(&prepared.request_id, error));
+    }
+    let caller = match identity::authenticate(state, headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return Err(identity::fail(&prepared.request_id, error)),
+    };
+    let proof = match proof_of(&caller, headers) {
+        Ok(proof) => proof,
+        Err(error) => return Err(task_fail(&prepared.request_id, error)),
+    };
+    Ok((prepared.request_id, proof))
+}
+
+pub(crate) async fn mutation_preface(
     state: &health::HubState,
     headers: &HeaderMap,
 ) -> Result<(String, Proof, [u8; 16]), Response> {

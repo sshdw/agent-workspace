@@ -1,0 +1,917 @@
+use std::{
+    env, fs,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Once,
+    time::Duration,
+};
+
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const RUNTIME_DSN: &str = "AW_HUB_DATABASE_URL";
+const MIGRATION_DSN: &str = "AW_HUB_MIGRATION_DATABASE_URL";
+const LISTEN_ADDR: &str = "AW_HUB_LISTEN_ADDR";
+const ADMIN_DSN: &str = "AW_FOUNDATION_ADMIN_DATABASE_URL";
+const ARTIFACT_ROOT: &str = "AW_HUB_ARTIFACT_ROOT";
+const ORIGIN: &str = "https://hub.example.test";
+const PASSWORD: &str = "fixture passphrase exact";
+const BOOTSTRAP_SECRET: &str = "bootstrap-secret-fixture-value-ok";
+const CSRF_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const INCARNATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+fn bootstrap_digest() -> String {
+    let mut sha = Sha256::new();
+    sha.update(b"aw/bootstrap/v1\0");
+    sha.update(BOOTSTRAP_SECRET.as_bytes());
+    sha.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aw-hub"));
+    for (key, _) in env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("AW_HUB_") || name.starts_with("PG") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+struct RunningChild(Option<Child>);
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct Hub {
+    _child: RunningChild,
+    base: String,
+    client: Client,
+}
+
+impl Hub {
+    async fn launch(database: &str, artifacts: &str) -> Self {
+        let mut child = RunningChild(Some(
+            command(&["serve"])
+                .env(RUNTIME_DSN, database)
+                .env(LISTEN_ADDR, "127.0.0.1:0")
+                .env("AW_HUB_BOOTSTRAP_SECRET_DIGEST", bootstrap_digest())
+                .env("AW_HUB_TRUSTED_ORIGIN", ORIGIN)
+                .env("AW_HUB_CSRF_HMAC_KEY", CSRF_KEY)
+                .env("AW_HUB_DEPLOYMENT_INCARNATION", INCARNATION)
+                .env(ARTIFACT_ROOT, artifacts)
+                .spawn()
+                .expect("start the product Hub binary"),
+        ));
+        let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+        let announcement = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).unwrap();
+            line
+        });
+        let line = timeout(Duration::from_secs(10), announcement)
+            .await
+            .unwrap()
+            .unwrap();
+        let port: u16 = line
+            .trim()
+            .strip_prefix("aw-hub: listening on port ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        static TLS: Once = Once::new();
+        TLS.call_once(|| {
+            rustls::crypto::ring::default_provider()
+                .install_default()
+                .unwrap();
+        });
+        Self {
+            _child: child,
+            base: format!("http://127.0.0.1:{port}"),
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+        }
+    }
+}
+
+async fn json_at(response: reqwest::Response, status: StatusCode) -> Value {
+    let actual = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(actual, status, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn admin_sql(pool: &PgPool, sql: &'static str) {
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+}
+
+async fn admin_stmt(pool: &PgPool, sql: &'static str) {
+    sqlx::query(sql).execute(pool).await.unwrap();
+}
+
+fn migrate(url: &str) {
+    let output = command(&["migrate"])
+        .env(MIGRATION_DSN, url)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+struct TempRoot(PathBuf);
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AW_FOUNDATION_ADMIN_DATABASE_URL; product CI includes this test"]
+async fn knowledge_versions_context_and_artifact_bytes() {
+    let fixture = env::var(ADMIN_DSN).expect("provide the dedicated disposable test database URL");
+    let url = reqwest::Url::parse(&fixture).unwrap();
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
+    assert_eq!(url.path(), "/aw_foundation_test");
+    assert_eq!(url.username(), "aw_foundation_admin");
+    assert!(url.password() == Some("foundation-admin-fixture"));
+    assert_eq!(url.query(), Some("sslmode=disable"));
+    let mut maintenance_url = url.clone();
+    maintenance_url.set_path("/postgres");
+    let maintenance = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(maintenance_url.as_str())
+        .await
+        .unwrap();
+    admin_stmt(
+        &maintenance,
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE datname = 'aw_foundation_test' AND pid <> pg_backend_pid()",
+    )
+    .await;
+    admin_stmt(
+        &maintenance,
+        "DROP DATABASE IF EXISTS aw_foundation_test WITH (FORCE)",
+    )
+    .await;
+    admin_stmt(&maintenance, "CREATE DATABASE aw_foundation_test").await;
+    maintenance.close().await;
+    let admin = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(fixture.as_str())
+        .await
+        .unwrap();
+    admin_sql(
+        &admin,
+        "
+        DO $$ BEGIN
+            CREATE ROLE aw_foundation_migration LOGIN PASSWORD 'foundation-migration-fixture';
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            CREATE ROLE aw_foundation_runtime LOGIN PASSWORD 'foundation-runtime-fixture';
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_migration;
+        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;
+        ",
+    )
+    .await;
+    let mut migration_url = url.clone();
+    migration_url
+        .set_username("aw_foundation_migration")
+        .unwrap();
+    migration_url
+        .set_password(Some("foundation-migration-fixture"))
+        .unwrap();
+    let mut runtime_url = url.clone();
+    runtime_url.set_username("aw_foundation_runtime").unwrap();
+    runtime_url
+        .set_password(Some("foundation-runtime-fixture"))
+        .unwrap();
+    migrate(migration_url.as_str());
+    admin_sql(
+        &admin,
+        "
+        GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
+        GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
+        GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
+            TO aw_foundation_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;
+        ",
+    )
+    .await;
+
+    let root = TempRoot(env::temp_dir().join(format!("aw-artifacts-{}", Uuid::new_v4())));
+    fs::create_dir(&root.0).unwrap();
+    assert_eq!(
+        aw_persistence::local_store::write_new(&root.0, "../escaped", b"nope"),
+        Err(aw_persistence::local_store::StoreError::Rejected)
+    );
+    assert_eq!(
+        aw_persistence::local_store::write_new(&root.0, "/tmp/aw-absolute-escape", b"nope"),
+        Err(aw_persistence::local_store::StoreError::Rejected)
+    );
+    assert!(!root.0.join("escaped").exists());
+    #[cfg(unix)]
+    {
+        let outside = TempRoot(env::temp_dir().join(format!("aw-outside-{}", Uuid::new_v4())));
+        fs::create_dir(&outside.0).unwrap();
+        std::os::unix::fs::symlink(&outside.0, root.0.join("staging")).unwrap();
+        assert_eq!(
+            aw_persistence::local_store::write_new(&root.0, "staging/file.part", b"bytes"),
+            Err(aw_persistence::local_store::StoreError::Rejected)
+        );
+        assert!(fs::read_dir(&outside.0).unwrap().next().is_none());
+        fs::remove_file(root.0.join("staging")).unwrap();
+    }
+
+    let hub = Hub::launch(runtime_url.as_str(), root.0.to_str().unwrap()).await;
+    let created = hub
+        .client
+        .post(format!("{}/v1/auth/bootstrap", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "setup_secret": BOOTSTRAP_SECRET,
+            "email": "owner@example.test",
+            "password": PASSWORD,
+            "display_name": "Owner",
+            "workspace_name": "Primary"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cookie = created.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let bootstrap = json_at(created, StatusCode::CREATED).await;
+    let workspace = bootstrap["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let csrf = bootstrap["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    async fn project(hub: &Hub, cookie: &str, csrf: &str, workspace: &str, name: &str) -> String {
+        let response = hub
+            .client
+            .post(format!("{}/v1/workspaces/{workspace}/projects", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .json(&json!({ "name": name, "review_policy": {} }))
+            .send()
+            .await
+            .unwrap();
+        json_at(response, StatusCode::CREATED).await["project_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    let visible = project(&hub, &cookie, &csrf, &workspace, "Visible").await;
+    let hidden = project(&hub, &cookie, &csrf, &workspace, "Hidden").await;
+
+    async fn mutate(
+        hub: &Hub,
+        cookie: &str,
+        csrf: &str,
+        path: &str,
+        body: Value,
+        status: StatusCode,
+    ) -> Value {
+        let response = hub
+            .client
+            .post(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        json_at(response, status).await
+    }
+    let secret = "; rm -rf / && $(reboot)";
+    let concealed = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "hidden-ledger-token",
+            "reason": "Keep this out of the other member's search.",
+            "project_id": hidden,
+            "body": "hidden-ledger-token is not a command"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(concealed["status"], "draft");
+    assert_ne!(concealed["status"], "active");
+
+    let invited = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/invitations"),
+        json!({ "email": "member@example.test", "role": "member" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let accepted = hub
+        .client
+        .post(format!("{}/v1/auth/invitations/accept", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "invite_secret": invited["invite_secret"],
+            "email": "member@example.test",
+            "password": PASSWORD,
+            "display_name": "Member"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let member_cookie = accepted.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let accepted = json_at(accepted, StatusCode::OK).await;
+    let member_id = accepted["identity"]["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/projects/{visible}/grants"),
+        json!({ "principal_id": member_id, "authority": { "scopes": ["projects.read"] } }),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    let member_search = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/search?q=hidden-ledger-token",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &member_cookie)
+        .send()
+        .await
+        .unwrap();
+    let member_search = json_at(member_search, StatusCode::OK).await;
+    assert!(member_search["items"].as_array().unwrap().is_empty());
+    let concealed_id = concealed["knowledge_id"].as_str().unwrap();
+    let hidden_get = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/knowledge/{concealed_id}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &member_cookie)
+        .send()
+        .await
+        .unwrap();
+    let hidden_get = json_at(hidden_get, StatusCode::NOT_FOUND).await;
+    assert_eq!(hidden_get["error"]["code"], "not_found");
+    let owner_search = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/search?q=hidden-ledger-token",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let owner_search = json_at(owner_search, StatusCode::OK).await;
+    assert_eq!(owner_search["items"][0]["title"], "hidden-ledger-token");
+
+    let created_note = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "Runbook note",
+            "reason": "Record the stored instruction.",
+            "project_id": visible,
+            "body": secret
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created_note["body"], secret);
+    assert_eq!(created_note["status"], "draft");
+    let note_id = created_note["knowledge_id"].as_str().unwrap().to_owned();
+    let first_version = created_note["knowledge_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let promoted = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{note_id}/promote"),
+        json!({
+            "expected_revision": created_note["revision"],
+            "knowledge_version_id": first_version,
+            "reason": "Submit the stored note."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(promoted["status"], "proposed");
+    let approved = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{note_id}/approve"),
+        json!({
+            "expected_revision": promoted["revision"],
+            "knowledge_version_id": first_version,
+            "reason": "Activate the stored note."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(approved["status"], "active");
+    assert_eq!(approved["current"], true);
+    let revised = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{note_id}/versions"),
+        json!({
+            "expected_revision": approved["revision"],
+            "title": "Runbook note",
+            "reason": "Append a later draft.",
+            "body": "beta-token stays data"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(revised["status"], "draft");
+    let second_version = revised["knowledge_version_id"].as_str().unwrap().to_owned();
+    let proposed = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{note_id}/promote"),
+        json!({
+            "expected_revision": revised["revision"],
+            "knowledge_version_id": second_version,
+            "reason": "Submit the later draft."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let current = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{note_id}/approve"),
+        json!({
+            "expected_revision": proposed["revision"],
+            "knowledge_version_id": second_version,
+            "reason": "Replace the stored note."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(current["status"], "active");
+    assert_eq!(current["body"], "beta-token stays data");
+    let history = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/knowledge/{note_id}/versions/{first_version}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let history = json_at(history, StatusCode::OK).await;
+    assert_eq!(history["status"], "superseded");
+    assert_eq!(history["body"], secret);
+    assert_eq!(history["replaced_by"], second_version);
+
+    let decision = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge"),
+        json!({
+            "kind": "decision",
+            "title": "Architecture decision",
+            "reason": "An author cannot activate this.",
+            "project_id": visible,
+            "body": "Keep the decision independent."
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let decision_id = decision["knowledge_id"].as_str().unwrap();
+    let decision_version = decision["knowledge_version_id"].as_str().unwrap();
+    let decision_proposed = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{decision_id}/promote"),
+        json!({
+            "expected_revision": decision["revision"],
+            "knowledge_version_id": decision_version,
+            "reason": "Submit the decision."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let self_approval = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{decision_id}/approve"),
+        json!({
+            "expected_revision": decision_proposed["revision"],
+            "knowledge_version_id": decision_version,
+            "reason": "The author must not activate it."
+        }),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(self_approval["error"]["code"], "permission_denied");
+    let admin_invite = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/invitations"),
+        json!({ "email": "admin@example.test", "role": "admin" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let admin_accepted = hub
+        .client
+        .post(format!("{}/v1/auth/invitations/accept", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "invite_secret": admin_invite["invite_secret"],
+            "email": "admin@example.test",
+            "password": PASSWORD,
+            "display_name": "Admin"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let admin_cookie = admin_accepted.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let admin_accepted = json_at(admin_accepted, StatusCode::OK).await;
+    let admin_csrf = admin_accepted["identity"]["csrf_token"].as_str().unwrap();
+    let admin_id = admin_accepted["identity"]["principal_id"].as_str().unwrap();
+    mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/projects/{visible}/grants"),
+        json!({ "principal_id": admin_id, "authority": { "scopes": ["knowledge.approve", "projects.read"] } }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let admin_approved = mutate(
+        &hub,
+        &admin_cookie,
+        admin_csrf,
+        &format!("/v1/workspaces/{workspace}/knowledge/{decision_id}/approve"),
+        json!({
+            "expected_revision": decision_proposed["revision"],
+            "knowledge_version_id": decision_version,
+            "reason": "An independent admin activates it."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(admin_approved["status"], "active");
+
+    let task = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/tasks"),
+        json!({
+            "project_id": visible,
+            "title": "Context task",
+            "description": "Stored task text.",
+            "priority": 0,
+            "acceptance_criteria": ["context stays explicit"]
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap();
+    sqlx::query(
+        "INSERT INTO aw.task_knowledge (workspace_id, task_id, knowledge_version_id, required)
+         VALUES ($1, $2, $3, true)",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(task_id).unwrap())
+    .bind(Uuid::parse_str(&first_version).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let context = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{task_id}/context",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let context = json_at(context, StatusCode::OK).await;
+    assert!(
+        context["missing_required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("stale"))
+    );
+    let stale_check = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/tasks/{task_id}/context/check"),
+        json!({
+            "context_version": "v1.00000000000000000000000000000000",
+            "task_revision": context["task_revision"]
+        }),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale_check["error"]["code"], "context_stale");
+    let fresh = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{task_id}/context/check",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({
+            "context_version": context["context_version"],
+            "task_revision": context["task_revision"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let fresh = json_at(fresh, StatusCode::OK).await;
+    assert_eq!(fresh["context_version"], context["context_version"]);
+    let rendered = fresh.to_string();
+    assert!(rendered.contains(secret));
+    assert!(!rendered.contains("generated summary"));
+    sqlx::query(
+        "INSERT INTO aw.task_knowledge (workspace_id, task_id, knowledge_version_id, required)
+         VALUES ($1, $2, $3, true)",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(task_id).unwrap())
+    .bind(Uuid::parse_str(concealed["knowledge_version_id"].as_str().unwrap()).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let member_context = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{task_id}/context",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &member_cookie)
+        .send()
+        .await
+        .unwrap();
+    let member_context = json_at(member_context, StatusCode::OK).await;
+    assert!(
+        member_context["missing_required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unknown"))
+    );
+    assert!(!member_context.to_string().contains("hidden-ledger-token"));
+
+    let good = b"artifact-bytes-v1";
+    let good_sha = hex(&Sha256::digest(good));
+    let bad_upload = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/artifact-uploads"),
+        json!({
+            "name": "evidence.bin",
+            "media_type": "text/plain",
+            "size_bytes": good.len().to_string(),
+            "sha256": good_sha,
+            "project_id": visible
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let bad_id = bad_upload["upload_id"].as_str().unwrap();
+    let mismatch = hub
+        .client
+        .put(format!(
+            "{}/v1/workspaces/{workspace}/artifact-uploads/{bad_id}/content",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/octet-stream")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .body(b"different".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let mismatch = json_at(mismatch, StatusCode::UNPROCESSABLE_ENTITY).await;
+    assert_eq!(mismatch["error"]["code"], "integrity_mismatch");
+    let versions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM aw.artifact_versions WHERE workspace_id = $1")
+            .bind(Uuid::parse_str(&workspace).unwrap())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(versions, 0);
+
+    let upload = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/artifact-uploads"),
+        json!({
+            "name": "evidence.bin",
+            "media_type": "text/plain",
+            "size_bytes": good.len().to_string(),
+            "sha256": good_sha,
+            "project_id": visible
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let upload_id = upload["upload_id"].as_str().unwrap();
+    let staged = hub
+        .client
+        .put(format!(
+            "{}/v1/workspaces/{workspace}/artifact-uploads/{upload_id}/content",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/octet-stream")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .body(good.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let staged = json_at(staged, StatusCode::OK).await;
+    assert_eq!(staged["status"], "staged");
+    let unpublished: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM aw.artifact_versions WHERE workspace_id = $1")
+            .bind(Uuid::parse_str(&workspace).unwrap())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        unpublished, 0,
+        "a crash before publish must leave the upload unpublished"
+    );
+    let published = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/artifact-uploads/{upload_id}/publish"),
+        json!({}),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(published["sha256"], good_sha);
+    let artifact_id = published["artifact_id"].as_str().unwrap();
+    let version_id = published["artifact_version_id"].as_str().unwrap();
+    let downloaded = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/artifacts/{artifact_id}/versions/{version_id}/content",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_eq!(
+        downloaded.headers().get("content-type").unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        downloaded.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(downloaded.bytes().await.unwrap().as_ref(), good);
+    let tombstone = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("/v1/workspaces/{workspace}/artifacts/{artifact_id}/versions/{version_id}/tombstone"),
+        json!({ "expected_revision": published["revision"], "reason": "Retain the history without serving bytes." }),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(tombstone.get("tombstoned_at").is_some());
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM aw.artifact_versions WHERE workspace_id = $1 AND artifact_version_id = $2",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(version_id).unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(retained, 1);
+    let withdrawn = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/artifacts/{artifact_id}/versions/{version_id}/content",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(withdrawn.status(), StatusCode::NOT_FOUND);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

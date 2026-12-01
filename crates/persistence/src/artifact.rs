@@ -1,0 +1,1267 @@
+//! Artifact upload, private staging, and digest-checked publication.
+//! A crash after staging and before the version insert leaves the upload unpublished.
+
+use std::path::PathBuf;
+
+use aw_application::{
+    artifact::{
+        ArtifactStore, CreateUpload, Download, PublishUpload, ReadArtifact, StageBytes,
+        TombstoneVersion,
+    },
+    operation::OperationKind,
+    task::{ProofClass, TaskConflict, TaskFailure, TaskOutcome},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use subtle::ConstantTimeEq;
+use time::Duration;
+use uuid::Uuid;
+
+use crate::local_store::{self, StoreError};
+use crate::mutate::{self, Mutation};
+use crate::task::{self, Gate};
+
+const MAX_BLOB: i64 = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct ArtifactAdapter {
+    pool: PgPool,
+    root: Option<PathBuf>,
+}
+
+impl ArtifactAdapter {
+    pub fn new(pool: PgPool, root: Option<PathBuf>) -> Self {
+        Self { pool, root }
+    }
+
+    fn root(&self) -> Result<&PathBuf, TaskFailure> {
+        self.root.as_ref().ok_or(TaskFailure::Unavailable)
+    }
+}
+
+impl ArtifactStore for ArtifactAdapter {
+    async fn create_upload(&self, command: CreateUpload) -> Result<TaskOutcome, TaskFailure> {
+        let _ = self.root()?;
+        let name = checked_name(&command.name)?;
+        let media = checked_media(&command.media_type)?;
+        let sha = decode_sha(&command.sha256_hex)?;
+        if command.size_bytes < 0 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        if command.size_bytes > MAX_BLOB {
+            return Err(TaskFailure::PayloadTooLarge);
+        }
+        if command.artifact_id.is_some() != command.expected_artifact_revision.is_some() {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        if command.task_id.is_some() != command.expected_task_revision.is_some()
+            || command.task_id.is_some() != command.ownership.is_some()
+        {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let project_id = command.project_id.map(task::uuid_of);
+        let artifact_id = command.artifact_id.map(task::uuid_of);
+        let folder_id = command.folder_id.map(task::uuid_of);
+        let task_id = command.task_id.map(task::uuid_of);
+        let digest = task::fingerprint(
+            OperationKind::CreateArtifactUpload.as_str(),
+            &json!({
+                "artifact_id": artifact_id.map(|id| id.to_string()),
+                "expected_artifact_revision": command.expected_artifact_revision,
+                "expected_task_revision": command.expected_task_revision,
+                "folder_id": folder_id.map(|id| id.to_string()),
+                "generation": command.ownership.as_ref().map(|item| item.generation),
+                "media_type": media,
+                "name": name,
+                "project_id": project_id.map(|id| id.to_string()),
+                "sha256": command.sha256_hex,
+                "size_bytes": command.size_bytes,
+                "task_id": task_id.map(|id| id.to_string()),
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if let Some(prior) = mutate::replay_authorized(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            aw_domain::identity::Action::ArtifactsRead,
+        )
+        .await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let presented = credential_of(&access)?;
+        let (artifact_id, revision, project_id) = if let Some(artifact_id) = artifact_id {
+            let row = lock_artifact(&mut tx, workspace_id, artifact_id).await?;
+            require_artifact(
+                &mut tx,
+                &access,
+                workspace_id,
+                row.project_id,
+                aw_domain::identity::Action::ArtifactsWrite,
+                at,
+            )
+            .await?;
+            if row.revision != command.expected_artifact_revision.unwrap_or(0) || row.archived {
+                return Err(TaskFailure::Conflict(TaskConflict::Revision));
+            }
+            (artifact_id, row.revision, row.project_id)
+        } else {
+            require_artifact(
+                &mut tx,
+                &access,
+                workspace_id,
+                project_id,
+                aw_domain::identity::Action::ArtifactsWrite,
+                at,
+            )
+            .await?;
+            let artifact_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO aw.artifacts (
+                    workspace_id, artifact_id, project_id, folder_id, created_by_principal_id,
+                    name, revision, created_at
+                 ) VALUES ($1,$2,$3,$4,$5,$6,1,$7)",
+            )
+            .bind(workspace_id)
+            .bind(artifact_id)
+            .bind(project_id)
+            .bind(folder_id)
+            .bind(access.principal_id)
+            .bind(&name)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+            sqlx::query(
+                "INSERT INTO aw.workspace_objects (workspace_id, object_id, object_type, project_id)
+                 VALUES ($1, $2, 'artifact', $3)",
+            )
+            .bind(workspace_id)
+            .bind(artifact_id)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+            (artifact_id, 1, project_id)
+        };
+        if let Some(folder_id) = folder_id {
+            let folder_project: Option<Option<Uuid>> = sqlx::query_scalar(
+                "SELECT project_id FROM aw.folders WHERE workspace_id = $1 AND folder_id = $2 AND archived_at IS NULL",
+            )
+            .bind(workspace_id)
+            .bind(folder_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+            if folder_project != Some(project_id) {
+                return Err(TaskFailure::Unprocessable("invalid_reference"));
+            }
+        }
+        let (attempt_id, generation) = if let Some(task_id) = task_id {
+            fence_task(
+                &mut tx,
+                &access,
+                workspace_id,
+                task_id,
+                command.expected_task_revision,
+                command.ownership.as_ref(),
+                at,
+            )
+            .await?
+        } else {
+            (None, None)
+        };
+        let personal: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.artifact_uploads
+             WHERE workspace_id = $1 AND created_by_principal_id = $2 AND state IN ('pending', 'staged')",
+        )
+        .bind(workspace_id)
+        .bind(access.principal_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let workspace_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.artifact_uploads
+             WHERE workspace_id = $1 AND state IN ('pending', 'staged')",
+        )
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if personal >= 4 || workspace_count >= 16 {
+            return Err(TaskFailure::Conflict(TaskConflict::Quota));
+        }
+        let upload_id = Uuid::new_v4();
+        let expires = at + Duration::hours(24);
+        sqlx::query(
+            "INSERT INTO aw.artifact_uploads (
+                workspace_id, upload_id, artifact_id, created_by_principal_id, api_token_id, user_id,
+                web_session_id, task_id, attempt_id, generation, expected_task_revision,
+                expected_artifact_revision, expected_sha256, expected_byte_count, state, created_at, expires_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending',$15,$16)",
+        )
+        .bind(workspace_id)
+        .bind(upload_id)
+        .bind(artifact_id)
+        .bind(access.principal_id)
+        .bind(presented.token_id)
+        .bind(presented.user_id)
+        .bind(presented.session_id)
+        .bind(task_id)
+        .bind(attempt_id)
+        .bind(generation)
+        .bind(command.expected_task_revision)
+        .bind(revision)
+        .bind(&sha)
+        .bind(command.size_bytes)
+        .bind(at)
+        .bind(expires)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let body = upload_body(
+            upload_id,
+            expires,
+            "awaiting_bytes",
+            command.size_bytes,
+            &command.sha256_hex,
+        );
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::CreateArtifactUpload,
+                fingerprint: &digest,
+                target_type: "artifact",
+                target_id: artifact_id,
+                project_id,
+                status: 201,
+                body,
+                succeeded: true,
+                action: "artifacts.write",
+                version: revision,
+                reason: None,
+                event_type: None,
+                change: "created",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn stage_bytes(&self, command: StageBytes) -> Result<TaskOutcome, TaskFailure> {
+        let root = self.root()?.clone();
+        if command.bytes.len() as u64 > local_store::MAX_BLOB_BYTES {
+            return Err(TaskFailure::PayloadTooLarge);
+        }
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let upload_id = task::uuid_of(command.upload_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let digest = task::fingerprint(
+            OperationKind::StageArtifactBytes.as_str(),
+            &json!({
+                "byte_count": command.bytes.len(),
+                "sha256": hex(&Sha256::digest(&command.bytes)),
+                "upload_id": upload_id.to_string(),
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if let Some(prior) = mutate::replay_authorized(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            aw_domain::identity::Action::ArtifactsRead,
+        )
+        .await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let upload = lock_upload(&mut tx, workspace_id, upload_id).await?;
+        if upload.principal_id != access.principal_id {
+            return Err(TaskFailure::NotFound);
+        }
+        let artifact = lock_artifact(&mut tx, workspace_id, upload.artifact_id).await?;
+        require_artifact(
+            &mut tx,
+            &access,
+            workspace_id,
+            artifact.project_id,
+            aw_domain::identity::Action::ArtifactsWrite,
+            at,
+        )
+        .await?;
+        if upload.expires <= at
+            || matches!(upload.state.as_str(), "failed" | "expired" | "published")
+        {
+            return Err(TaskFailure::Conflict(TaskConflict::UploadState));
+        }
+        let actual = Sha256::digest(&command.bytes);
+        let matches = command.bytes.len() as i64 == upload.size
+            && bool::from(actual.as_slice().ct_eq(upload.sha.as_slice()));
+        if !matches {
+            mark_upload(
+                &mut tx,
+                workspace_id,
+                upload_id,
+                "failed",
+                Some("integrity_mismatch"),
+                at,
+            )
+            .await?;
+            return finish_upload(
+                tx,
+                &access,
+                workspace_id,
+                operation_id,
+                &digest,
+                upload.artifact_id,
+                artifact,
+                TaskFailure::Unprocessable("integrity_mismatch"),
+                at,
+            )
+            .await;
+        }
+        let key = local_store::staging_key(workspace_id, upload_id);
+        let write = local_store::write_new(&root, &key, &command.bytes);
+        match write {
+            Ok(()) => {}
+            Err(StoreError::Exists) => {
+                let stored = local_store::read_file(&root, &key).map_err(store_failure)?;
+                if stored != command.bytes {
+                    mark_upload(
+                        &mut tx,
+                        workspace_id,
+                        upload_id,
+                        "failed",
+                        Some("integrity_mismatch"),
+                        at,
+                    )
+                    .await?;
+                    return finish_upload(
+                        tx,
+                        &access,
+                        workspace_id,
+                        operation_id,
+                        &digest,
+                        upload.artifact_id,
+                        artifact,
+                        TaskFailure::Unprocessable("integrity_mismatch"),
+                        at,
+                    )
+                    .await;
+                }
+            }
+            Err(error) => return Err(store_failure(error)),
+        }
+        if upload.state == "pending" {
+            mark_upload(&mut tx, workspace_id, upload_id, "staged", None, at).await?;
+        }
+        let body = upload_body(
+            upload_id,
+            upload.expires,
+            "staged",
+            upload.size,
+            &hex(&upload.sha),
+        );
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::StageArtifactBytes,
+                fingerprint: &digest,
+                target_type: "artifact",
+                target_id: upload.artifact_id,
+                project_id: artifact.project_id,
+                status: 200,
+                body,
+                succeeded: true,
+                action: "artifacts.write",
+                version: artifact.revision,
+                reason: None,
+                event_type: None,
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn publish(&self, command: PublishUpload) -> Result<TaskOutcome, TaskFailure> {
+        let root = self.root()?.clone();
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let upload_id = task::uuid_of(command.upload_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let digest = task::fingerprint(
+            OperationKind::PublishArtifact.as_str(),
+            &json!({
+                "expected_artifact_revision": command.expected_artifact_revision,
+                "expected_task_revision": command.expected_task_revision,
+                "upload_id": upload_id.to_string(),
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if let Some(prior) = mutate::replay_authorized(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            aw_domain::identity::Action::ArtifactsRead,
+        )
+        .await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let upload = lock_upload(&mut tx, workspace_id, upload_id).await?;
+        if upload.principal_id != access.principal_id {
+            return Err(TaskFailure::NotFound);
+        }
+        let artifact = lock_artifact(&mut tx, workspace_id, upload.artifact_id).await?;
+        require_artifact(
+            &mut tx,
+            &access,
+            workspace_id,
+            artifact.project_id,
+            aw_domain::identity::Action::ArtifactsWrite,
+            at,
+        )
+        .await?;
+        if upload.state != "staged" {
+            return Err(TaskFailure::Conflict(TaskConflict::UploadState));
+        }
+        if let Some(expected) = command.expected_artifact_revision
+            && expected != artifact.revision
+        {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        if artifact.revision != upload.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        let staging = local_store::staging_key(workspace_id, upload_id);
+        let blob = local_store::blob_key(workspace_id, &hex(&upload.sha)).map_err(store_failure)?;
+        if let Err(error) =
+            local_store::publish_digest(&root, &staging, &blob, &upload.sha, upload.size as u64)
+        {
+            if error == StoreError::Mismatch {
+                mark_upload(
+                    &mut tx,
+                    workspace_id,
+                    upload_id,
+                    "failed",
+                    Some("integrity_mismatch"),
+                    at,
+                )
+                .await?;
+                return finish_upload(
+                    tx,
+                    &access,
+                    workspace_id,
+                    operation_id,
+                    &digest,
+                    upload.artifact_id,
+                    artifact,
+                    TaskFailure::Unprocessable("integrity_mismatch"),
+                    at,
+                )
+                .await;
+            }
+            return Err(store_failure(error));
+        }
+        let verified = local_store::read_digest(&root, &blob, &upload.sha, upload.size as u64)
+            .map_err(store_failure)?;
+        if verified.len() as i64 != upload.size {
+            return Err(TaskFailure::Unprocessable("integrity_mismatch"));
+        }
+        let version_id = Uuid::new_v4();
+        let next_version: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM aw.artifact_versions
+             WHERE workspace_id = $1 AND artifact_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(upload.artifact_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.artifact_blobs (workspace_id, sha256, byte_count, state, verified_at)
+             VALUES ($1, $2, $3, 'available', $4)
+             ON CONFLICT (workspace_id, sha256) DO NOTHING",
+        )
+        .bind(workspace_id)
+        .bind(&upload.sha)
+        .bind(upload.size)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let blob_state: String = sqlx::query_scalar(
+            "SELECT state FROM aw.artifact_blobs WHERE workspace_id = $1 AND sha256 = $2 FOR UPDATE",
+        )
+        .bind(workspace_id)
+        .bind(&upload.sha)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if blob_state != "available" {
+            return Err(TaskFailure::Conflict(TaskConflict::UploadState));
+        }
+        sqlx::query(
+            "INSERT INTO aw.artifact_versions (
+                workspace_id, artifact_version_id, artifact_id, upload_id, version,
+                published_by_principal_id, sha256, byte_count, media_type, published_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(workspace_id)
+        .bind(version_id)
+        .bind(upload.artifact_id)
+        .bind(upload_id)
+        .bind(next_version)
+        .bind(access.principal_id)
+        .bind(&upload.sha)
+        .bind(upload.size)
+        .bind(&upload.media)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.artifact_blob_refs (workspace_id, artifact_version_id, sha256)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(workspace_id)
+        .bind(version_id)
+        .bind(&upload.sha)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        mark_upload(&mut tx, workspace_id, upload_id, "published", None, at).await?;
+        let revision = bump_artifact(&mut tx, workspace_id, upload.artifact_id).await?;
+        let body = version_body(
+            upload.artifact_id,
+            version_id,
+            revision,
+            &artifact.name,
+            &upload.media,
+            upload.size,
+            &hex(&upload.sha),
+            at,
+            access.principal_id,
+            &access.kind.to_string(),
+            None,
+        );
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::PublishArtifact,
+                fingerprint: &digest,
+                target_type: "artifact",
+                target_id: upload.artifact_id,
+                project_id: artifact.project_id,
+                status: 201,
+                body,
+                succeeded: true,
+                action: "artifacts.write",
+                version: revision,
+                reason: None,
+                event_type: artifact.project_id.map(|_| "artifact.published"),
+                change: "created",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn read_version(&self, command: ReadArtifact) -> Result<TaskOutcome, TaskFailure> {
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let artifact_id = task::uuid_of(command.artifact_id);
+        let version_id = task::uuid_of(command.artifact_version_id);
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, false).await?;
+        let Some(body) =
+            load_version(&mut tx, &access, workspace_id, artifact_id, version_id, at).await?
+        else {
+            return Err(TaskFailure::NotFound);
+        };
+        let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+        tx.commit().await.map_err(task::unavailable)?;
+        Ok(TaskOutcome {
+            status: 200,
+            body_json,
+            replay: false,
+        })
+    }
+
+    async fn download(&self, command: ReadArtifact) -> Result<Download, TaskFailure> {
+        let root = self.root()?.clone();
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let artifact_id = task::uuid_of(command.artifact_id);
+        let version_id = task::uuid_of(command.artifact_version_id);
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, false).await?;
+        let row = sqlx::query(
+            "SELECT a.project_id, a.archived_at IS NOT NULL, v.sha256, v.byte_count, v.withdrawn_at IS NOT NULL,
+                    b.state
+             FROM aw.artifact_versions v
+             JOIN aw.artifacts a ON a.workspace_id = v.workspace_id AND a.artifact_id = v.artifact_id
+             JOIN aw.artifact_blobs b ON b.workspace_id = v.workspace_id AND b.sha256 = v.sha256
+             WHERE v.workspace_id = $1 AND v.artifact_id = $2 AND v.artifact_version_id = $3",
+        )
+        .bind(workspace_id)
+        .bind(artifact_id)
+        .bind(version_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let Some(row) = row else {
+            return Err(TaskFailure::NotFound);
+        };
+        let project_id: Option<Uuid> = row.try_get(0).map_err(task::unavailable)?;
+        let archived: bool = row.try_get(1).map_err(task::unavailable)?;
+        let sha: Vec<u8> = row.try_get(2).map_err(task::unavailable)?;
+        let size: i64 = row.try_get(3).map_err(task::unavailable)?;
+        let withdrawn: bool = row.try_get(4).map_err(task::unavailable)?;
+        let state: String = row.try_get(5).map_err(task::unavailable)?;
+        if archived || withdrawn {
+            return Err(TaskFailure::NotFound);
+        }
+        require_artifact(
+            &mut tx,
+            &access,
+            workspace_id,
+            project_id,
+            aw_domain::identity::Action::ArtifactsRead,
+            at,
+        )
+        .await?;
+        if state != "available" {
+            return Err(TaskFailure::Unprocessable("integrity_mismatch"));
+        }
+        let key = local_store::blob_key(workspace_id, &hex(&sha)).map_err(store_failure)?;
+        let bytes = local_store::read_digest(&root, &key, &sha, size as u64).map_err(|error| {
+            if error == StoreError::Mismatch {
+                TaskFailure::Unprocessable("integrity_mismatch")
+            } else {
+                store_failure(error)
+            }
+        })?;
+        tx.commit().await.map_err(task::unavailable)?;
+        Ok(Download { bytes })
+    }
+
+    async fn tombstone(&self, command: TombstoneVersion) -> Result<TaskOutcome, TaskFailure> {
+        if command.expected_revision < 1 || checked_reason(&command.reason).is_err() {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let artifact_id = task::uuid_of(command.artifact_id);
+        let version_id = task::uuid_of(command.artifact_version_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let digest = task::fingerprint(
+            OperationKind::TombstoneArtifact.as_str(),
+            &json!({
+                "artifact_id": artifact_id.to_string(),
+                "artifact_version_id": version_id.to_string(),
+                "expected_revision": command.expected_revision,
+                "reason": command.reason,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if let Some(prior) = mutate::replay_authorized(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            aw_domain::identity::Action::ArtifactsRead,
+        )
+        .await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let artifact = lock_artifact(&mut tx, workspace_id, artifact_id).await?;
+        require_artifact(
+            &mut tx,
+            &access,
+            workspace_id,
+            artifact.project_id,
+            aw_domain::identity::Action::ArtifactsDelete,
+            at,
+        )
+        .await?;
+        if artifact.revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        let row = sqlx::query(
+            "SELECT v.sha256, v.byte_count, v.media_type, v.published_at, v.withdrawn_at IS NOT NULL,
+                    v.published_by_principal_id, p.kind
+             FROM aw.artifact_versions v
+             JOIN aw.principals p ON p.workspace_id = v.workspace_id AND p.principal_id = v.published_by_principal_id
+             WHERE v.workspace_id = $1 AND v.artifact_id = $2 AND v.artifact_version_id = $3
+             FOR UPDATE OF v",
+        )
+        .bind(workspace_id)
+        .bind(artifact_id)
+        .bind(version_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let Some(row) = row else {
+            return Err(TaskFailure::NotFound);
+        };
+        let withdrawn: bool = row.try_get(4).map_err(task::unavailable)?;
+        if withdrawn {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        let pinned: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.artifact_pins
+             WHERE workspace_id = $1 AND artifact_version_id = $2 AND released_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(version_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if pinned > 0 {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        sqlx::query(
+            "UPDATE aw.artifact_versions SET withdrawn_at = $3
+             WHERE workspace_id = $1 AND artifact_version_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(version_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let revision = bump_artifact(&mut tx, workspace_id, artifact_id).await?;
+        let sha: Vec<u8> = row.try_get(0).map_err(task::unavailable)?;
+        let size: i64 = row.try_get(1).map_err(task::unavailable)?;
+        let media: String = row.try_get(2).map_err(task::unavailable)?;
+        let published: time::OffsetDateTime = row.try_get(3).map_err(task::unavailable)?;
+        let author_id: Uuid = row.try_get(5).map_err(task::unavailable)?;
+        let author_kind: String = row.try_get(6).map_err(task::unavailable)?;
+        let body = version_body(
+            artifact_id,
+            version_id,
+            revision,
+            &artifact.name,
+            &media,
+            size,
+            &hex(&sha),
+            published,
+            author_id,
+            &author_kind,
+            Some(at),
+        );
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::TombstoneArtifact,
+                fingerprint: &digest,
+                target_type: "artifact",
+                target_id: artifact_id,
+                project_id: artifact.project_id,
+                status: 200,
+                body,
+                succeeded: true,
+                action: "artifacts.delete",
+                version: revision,
+                reason: Some(command.reason.as_str()),
+                event_type: artifact.project_id.map(|_| "artifact.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+}
+
+struct ArtifactRow {
+    project_id: Option<Uuid>,
+    revision: i64,
+    name: String,
+    archived: bool,
+}
+
+struct UploadRow {
+    artifact_id: Uuid,
+    principal_id: Uuid,
+    sha: Vec<u8>,
+    size: i64,
+    state: String,
+    expires: time::OffsetDateTime,
+    expected_revision: i64,
+    media: String,
+}
+
+async fn lock_artifact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<ArtifactRow, TaskFailure> {
+    let row = sqlx::query(
+        "SELECT project_id, revision, name, archived_at IS NOT NULL
+         FROM aw.artifacts WHERE workspace_id = $1 AND artifact_id = $2 FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(artifact_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some(row) = row else {
+        return Err(TaskFailure::NotFound);
+    };
+    Ok(ArtifactRow {
+        project_id: row.try_get(0).map_err(task::unavailable)?,
+        revision: row.try_get(1).map_err(task::unavailable)?,
+        name: row.try_get(2).map_err(task::unavailable)?,
+        archived: row.try_get(3).map_err(task::unavailable)?,
+    })
+}
+
+async fn lock_upload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    upload_id: Uuid,
+) -> Result<UploadRow, TaskFailure> {
+    let row = sqlx::query(
+        "SELECT artifact_id, created_by_principal_id, expected_sha256, expected_byte_count,
+                state, expires_at, expected_artifact_revision
+         FROM aw.artifact_uploads
+         WHERE workspace_id = $1 AND upload_id = $2
+         FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(upload_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some(row) = row else {
+        return Err(TaskFailure::NotFound);
+    };
+    Ok(UploadRow {
+        artifact_id: row.try_get(0).map_err(task::unavailable)?,
+        principal_id: row.try_get(1).map_err(task::unavailable)?,
+        sha: row.try_get(2).map_err(task::unavailable)?,
+        size: row.try_get(3).map_err(task::unavailable)?,
+        state: row.try_get(4).map_err(task::unavailable)?,
+        expires: row.try_get(5).map_err(task::unavailable)?,
+        expected_revision: row.try_get(6).map_err(task::unavailable)?,
+        media: "application/octet-stream".to_owned(),
+    })
+}
+
+async fn mark_upload(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    upload_id: Uuid,
+    state: &str,
+    failure: Option<&str>,
+    at: time::OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    let finished = matches!(state, "published" | "failed" | "expired");
+    sqlx::query(
+        "UPDATE aw.artifact_uploads
+         SET state = $3, failure_code = $4, finished_at = CASE WHEN $5 THEN $6 ELSE finished_at END
+         WHERE workspace_id = $1 AND upload_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(upload_id)
+    .bind(state)
+    .bind(failure)
+    .bind(finished)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    Ok(())
+}
+
+async fn bump_artifact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<i64, TaskFailure> {
+    sqlx::query_scalar(
+        "UPDATE aw.artifacts SET revision = revision + 1
+         WHERE workspace_id = $1 AND artifact_id = $2 RETURNING revision",
+    )
+    .bind(workspace_id)
+    .bind(artifact_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(task::unavailable)
+}
+
+async fn require_artifact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    action: aw_domain::identity::Action,
+    at: time::OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    let gate = match project_id {
+        Some(project_id) => {
+            task::gate_project(tx, access, workspace_id, project_id, action, at).await?
+        }
+        None => {
+            if access.allows(action) {
+                Gate::Allowed
+            } else {
+                Gate::Hidden
+            }
+        }
+    };
+    task::apply_gate(gate)
+}
+
+async fn fence_task(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    expected_revision: Option<i64>,
+    ownership: Option<&aw_application::artifact::ArtifactOwnership>,
+    at: time::OffsetDateTime,
+) -> Result<(Option<Uuid>, Option<i64>), TaskFailure> {
+    let row = sqlx::query(
+        "SELECT project_id, revision FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 FOR SHARE",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some(row) = row else {
+        return Err(TaskFailure::Unprocessable("invalid_reference"));
+    };
+    let project_id: Uuid = row.try_get(0).map_err(task::unavailable)?;
+    let revision: i64 = row.try_get(1).map_err(task::unavailable)?;
+    require_artifact(
+        tx,
+        access,
+        workspace_id,
+        Some(project_id),
+        aw_domain::identity::Action::ArtifactsWrite,
+        at,
+    )
+    .await?;
+    if Some(revision) != expected_revision {
+        return Err(TaskFailure::Conflict(TaskConflict::Revision));
+    }
+    let Some(ownership) = ownership else {
+        return Ok((None, None));
+    };
+    let live = sqlx::query(
+        "SELECT l.lease_id, l.attempt_id, l.generation, a.owner_principal_id
+         FROM aw.task_leases l
+         JOIN aw.task_attempts a ON a.workspace_id = l.workspace_id AND a.attempt_id = l.attempt_id
+         WHERE l.workspace_id = $1 AND l.task_id = $2 AND l.ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some(live) = live else {
+        return Err(TaskFailure::Conflict(TaskConflict::StaleFence));
+    };
+    let lease_id: Uuid = live.try_get(0).map_err(task::unavailable)?;
+    let attempt_id: Uuid = live.try_get(1).map_err(task::unavailable)?;
+    let generation: i64 = live.try_get(2).map_err(task::unavailable)?;
+    let owner: Uuid = live.try_get(3).map_err(task::unavailable)?;
+    if lease_id != task::uuid_of(ownership.lease_id)
+        || attempt_id != task::uuid_of(ownership.attempt_id)
+        || generation != ownership.generation
+        || owner != access.principal_id
+    {
+        return Err(TaskFailure::Conflict(TaskConflict::StaleFence));
+    }
+    Ok((Some(attempt_id), Some(generation)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_upload(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    digest: &[u8],
+    artifact_id: Uuid,
+    artifact: ArtifactRow,
+    failure: TaskFailure,
+    at: time::OffsetDateTime,
+) -> Result<TaskOutcome, TaskFailure> {
+    mutate::commit(
+        tx,
+        access,
+        workspace_id,
+        operation_id,
+        Mutation {
+            kind: OperationKind::StageArtifactBytes,
+            fingerprint: digest,
+            target_type: "artifact",
+            target_id: artifact_id,
+            project_id: artifact.project_id,
+            status: failure.status(),
+            body: task::failure_body(failure),
+            succeeded: false,
+            action: "artifacts.write",
+            version: artifact.revision,
+            reason: None,
+            event_type: None,
+            change: "updated",
+        },
+        at,
+    )
+    .await
+}
+
+async fn load_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    artifact_id: Uuid,
+    version_id: Uuid,
+    at: time::OffsetDateTime,
+) -> Result<Option<Value>, TaskFailure> {
+    let row = sqlx::query(
+        "SELECT a.project_id, a.name, a.revision, a.archived_at IS NOT NULL, v.sha256, v.byte_count,
+                v.media_type, v.published_at, v.withdrawn_at, v.published_by_principal_id
+         FROM aw.artifact_versions v
+         JOIN aw.artifacts a ON a.workspace_id = v.workspace_id AND a.artifact_id = v.artifact_id
+         WHERE v.workspace_id = $1 AND v.artifact_id = $2 AND v.artifact_version_id = $3",
+    )
+    .bind(workspace_id)
+    .bind(artifact_id)
+    .bind(version_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let project_id: Option<Uuid> = row.try_get(0).map_err(task::unavailable)?;
+    let archived: bool = row.try_get(3).map_err(task::unavailable)?;
+    if archived {
+        return Ok(None);
+    }
+    require_artifact(
+        tx,
+        access,
+        workspace_id,
+        project_id,
+        aw_domain::identity::Action::ArtifactsRead,
+        at,
+    )
+    .await?;
+    let name: String = row.try_get(1).map_err(task::unavailable)?;
+    let revision: i64 = row.try_get(2).map_err(task::unavailable)?;
+    let sha: Vec<u8> = row.try_get(4).map_err(task::unavailable)?;
+    let size: i64 = row.try_get(5).map_err(task::unavailable)?;
+    let media: Option<String> = row.try_get(6).map_err(task::unavailable)?;
+    let published: time::OffsetDateTime = row.try_get(7).map_err(task::unavailable)?;
+    let withdrawn: Option<time::OffsetDateTime> = row.try_get(8).map_err(task::unavailable)?;
+    let author_id: Uuid = row.try_get(9).map_err(task::unavailable)?;
+    let author_kind: String = sqlx::query_scalar(
+        "SELECT kind FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(author_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    Ok(Some(version_body(
+        artifact_id,
+        version_id,
+        revision,
+        &name,
+        media.as_deref().unwrap_or("application/octet-stream"),
+        size,
+        &hex(&sha),
+        published,
+        author_id,
+        &author_kind,
+        withdrawn,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn version_body(
+    artifact_id: Uuid,
+    version_id: Uuid,
+    revision: i64,
+    name: &str,
+    media: &str,
+    size: i64,
+    sha: &str,
+    published: time::OffsetDateTime,
+    author_id: Uuid,
+    author_kind: &str,
+    withdrawn: Option<time::OffsetDateTime>,
+) -> Value {
+    let mut body = json!({
+        "artifact_id": artifact_id.to_string(),
+        "artifact_version_id": version_id.to_string(),
+        "revision": revision.to_string(),
+        "name": name,
+        "media_type": media,
+        "size_bytes": size.to_string(),
+        "sha256": sha,
+        "created_at": task::format_ts(published),
+        "author": {
+            "principal_id": author_id.to_string(),
+            "kind": author_kind,
+        },
+    });
+    if let Some(withdrawn) = withdrawn {
+        body["tombstoned_at"] = json!(task::format_ts(withdrawn));
+    }
+    body
+}
+
+fn upload_body(
+    upload_id: Uuid,
+    expires: time::OffsetDateTime,
+    status: &str,
+    size: i64,
+    sha: &str,
+) -> Value {
+    json!({
+        "upload_id": upload_id.to_string(),
+        "expires_at": task::format_ts(expires),
+        "status": status,
+        "expected_size_bytes": size.to_string(),
+        "expected_sha256": sha,
+    })
+}
+
+struct PresentedCredential {
+    token_id: Option<Uuid>,
+    user_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+}
+
+fn credential_of(access: &task::Access) -> Result<PresentedCredential, TaskFailure> {
+    match access.class {
+        ProofClass::WebSession => Ok(PresentedCredential {
+            token_id: None,
+            user_id: access.user_id,
+            session_id: access.web_session_id,
+        }),
+        ProofClass::Bearer => Ok(PresentedCredential {
+            token_id: access.token_id,
+            user_id: None,
+            session_id: None,
+        }),
+    }
+}
+
+fn store_failure(error: StoreError) -> TaskFailure {
+    match error {
+        StoreError::Rejected | StoreError::Unverified | StoreError::Failed(_) => {
+            TaskFailure::Unavailable
+        }
+        StoreError::Mismatch => TaskFailure::Unprocessable("integrity_mismatch"),
+        StoreError::Exists => TaskFailure::Conflict(TaskConflict::UploadState),
+        StoreError::TooLarge => TaskFailure::PayloadTooLarge,
+    }
+}
+
+fn checked_name(value: &str) -> Result<String, TaskFailure> {
+    let count = value.chars().count();
+    if count == 0
+        || count > 255
+        || value
+            .chars()
+            .any(|char| char.is_control() || matches!(char, '/' | '\\' | '\0'))
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    Ok(value.to_owned())
+}
+
+fn checked_media(value: &str) -> Result<String, TaskFailure> {
+    if value.is_empty()
+        || value.len() > 127
+        || value
+            .chars()
+            .any(|char| char.is_control() || char.is_whitespace())
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    Ok(value.to_owned())
+}
+
+fn checked_reason(value: &str) -> Result<(), TaskFailure> {
+    let count = value.chars().count();
+    if count == 0 || count > 1000 || value.chars().any(char::is_control) {
+        Err(TaskFailure::InvalidRequest)
+    } else {
+        Ok(())
+    }
+}
+
+fn decode_sha(hex_text: &str) -> Result<Vec<u8>, TaskFailure> {
+    if hex_text.len() != 64
+        || !hex_text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let mut out = Vec::with_capacity(32);
+    let bytes = hex_text.as_bytes();
+    let mut index = 0;
+    while index < 64 {
+        let hi = hex_value(bytes[index])?;
+        let lo = hex_value(bytes[index + 1])?;
+        out.push((hi << 4) | lo);
+        index += 2;
+    }
+    Ok(out)
+}
+
+fn hex_value(byte: u8) -> Result<u8, TaskFailure> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(TaskFailure::InvalidRequest),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

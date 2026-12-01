@@ -3,7 +3,10 @@
 use std::future::Future;
 
 pub mod access;
+pub mod artifact;
+pub mod context;
 pub mod identity;
+pub mod knowledge;
 pub mod operation;
 pub mod registry;
 pub mod task;

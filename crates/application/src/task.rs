@@ -44,6 +44,8 @@ pub enum TaskConflict {
     DependencyCycle,
     Resource,
     ScopeChanged,
+    UploadState,
+    Quota,
 }
 
 impl TaskConflict {
@@ -61,6 +63,8 @@ impl TaskConflict {
             Self::DependencyCycle => "dependency_cycle",
             Self::Resource => "resource_conflict",
             Self::ScopeChanged => "scope_changed",
+            Self::UploadState => "upload_state_conflict",
+            Self::Quota => "quota_blocked",
         }
     }
 
@@ -78,6 +82,8 @@ impl TaskConflict {
             Self::DependencyCycle => "The dependency graph would contain a cycle.",
             Self::Resource => "An exclusive resource lock conflicts with this request.",
             Self::ScopeChanged => "The page cursor no longer matches this authorization.",
+            Self::UploadState => "The upload cannot accept this transition.",
+            Self::Quota => "The workspace cannot accept another upload.",
         }
     }
 }
@@ -95,6 +101,7 @@ pub enum TaskFailure {
     Gone(&'static str),
     VersionUnsupported,
     Precondition(&'static str),
+    PayloadTooLarge,
 }
 
 impl TaskFailure {
@@ -109,6 +116,7 @@ impl TaskFailure {
             Self::Conflict(_) => 409,
             Self::Gone(_) => 410,
             Self::Precondition(_) => 412,
+            Self::PayloadTooLarge => 413,
             Self::Unprocessable(_) => 422,
         }
     }
@@ -124,6 +132,7 @@ impl TaskFailure {
             Self::VersionUnsupported => "version_unsupported",
             Self::Conflict(conflict) => conflict.code(),
             Self::Gone(code) | Self::Precondition(code) | Self::Unprocessable(code) => code,
+            Self::PayloadTooLarge => "payload_too_large",
         }
     }
 
@@ -148,6 +157,10 @@ impl TaskFailure {
                 "The requested capability is not available."
             }
             Self::Unprocessable("invalid_reference") => "A referenced object is not valid.",
+            Self::Unprocessable("integrity_mismatch") => {
+                "The bytes do not match the declared digest."
+            }
+            Self::PayloadTooLarge => "The upload exceeds the configured limit.",
             Self::Unprocessable(_) => "The request cannot be processed.",
         }
     }
@@ -415,6 +428,11 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn get_context(
         &self,
         command: ReadTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn check_context(
+        &self,
+        command: crate::context::CheckContext,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn claim_task(

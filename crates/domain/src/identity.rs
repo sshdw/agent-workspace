@@ -39,6 +39,12 @@ pub enum Action {
     ResourcesDeclare,
     ResourcesOverride,
     OperationsRead,
+    KnowledgeRead,
+    KnowledgePublish,
+    KnowledgeApprove,
+    ArtifactsRead,
+    ArtifactsWrite,
+    ArtifactsDelete,
 }
 
 impl Action {
@@ -73,6 +79,12 @@ impl Action {
             Self::ResourcesDeclare => "resources.declare",
             Self::ResourcesOverride => "resources.override",
             Self::OperationsRead => "operations.read",
+            Self::KnowledgeRead => "knowledge.read",
+            Self::KnowledgePublish => "knowledge.publish",
+            Self::KnowledgeApprove => "knowledge.approve",
+            Self::ArtifactsRead => "artifacts.read",
+            Self::ArtifactsWrite => "artifacts.write",
+            Self::ArtifactsDelete => "artifacts.delete",
         }
     }
 }

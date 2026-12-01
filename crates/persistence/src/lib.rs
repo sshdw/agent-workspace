@@ -1,7 +1,11 @@
 //! PostgreSQL adapters and credential storage primitives.
 
+pub mod artifact;
 pub mod credential;
 pub mod identity;
+pub mod knowledge;
+pub mod local_store;
+mod mutate;
 pub mod outbox;
 pub mod resource;
 pub mod task;

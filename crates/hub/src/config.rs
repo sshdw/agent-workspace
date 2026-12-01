@@ -1,4 +1,8 @@
-use std::{env, net::SocketAddr};
+use std::{
+    env,
+    net::SocketAddr,
+    path::{Component, PathBuf},
+};
 
 use aw_persistence::DatabaseOptions;
 use sha2::{Digest, Sha256};
@@ -12,6 +16,7 @@ const BOOTSTRAP_DIGEST: &str = "AW_HUB_BOOTSTRAP_SECRET_DIGEST";
 const TRUSTED_ORIGIN: &str = "AW_HUB_TRUSTED_ORIGIN";
 const CSRF_HMAC_KEY: &str = "AW_HUB_CSRF_HMAC_KEY";
 const DEPLOYMENT_INCARNATION: &str = "AW_HUB_DEPLOYMENT_INCARNATION";
+const ARTIFACT_ROOT: &str = "AW_HUB_ARTIFACT_ROOT";
 
 const ALLOWED: &[&str] = &[
     RUNTIME_DSN,
@@ -21,6 +26,7 @@ const ALLOWED: &[&str] = &[
     TRUSTED_ORIGIN,
     CSRF_HMAC_KEY,
     DEPLOYMENT_INCARNATION,
+    ARTIFACT_ROOT,
 ];
 
 pub enum Config {
@@ -28,6 +34,7 @@ pub enum Config {
         listen: SocketAddr,
         db: DatabaseOptions,
         identity: IdentitySettings,
+        artifact_root: Option<PathBuf>,
     },
     Migrate {
         db: DatabaseOptions,
@@ -173,8 +180,31 @@ impl Config {
             listen,
             db: database(RUNTIME_DSN)?,
             identity: IdentitySettings::load()?,
+            artifact_root: artifact_root()?,
         })
     }
+}
+
+fn artifact_root() -> Result<Option<PathBuf>, &'static str> {
+    let value = match env::var(ARTIFACT_ROOT) {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(env::VarError::NotUnicode(_)) => return Err("invalid AW_HUB_ARTIFACT_ROOT"),
+    };
+    let path = PathBuf::from(&value);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        || value.contains('\0')
+    {
+        return Err("invalid AW_HUB_ARTIFACT_ROOT");
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "invalid AW_HUB_ARTIFACT_ROOT")?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("invalid AW_HUB_ARTIFACT_ROOT");
+    }
+    Ok(Some(path))
 }
 
 impl IdentitySettings {

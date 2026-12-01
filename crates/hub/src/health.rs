@@ -1,4 +1,5 @@
 use std::{
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -7,7 +8,11 @@ use std::{
 };
 
 use aw_application::RuntimeReadiness;
-use aw_persistence::{PostgresReadiness, identity::IdentityAdapter, task::TaskAdapter};
+
+use aw_persistence::{
+    PostgresReadiness, artifact::ArtifactAdapter, identity::IdentityAdapter,
+    knowledge::KnowledgeAdapter, task::TaskAdapter,
+};
 use axum::{
     Json, Router,
     extract::State,
@@ -30,6 +35,8 @@ pub struct HubState {
     pub identity: IdentitySettings,
     pub store: IdentityAdapter,
     pub tasks: TaskAdapter,
+    pub knowledge: KnowledgeAdapter,
+    pub artifacts: ArtifactAdapter,
     probes: Arc<Probes>,
 }
 
@@ -122,16 +129,21 @@ impl RequestIds {
 pub fn new_state(
     datastore: PostgresReadiness,
     identity: IdentitySettings,
+    artifact_root: Option<PathBuf>,
 ) -> Result<HubState, &'static str> {
     let now = Instant::now();
     let pool = datastore.pool();
     let store = IdentityAdapter::new(pool.clone());
-    let tasks = TaskAdapter::new(pool);
+    let tasks = TaskAdapter::new(pool.clone());
+    let knowledge = KnowledgeAdapter::new(pool.clone());
+    let artifacts = ArtifactAdapter::new(pool, artifact_root);
     Ok(HubState {
         datastore,
         identity,
         store,
         tasks,
+        knowledge,
+        artifacts,
         probes: Arc::new(Probes {
             request_ids: RequestIds::new()?,
             live: ProbeAdmission::new(120, 16, now),
