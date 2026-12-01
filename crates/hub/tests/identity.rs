@@ -498,5 +498,4 @@ async fn identity_auth_acl_and_revocation() {
 
     let _ = member_id;
     let _ = proof_from_cookie(&cookie);
-    let _ = db;
 }
