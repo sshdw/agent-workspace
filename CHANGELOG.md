@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 5
+
+- TASK-05 adds lease renewal, checkpoints, and blocked recovery packages in the claim transaction, with a bounded event poll and an unsupported runner process report. [PR #9](https://github.com/sshdw/agent-workspace/pull/9)
+
 ## Stage 4
 
 - TASK-04 adds dependency replacement, deterministic readiness, holds, and advisory resource locks inside the claim transaction, including audited human overrides. [PR #8](https://github.com/sshdw/agent-workspace/pull/8)

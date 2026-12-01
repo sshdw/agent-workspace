@@ -1,6 +1,6 @@
 # TASK-05-RELIABILITY — Durable events, recovery and optional Runner
 
-Status **Draft** · Owner **Participant 1 (reliability lead)** · Revision **1** · 2026-11-28  
+Status **Done** · Owner **Participant 1 (reliability lead)** · Revision **1** · 2026-11-28  
 Stage **5** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
 
 - **Requirements** — REQ-03–05, REQ-07, REQ-09, REQ-11, REQ-16 · [Concept §§16–17, 24–29, 38, 42](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-005/007/010 · E2E-07–09/11/19
@@ -16,5 +16,5 @@ Stage **5** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATE
 - **Tests** — Proposed product commands; `NOT_RUN` in Stage 0. From root, `cargo test --manifest-path crates/hub/Cargo.toml --locked --test reliability` and `cargo test --manifest-path crates/runner/Cargo.toml --locked`. Fault-inject crash/restart at persistence and dispatch boundaries, exercise duplicate receipts, competing takeover/recovery jobs and cursor expiry. Run real lifecycle/unsupported alternatives on each claimed harness/OS mode. Complete E2E-08 after TASK-06/08.
 - **Acceptance** — Meet E2E-07–09/11/19 on durable runtime with truthful missing-work states, safe reacquisition and clean outage behavior. Runner retains supported and unsupported boundaries with observed capability evidence.
 - **Review** — Audit the consistency cut, authorization during handoff/delivery, job and attempt fences, revocation ordering, exact process binding, and ambiguity before redispatch.
-- **Evidence** — [Stage 0 PostgreSQL notification and migration evidence](../../../verification/tech-stack/README.md) exercises primitives. End-to-end durability and Runner platform claims are `NOT_RUN`.
+- **Evidence** — [Stage 0 PostgreSQL notification and migration evidence](../../../verification/tech-stack/README.md) exercises primitives. End-to-end durability and Runner platform claims are `NOT_RUN`. Product CI on `3ce1a6867a269a4112e88bfa258d7bade54273a9` passed the native matrix and PostgreSQL reliability test; renew, checkpoint, and loss share the claim transaction; recovery stays partial or unknown; the runner reports process control as unsupported; E2E-07/08/09/11/19 stay `NOT_RUN`.
 - **Open questions** — OQ-004/009 require actual capability evidence. Closed-source or unavailable actions stay unverified/unsupported per the integration contract.
