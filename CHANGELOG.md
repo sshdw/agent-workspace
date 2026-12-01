@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 4
+
+- TASK-04 adds dependency replacement, deterministic readiness, holds, and advisory resource locks inside the claim transaction, including audited human overrides. [PR #8](https://github.com/sshdw/agent-workspace/pull/8)
+
 ## Stage 3
 
 - TASK-03 adds the shared task claim, lease, and immutable result path used by REST and the aw CLI, with idempotent receipts, audit, and outbox. [PR #7](https://github.com/sshdw/agent-workspace/pull/7)

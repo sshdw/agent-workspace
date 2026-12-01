@@ -26,8 +26,13 @@ pub enum Action {
     TasksRead,
     TasksCreate,
     TasksUpdate,
+    TasksAssign,
     TasksClaim,
     TasksResult,
+    TasksPause,
+    ResourcesRead,
+    ResourcesDeclare,
+    ResourcesOverride,
     OperationsRead,
 }
 
@@ -50,8 +55,13 @@ impl Action {
             Self::TasksRead => "tasks.read",
             Self::TasksCreate => "tasks.create",
             Self::TasksUpdate => "tasks.update",
+            Self::TasksAssign => "tasks.assign",
             Self::TasksClaim => "tasks.claim",
             Self::TasksResult => "tasks.result",
+            Self::TasksPause => "tasks.pause",
+            Self::ResourcesRead => "resources.read",
+            Self::ResourcesDeclare => "resources.declare",
+            Self::ResourcesOverride => "resources.override",
             Self::OperationsRead => "operations.read",
         }
     }
