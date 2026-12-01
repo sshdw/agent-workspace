@@ -1,10 +1,11 @@
 //! REST task baseline. Authentication, CSRF and ceilings match the identity routes.
 
 use aw_application::task::{
-    AssignTask, CapabilityReport, ClaimTask, CreateTask, HoldTask, ListConflicts, ListReady,
-    Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
-    ReadResult, ReadTask, ReleaseLock, ReplaceDependencies, ResourceDeclaration, ResumeTask,
-    ReviewPolicy, StartTask, TaskFailure, TaskOutcome, TaskStore,
+    AssignTask, CapabilityReport, ClaimTask, CreateTask, EventPoll, EventSnapshot, HoldTask,
+    ListConflicts, ListReady, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
+    ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
+    RenewLease, ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint,
+    StartTask, TaskFailure, TaskOutcome, TaskStore,
 };
 use aw_domain::ownership::Ownership;
 use axum::{
@@ -55,6 +56,27 @@ pub fn routes() -> Router<health::HubState> {
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/leases/{lease_id}",
             get(get_lease),
         )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/leases/{lease_id}/renew",
+            post(renew_lease),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/leases/{lease_id}/release",
+            post(release_lease),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints",
+            post(save_checkpoint),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}",
+            get(get_recovery),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/events/snapshot",
+            get(event_snapshot),
+        )
+        .route("/v1/workspaces/{workspace_id}/events", get(poll_events))
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/start",
             post(start_task),
@@ -1079,6 +1101,293 @@ async fn override_conflict(
                 expected_revision,
                 task_id: *body.task_id.as_bytes(),
                 reason: body.reason,
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct RenewBody {
+    ownership: OwnershipBody,
+    expected_lease_revision: String,
+}
+
+#[derive(Deserialize)]
+struct CheckpointBody {
+    ownership: OwnershipBody,
+    expected_revision: String,
+    completed: Vec<String>,
+    current: String,
+    remaining: Vec<String>,
+    dirty_state: String,
+    #[serde(default)]
+    blocker: Option<String>,
+    #[serde(default)]
+    git: Option<serde_json::Value>,
+    #[serde(default)]
+    patch: Option<serde_json::Value>,
+    #[serde(default)]
+    artifacts: Vec<serde_json::Value>,
+    #[serde(default)]
+    context_refs: Vec<serde_json::Value>,
+    #[serde(default)]
+    unfinished_external_operation_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LeaseReleaseBody {
+    ownership: OwnershipBody,
+    expected_revision: String,
+    reason: String,
+    #[serde(default)]
+    checkpoint_id: Option<Uuid>,
+}
+
+fn cursor_key(state: &health::HubState) -> Result<[u8; 32], TaskFailure> {
+    state
+        .identity
+        .event_cursor_key()
+        .map_err(|_| TaskFailure::Unavailable)
+}
+
+async fn renew_lease(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id, lease_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<RenewBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_lease_revision = match parse_revision(&body.expected_lease_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let ownership = match ownership_of(&body.ownership) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .renew_lease(RenewLease {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                lease_id: *lease_id.as_bytes(),
+                expected_lease_revision,
+                ownership,
+            })
+            .await,
+    )
+}
+
+async fn save_checkpoint(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<CheckpointBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let ownership = match ownership_of(&body.ownership) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let evidence_refs = body.git.is_some()
+        || body.patch.is_some()
+        || !body.artifacts.is_empty()
+        || !body.context_refs.is_empty()
+        || !body.unfinished_external_operation_ids.is_empty();
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .save_checkpoint(SaveCheckpoint {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                ownership,
+                completed: body.completed,
+                current: body.current,
+                remaining: body.remaining,
+                dirty_state: body.dirty_state,
+                blocker: body.blocker,
+                evidence_refs,
+            })
+            .await,
+    )
+}
+
+async fn release_lease(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id, lease_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<LeaseReleaseBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let ownership = match ownership_of(&body.ownership) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .release_lease(ReleaseLease {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                lease_id: *lease_id.as_bytes(),
+                expected_revision,
+                ownership,
+                reason: body.reason,
+                checkpoint_id: body.checkpoint_id.map(|id| *id.as_bytes()),
+            })
+            .await,
+    )
+}
+
+async fn get_recovery(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id, recovery_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Response {
+    let prepared = match identity::prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match identity::authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return identity::fail(&prepared.request_id, error),
+    };
+    let proof = match proof_of(&caller, &headers) {
+        Ok(proof) => proof,
+        Err(error) => return task_fail(&prepared.request_id, error),
+    };
+    into_response(
+        &prepared.request_id,
+        state
+            .tasks
+            .get_recovery(ReadRecovery {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                task_id: *task_id.as_bytes(),
+                recovery_id: *recovery_id.as_bytes(),
+            })
+            .await,
+    )
+}
+
+async fn event_snapshot(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let prepared = match identity::prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if query_param(&uri, "projection").as_deref() != Some("task") {
+        return task_fail(&prepared.request_id, TaskFailure::InvalidRequest);
+    }
+    let task_id = match query_param(&uri, "task_id").and_then(|value| Uuid::parse_str(&value).ok())
+    {
+        Some(task_id) => task_id,
+        None => return task_fail(&prepared.request_id, TaskFailure::InvalidRequest),
+    };
+    let caller = match identity::authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return identity::fail(&prepared.request_id, error),
+    };
+    let proof = match proof_of(&caller, &headers) {
+        Ok(proof) => proof,
+        Err(error) => return task_fail(&prepared.request_id, error),
+    };
+    let cursor_key = match cursor_key(&state) {
+        Ok(key) => key,
+        Err(error) => return task_fail(&prepared.request_id, error),
+    };
+    into_response(
+        &prepared.request_id,
+        state
+            .tasks
+            .event_snapshot(EventSnapshot {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                task_id: *task_id.as_bytes(),
+                cursor_key,
+            })
+            .await,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+async fn poll_events(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let prepared = match identity::prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if query_param(&uri, "projection").as_deref() != Some("task") {
+        return task_fail(&prepared.request_id, TaskFailure::InvalidRequest);
+    }
+    let task_id = match query_param(&uri, "task_id").and_then(|value| Uuid::parse_str(&value).ok())
+    {
+        Some(task_id) => task_id,
+        None => return task_fail(&prepared.request_id, TaskFailure::InvalidRequest),
+    };
+    let caller = match identity::authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return identity::fail(&prepared.request_id, error),
+    };
+    let proof = match proof_of(&caller, &headers) {
+        Ok(proof) => proof,
+        Err(error) => return task_fail(&prepared.request_id, error),
+    };
+    let cursor_key = match cursor_key(&state) {
+        Ok(key) => key,
+        Err(error) => return task_fail(&prepared.request_id, error),
+    };
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    into_response(
+        &prepared.request_id,
+        state
+            .tasks
+            .poll_events(EventPoll {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                task_id: *task_id.as_bytes(),
+                cursor: query_param(&uri, "cursor"),
+                last_event_id,
+                cursor_key,
             })
             .await,
     )

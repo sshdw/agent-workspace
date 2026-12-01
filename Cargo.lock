@@ -93,6 +93,7 @@ dependencies = [
  "aw-domain",
  "cookie",
  "getrandom 0.4.3",
+ "hmac",
  "reqwest",
  "serde_json",
  "sha2",
@@ -102,6 +103,10 @@ dependencies = [
  "tokio",
  "uuid",
 ]
+
+[[package]]
+name = "aw-runner"
+version = "0.1.0"
 
 [[package]]
 name = "axum"

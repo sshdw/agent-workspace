@@ -15,7 +15,7 @@ The edges below are the hard merge and product execution order. All nodes inheri
 | [TASK-02-IDENTITY](tasks/TASK-02-IDENTITY.md) | Participant 2 | TASK-01-FOUNDATION | Done |
 | [TASK-03-GATEWAY](tasks/TASK-03-GATEWAY.md) | Participant 2 | TASK-02-IDENTITY | Done |
 | [TASK-04-COORDINATION](tasks/TASK-04-COORDINATION.md) | Participant 1 | TASK-03-GATEWAY | Done |
-| [TASK-05-RELIABILITY](tasks/TASK-05-RELIABILITY.md) | Participant 1 | TASK-04-COORDINATION | Draft |
+| [TASK-05-RELIABILITY](tasks/TASK-05-RELIABILITY.md) | Participant 1 | TASK-04-COORDINATION | Done |
 | [TASK-06-KNOWLEDGE-ARTIFACTS](tasks/TASK-06-KNOWLEDGE-ARTIFACTS.md) | Participant 2 | TASK-05-RELIABILITY | Draft |
 | [TASK-07-USAGE](tasks/TASK-07-USAGE.md) | Participant 1 | TASK-05-RELIABILITY | Draft. Antigravity live windows observed; Hub adapter still blocked until TASK-07/E2E-25. |
 | [TASK-08-GIT-REVIEWS](tasks/TASK-08-GIT-REVIEWS.md) | Participant 2 | TASK-06-KNOWLEDGE-ARTIFACTS | Draft |

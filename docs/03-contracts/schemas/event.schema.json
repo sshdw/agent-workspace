@@ -17,6 +17,7 @@
         "task.ready",
         "task.hold_changed",
         "lease.claimed",
+        "lease.renewed",
         "lease.released",
         "lease.expired",
         "lease.revoked",
@@ -128,6 +129,10 @@
         },
         {
           "if": {"properties": {"type": {"const": "lease.claimed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.renewed"}}},
           "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
         },
         {
@@ -332,6 +337,10 @@
         },
         {
           "if": {"properties": {"type": {"const": "lease.claimed"}}},
+          "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "lease.renewed"}}},
           "then": {"properties": {"aggregate": {"properties": {"kind": {"const": "lease"}}}}}
         },
         {
