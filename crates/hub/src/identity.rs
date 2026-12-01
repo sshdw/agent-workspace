@@ -1,0 +1,1543 @@
+use aw_application::{
+    access::{self, Actor, Decision},
+    identity::{
+        AcceptInvite, Bootstrap, IdentityError, IdentityStore, Login, SessionOutcome, WorkspaceRow,
+    },
+    registry::RegistryStore,
+    workspace::WorkspaceStore,
+};
+use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
+use aw_domain::workspace::Role;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    config::IdentitySettings,
+    health::{self, REQUEST_ID_HEADER, VERSION, VERSION_HEADER, with_headers},
+};
+
+pub fn routes() -> Router<health::HubState> {
+    Router::new()
+        .route("/v1/auth/bootstrap", post(bootstrap))
+        .route("/v1/auth/login", post(login))
+        .route("/v1/auth/logout", post(logout))
+        .route("/v1/auth/session", get(session))
+        .route("/v1/auth/session/refresh", post(refresh))
+        .route("/v1/auth/invitations/accept", post(accept_invite))
+        .route(
+            "/v1/workspaces",
+            get(list_workspaces).post(create_workspace),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}",
+            get(get_workspace).patch(patch_workspace),
+        )
+        .route("/v1/workspaces/{workspace_id}/members", get(list_members))
+        .route(
+            "/v1/workspaces/{workspace_id}/members/{membership_id}/revoke",
+            post(revoke_member),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/invitations",
+            get(list_invitations).post(create_invitation),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/invitations/{invitation_id}/revoke",
+            post(revoke_invitation),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/credentials",
+            post(issue_credential),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/credentials/{credential_id}/rotate",
+            post(rotate_credential),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/credentials/{credential_id}/revoke",
+            post(revoke_credential),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/projects",
+            post(create_project),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/projects/{project_id}/grants",
+            post(grant_project),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/projects/{project_id}/grants/{project_grant_id}/revoke",
+            post(revoke_grant),
+        )
+        .route("/v1/workspaces/{workspace_id}/agents", post(register_agent))
+        .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}/children",
+            post(register_child),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions",
+            post(open_session),
+        )
+}
+
+struct Prepared {
+    request_id: String,
+}
+
+#[allow(clippy::result_large_err)]
+fn prepare(state: &health::HubState, headers: &HeaderMap) -> Result<Prepared, Response> {
+    let request_id = health::request_id(state);
+    if let Err(error) = health::negotiate(headers) {
+        return Err(error.response(&request_id));
+    }
+    Ok(Prepared { request_id })
+}
+
+fn require_json(headers: &HeaderMap) -> Result<(), IdentityError> {
+    let value = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(IdentityError::MediaType)?;
+    let media = value.split(';').next().unwrap_or(value).trim();
+    if media.eq_ignore_ascii_case("application/json") {
+        Ok(())
+    } else {
+        Err(IdentityError::MediaType)
+    }
+}
+
+fn require_origin(headers: &HeaderMap, identity: &IdentitySettings) -> Result<(), IdentityError> {
+    let trusted = identity
+        .trusted_origin()
+        .ok_or(IdentityError::Unavailable)?;
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(IdentityError::OriginRejected)?;
+    if origin == trusted {
+        Ok(())
+    } else {
+        Err(IdentityError::OriginRejected)
+    }
+}
+
+fn cookie_proof(headers: &HeaderMap) -> Option<String> {
+    let header = headers.get(header::COOKIE)?.to_str().ok()?;
+    header.split(';').find_map(|part| {
+        let part = part.trim();
+        part.strip_prefix("__Host-aw_session=").map(str::to_owned)
+    })
+}
+
+fn bearer_proof(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    value
+        .strip_prefix("Bearer ")
+        .filter(|token| token.len() == 64)
+        .map(str::to_owned)
+}
+
+fn csrf_header(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-aw-csrf").and_then(|v| v.to_str().ok())
+}
+
+#[derive(Clone)]
+enum Caller {
+    Human {
+        user_id: [u8; 16],
+        session_id: Uuid,
+        proof: String,
+        display_name: String,
+        idle_expires_at: String,
+        principal_id: [u8; 16],
+    },
+    Bearer {
+        workspace_id: [u8; 16],
+        principal_id: [u8; 16],
+        token_id: [u8; 16],
+        kind: PrincipalKind,
+        user_id: Option<[u8; 16]>,
+        scopes: Vec<String>,
+    },
+}
+
+async fn authenticate(
+    state: &health::HubState,
+    headers: &HeaderMap,
+    cookie_csrf: bool,
+) -> Result<Caller, IdentityError> {
+    if matches!(state.identity, IdentitySettings::Disabled) {
+        return Err(IdentityError::Unavailable);
+    }
+    if let Some(token) = bearer_proof(headers) {
+        let bearer = state.store.resolve_bearer(&token).await?;
+        let kind = match bearer.kind.as_str() {
+            "agent" => PrincipalKind::Agent,
+            "service" => PrincipalKind::Service,
+            _ => PrincipalKind::Human,
+        };
+        return Ok(Caller::Bearer {
+            workspace_id: bearer.workspace_id,
+            principal_id: bearer.principal_id,
+            token_id: bearer.token_id,
+            kind,
+            user_id: bearer.user_id,
+            scopes: bearer.scopes,
+        });
+    }
+    let proof = cookie_proof(headers).ok_or(IdentityError::AuthenticationRequired)?;
+    let session = state.store.session(&proof).await?;
+    let session_id = Uuid::from_bytes(session.web_session_id);
+    if cookie_csrf {
+        let presented = csrf_header(headers).ok_or(IdentityError::CsrfFailed)?;
+        if !state.identity.csrf_matches(&proof, session_id, presented) {
+            return Err(IdentityError::CsrfFailed);
+        }
+        require_origin(headers, &state.identity)?;
+    }
+    Ok(Caller::Human {
+        user_id: session.user_id,
+        session_id,
+        proof,
+        display_name: session.display_name,
+        idle_expires_at: session.idle_expires_at,
+        principal_id: session.principal_id,
+    })
+}
+
+async fn human_in_workspace(
+    state: &health::HubState,
+    caller: &Caller,
+    workspace_id: Uuid,
+    action: Action,
+) -> Result<([u8; 16], Role, [u8; 16]), IdentityError> {
+    match caller {
+        Caller::Human { user_id, .. } => {
+            let membership = state
+                .store
+                .membership(*user_id, *workspace_id.as_bytes())
+                .await?;
+            let role = Role::parse(&membership.role).ok_or(IdentityError::PermissionDenied)?;
+            let actor = Actor {
+                kind: PrincipalKind::Human,
+                class: CredentialClass::WebSession,
+                role: Some(role),
+            };
+            if access::authorize(actor, action) != Decision::Allow {
+                return Err(IdentityError::PermissionDenied);
+            }
+            Ok((*user_id, role, membership.principal_id))
+        }
+        Caller::Bearer {
+            workspace_id: bound,
+            kind,
+            user_id,
+            principal_id,
+            scopes,
+            ..
+        } => {
+            if *bound != *workspace_id.as_bytes() {
+                return Err(IdentityError::NotFound);
+            }
+            let role = if let Some(user_id) = user_id {
+                let membership = state.store.membership(*user_id, *bound).await?;
+                Role::parse(&membership.role)
+            } else {
+                None
+            };
+            let actor = Actor {
+                kind: *kind,
+                class: CredentialClass::Bearer,
+                role,
+            };
+            if access::authorize(actor, action) != Decision::Allow
+                || !ceiling_permits(scopes, action)
+            {
+                return Err(IdentityError::PermissionDenied);
+            }
+            Ok((
+                user_id.unwrap_or(*principal_id),
+                role.unwrap_or(Role::Viewer),
+                *principal_id,
+            ))
+        }
+    }
+}
+
+fn action_scope(action: Action) -> &'static str {
+    match action {
+        Action::SessionSelf => "session.self",
+        Action::WorkspaceCreate => "workspace.create",
+        Action::WorkspaceRead => "workspace.read",
+        Action::WorkspaceManage => "workspace.manage",
+        Action::MembersManage => "members.manage",
+        Action::CredentialsManage => "credentials.manage",
+        Action::ProjectsRead => "projects.read",
+        Action::ProjectsManage => "projects.manage",
+        Action::AgentsRead => "agents.read",
+        Action::AgentsRegister => "agents.register",
+        Action::AgentsSpawn => "agents.spawn",
+        Action::AgentsSession => "agents.session",
+    }
+}
+
+/// Token grant ∩ membership ACL. A scope absent from the ceiling cannot be used.
+fn ceiling_permits(scopes: &[String], action: Action) -> bool {
+    let required = action_scope(action);
+    scopes.iter().any(|scope| scope == required)
+}
+
+fn fmt_id(bytes: [u8; 16]) -> String {
+    Uuid::from_bytes(bytes).to_string()
+}
+
+fn identity_json(
+    state: &health::HubState,
+    outcome: &SessionOutcome,
+    proof: &str,
+) -> Result<Value, IdentityError> {
+    let incarnation = state
+        .identity
+        .incarnation()
+        .ok_or(IdentityError::Unavailable)?;
+    let session_id = Uuid::from_bytes(outcome.session.web_session_id);
+    let csrf = state
+        .identity
+        .csrf_proof(proof, session_id)
+        .map_err(|_| IdentityError::Unavailable)?;
+    Ok(json!({
+        "principal_id": fmt_id(outcome.session.principal_id),
+        "display_name": outcome.session.display_name,
+        "csrf_token": csrf,
+        "expires_at": outcome.session.idle_expires_at,
+        "deployment_incarnation": incarnation.to_string(),
+        "web_session_id": fmt_id(outcome.session.web_session_id),
+    }))
+}
+
+fn workspace_json(row: &WorkspaceRow) -> Value {
+    json!({
+        "workspace_id": fmt_id(row.workspace_id),
+        "name": row.name,
+        "revision": row.revision.to_string(),
+        "role": row.role,
+        "created_at": row.created_at,
+    })
+}
+
+fn set_cookie(mut response: Response, cookie: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+fn ok_json(request_id: &str, status: StatusCode, body: Value) -> Response {
+    let mut response = with_headers((status, Json(body)).into_response(), request_id);
+    response
+        .headers_mut()
+        .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
+    response
+}
+
+fn fail(request_id: &str, error: IdentityError) -> Response {
+    let (status, code, message) = match error {
+        IdentityError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "Hub identity is unavailable.",
+        ),
+        IdentityError::InvalidRequest => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "The request is malformed.",
+        ),
+        IdentityError::InvalidCredential => (
+            StatusCode::UNAUTHORIZED,
+            "invalid_credential",
+            "The presented credential is invalid.",
+        ),
+        IdentityError::AuthenticationRequired => (
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+            "Authentication is required.",
+        ),
+        IdentityError::PermissionDenied => (
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "The caller is not authorized for this operation.",
+        ),
+        IdentityError::OriginRejected => (
+            StatusCode::FORBIDDEN,
+            "origin_rejected",
+            "The request origin is not trusted.",
+        ),
+        IdentityError::CsrfFailed => (
+            StatusCode::FORBIDDEN,
+            "csrf_failed",
+            "The CSRF proof is invalid.",
+        ),
+        IdentityError::NotFound => (
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "The requested resource was not found.",
+        ),
+        IdentityError::Conflict => (
+            StatusCode::CONFLICT,
+            "invalid_transition",
+            "The operation conflicts with current identity state.",
+        ),
+        IdentityError::LastOwner => (
+            StatusCode::CONFLICT,
+            "last_owner",
+            "The workspace must retain an active owner.",
+        ),
+        IdentityError::RevisionConflict => (
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            "The resource revision does not match.",
+        ),
+        IdentityError::MediaType => (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "media_type_unsupported",
+            "The request media type is unsupported.",
+        ),
+    };
+    let body = json!({
+        "error": {
+            "code": code,
+            "message": message,
+            "request_id": request_id,
+        }
+    });
+    let mut response = with_headers((status, Json(body)).into_response(), request_id);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    let _ = REQUEST_ID_HEADER;
+    response
+}
+
+#[derive(Deserialize)]
+struct SetupBody {
+    setup_secret: String,
+    email: String,
+    password: String,
+    display_name: String,
+    workspace_name: String,
+}
+
+#[derive(Deserialize)]
+struct SignInBody {
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct AcceptBody {
+    invite_secret: String,
+    display_name: Option<String>,
+    password: Option<String>,
+    email: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceEdit {
+    expected_revision: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RevisionReason {
+    expected_revision: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InvitationCreate {
+    email: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct CredentialCreate {
+    principal_id: String,
+    authority: AuthorityBody,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+struct AuthorityBody {
+    scopes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ProjectCreate {
+    name: String,
+    review_policy: Value,
+    #[serde(default)]
+    visibility: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProjectAccessCreate {
+    principal_id: String,
+    authority: AuthorityBody,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AgentRegister {
+    display_name: String,
+    #[serde(default)]
+    authority: Option<AuthorityBody>,
+}
+
+#[derive(Deserialize)]
+struct SessionStart {
+    negotiation: Value,
+}
+
+fn parse_revision(value: &str) -> Result<i64, IdentityError> {
+    let parsed: i64 = value.parse().map_err(|_| IdentityError::InvalidRequest)?;
+    if parsed < 1 {
+        Err(IdentityError::InvalidRequest)
+    } else {
+        Ok(parsed)
+    }
+}
+
+fn parse_uuid(value: &str) -> Result<Uuid, IdentityError> {
+    Uuid::parse_str(value).map_err(|_| IdentityError::InvalidRequest)
+}
+
+async fn bootstrap(
+    State(state): State<health::HubState>,
+    headers: HeaderMap,
+    Json(body): Json<SetupBody>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(error) =
+        require_json(&headers).and_then(|_| require_origin(&headers, &state.identity))
+    {
+        return fail(&prepared.request_id, error);
+    }
+    if body.setup_secret.len() < 32 || body.setup_secret.len() > 512 {
+        return fail(&prepared.request_id, IdentityError::InvalidRequest);
+    }
+    if !state.identity.bootstrap_matches(&body.setup_secret) {
+        return fail(&prepared.request_id, IdentityError::InvalidCredential);
+    }
+    match state
+        .store
+        .bootstrap(Bootstrap {
+            login_key: body.email,
+            password: body.password,
+            display_name: body.display_name,
+            workspace_name: body.workspace_name,
+        })
+        .await
+    {
+        Ok(outcome) => match identity_json(&state, &outcome.session, &outcome.session.proof_hex) {
+            Ok(identity) => {
+                let body = json!({
+                    "identity": identity,
+                    "workspace": workspace_json(&outcome.workspace),
+                });
+                set_cookie(
+                    ok_json(&prepared.request_id, StatusCode::CREATED, body),
+                    &outcome.session.cookie,
+                )
+            }
+            Err(error) => fail(&prepared.request_id, error),
+        },
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn login(
+    State(state): State<health::HubState>,
+    headers: HeaderMap,
+    Json(body): Json<SignInBody>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(error) =
+        require_json(&headers).and_then(|_| require_origin(&headers, &state.identity))
+    {
+        return fail(&prepared.request_id, error);
+    }
+    match state
+        .store
+        .login(Login {
+            login_key: body.email,
+            password: body.password,
+        })
+        .await
+    {
+        Ok(outcome) => match identity_json(&state, &outcome, &outcome.proof_hex) {
+            Ok(identity) => set_cookie(
+                ok_json(&prepared.request_id, StatusCode::OK, identity),
+                &outcome.cookie,
+            ),
+            Err(error) => fail(&prepared.request_id, error),
+        },
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn session(State(state): State<health::HubState>, headers: HeaderMap) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match authenticate(&state, &headers, false).await {
+        Ok(Caller::Human {
+            display_name,
+            idle_expires_at,
+            principal_id,
+            session_id,
+            proof,
+            ..
+        }) => {
+            let incarnation = match state.identity.incarnation() {
+                Some(value) => value,
+                None => return fail(&prepared.request_id, IdentityError::Unavailable),
+            };
+            let csrf = match state.identity.csrf_proof(&proof, session_id) {
+                Ok(value) => value,
+                Err(_) => return fail(&prepared.request_id, IdentityError::Unavailable),
+            };
+            ok_json(
+                &prepared.request_id,
+                StatusCode::OK,
+                json!({
+                    "principal_id": fmt_id(principal_id),
+                    "display_name": display_name,
+                    "csrf_token": csrf,
+                    "expires_at": idle_expires_at,
+                    "deployment_incarnation": incarnation.to_string(),
+                    "web_session_id": session_id.to_string(),
+                }),
+            )
+        }
+        Ok(_) => fail(&prepared.request_id, IdentityError::PermissionDenied),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn refresh(State(state): State<health::HubState>, headers: HeaderMap) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match authenticate(&state, &headers, true).await {
+        Ok(Caller::Human { proof, .. }) => match state.store.refresh(&proof).await {
+            Ok(outcome) => match identity_json(&state, &outcome, &outcome.proof_hex) {
+                Ok(identity) => set_cookie(
+                    ok_json(&prepared.request_id, StatusCode::OK, identity),
+                    &outcome.cookie,
+                ),
+                Err(error) => fail(&prepared.request_id, error),
+            },
+            Err(error) => fail(&prepared.request_id, error),
+        },
+        Ok(_) => fail(&prepared.request_id, IdentityError::PermissionDenied),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn logout(State(state): State<health::HubState>, headers: HeaderMap) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match authenticate(&state, &headers, true).await {
+        Ok(Caller::Human { proof, .. }) => match state.store.logout(&proof).await {
+            Ok(()) => {
+                let mut response =
+                    with_headers(StatusCode::NO_CONTENT.into_response(), &prepared.request_id);
+                response
+                    .headers_mut()
+                    .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
+                set_cookie(
+                    response,
+                    "__Host-aw_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+                )
+            }
+            Err(error) => fail(&prepared.request_id, error),
+        },
+        Ok(_) => fail(&prepared.request_id, IdentityError::PermissionDenied),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn accept_invite(
+    State(state): State<health::HubState>,
+    headers: HeaderMap,
+    Json(body): Json<AcceptBody>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(error) =
+        require_json(&headers).and_then(|_| require_origin(&headers, &state.identity))
+    {
+        return fail(&prepared.request_id, error);
+    }
+    match state
+        .store
+        .accept_invitation(AcceptInvite {
+            invite_secret: body.invite_secret,
+            login_key: body.email,
+            password: body.password,
+            display_name: body.display_name,
+        })
+        .await
+    {
+        Ok(outcome) => match identity_json(&state, &outcome.session, &outcome.session.proof_hex) {
+            Ok(identity) => set_cookie(
+                ok_json(
+                    &prepared.request_id,
+                    StatusCode::OK,
+                    json!({
+                        "identity": identity,
+                        "workspace": workspace_json(&outcome.workspace),
+                    }),
+                ),
+                &outcome.session.cookie,
+            ),
+            Err(error) => fail(&prepared.request_id, error),
+        },
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn list_workspaces(State(state): State<health::HubState>, headers: HeaderMap) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match authenticate(&state, &headers, false).await {
+        Ok(Caller::Human { user_id, .. }) => match state.store.list_workspaces(user_id).await {
+            Ok(items) => ok_json(
+                &prepared.request_id,
+                StatusCode::OK,
+                json!({
+                    "items": items.iter().map(workspace_json).collect::<Vec<_>>(),
+                    "next_cursor": Value::Null,
+                }),
+            ),
+            Err(error) => fail(&prepared.request_id, error),
+        },
+        Ok(Caller::Bearer { workspace_id, .. }) => {
+            match state.store.get_workspace(workspace_id).await {
+                Ok(mut row) => {
+                    row.role = "member";
+                    ok_json(
+                        &prepared.request_id,
+                        StatusCode::OK,
+                        json!({ "items": [workspace_json(&row)], "next_cursor": Value::Null }),
+                    )
+                }
+                Err(error) => fail(&prepared.request_id, error),
+            }
+        }
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn create_workspace(
+    State(state): State<health::HubState>,
+    headers: HeaderMap,
+    Json(body): Json<NameBody>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(error) = require_json(&headers) {
+        return fail(&prepared.request_id, error);
+    }
+    match authenticate(&state, &headers, true).await {
+        Ok(Caller::Human { user_id, .. }) => {
+            match state
+                .store
+                .create_workspace(aw_application::workspace::CreateWorkspace {
+                    user_id,
+                    name: body.name,
+                })
+                .await
+            {
+                Ok(row) => ok_json(
+                    &prepared.request_id,
+                    StatusCode::CREATED,
+                    workspace_json(&row),
+                ),
+                Err(error) => fail(&prepared.request_id, error),
+            }
+        }
+        Ok(_) => fail(&prepared.request_id, IdentityError::PermissionDenied),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn get_workspace(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::WorkspaceRead).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    match state.store.get_workspace(*workspace_id.as_bytes()).await {
+        Ok(mut row) => {
+            if let Caller::Human { user_id, .. } = caller
+                && let Ok(membership) = state
+                    .store
+                    .membership(user_id, *workspace_id.as_bytes())
+                    .await
+            {
+                row.role = match membership.role.as_str() {
+                    "owner" => "owner",
+                    "admin" => "admin",
+                    "viewer" => "viewer",
+                    _ => "member",
+                };
+            }
+            ok_json(&prepared.request_id, StatusCode::OK, workspace_json(&row))
+        }
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn patch_workspace(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<WorkspaceEdit>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::WorkspaceManage).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    let revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    match state
+        .store
+        .patch_workspace(*workspace_id.as_bytes(), revision, body.name)
+        .await
+    {
+        Ok(row) => ok_json(&prepared.request_id, StatusCode::OK, workspace_json(&row)),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn list_members(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::WorkspaceRead).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    match state.store.list_members(*workspace_id.as_bytes()).await {
+        Ok(items) => ok_json(
+            &prepared.request_id,
+            StatusCode::OK,
+            json!({
+                "items": items.iter().map(|row| json!({
+                    "membership_id": fmt_id(row.membership_id),
+                    "principal_id": fmt_id(row.principal_id),
+                    "display_name": row.display_name,
+                    "role": row.role,
+                    "revision": row.revision.to_string(),
+                    "status": row.status,
+                })).collect::<Vec<_>>(),
+                "next_cursor": Value::Null,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn revoke_member(
+    State(state): State<health::HubState>,
+    Path((workspace_id, membership_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<RevisionReason>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    let revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    match state
+        .store
+        .revoke_member(
+            *workspace_id.as_bytes(),
+            *membership_id.as_bytes(),
+            revision,
+        )
+        .await
+    {
+        Ok(row) => ok_json(
+            &prepared.request_id,
+            StatusCode::OK,
+            json!({
+                "membership_id": fmt_id(row.membership_id),
+                "principal_id": fmt_id(row.principal_id),
+                "display_name": row.display_name,
+                "role": row.role,
+                "revision": row.revision.to_string(),
+                "status": row.status,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn create_invitation(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<InvitationCreate>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let issued_by =
+        match human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await {
+            Ok((_, role, principal_id)) => {
+                let target = Role::parse(&body.role).ok_or(IdentityError::InvalidRequest);
+                match target {
+                    Ok(target) if role.can_assign(target) => principal_id,
+                    Ok(_) => return fail(&prepared.request_id, IdentityError::PermissionDenied),
+                    Err(error) => return fail(&prepared.request_id, error),
+                }
+            }
+            Err(error) => return fail(&prepared.request_id, error),
+        };
+    match state
+        .store
+        .create_invitation(*workspace_id.as_bytes(), issued_by, body.email, body.role)
+        .await
+    {
+        Ok(issued) => ok_json(
+            &prepared.request_id,
+            StatusCode::CREATED,
+            json!({
+                "invitation": {
+                    "invitation_id": fmt_id(issued.invitation_id),
+                    "role": issued.role,
+                    "expires_at": issued.expires_at,
+                    "status": "pending",
+                    "revision": "1",
+                },
+                "invite_secret": issued.invite_secret,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn list_invitations(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    match state.store.list_invitations(*workspace_id.as_bytes()).await {
+        Ok(items) => ok_json(
+            &prepared.request_id,
+            StatusCode::OK,
+            json!({
+                "items": items.iter().map(|row| json!({
+                    "invitation_id": fmt_id(row.invitation_id),
+                    "role": row.role,
+                    "expires_at": row.expires_at,
+                    "status": row.status,
+                    "revision": "1",
+                })).collect::<Vec<_>>(),
+                "next_cursor": Value::Null,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn revoke_invitation(
+    State(state): State<health::HubState>,
+    Path((workspace_id, invitation_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(_body): Json<RevisionReason>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    match state
+        .store
+        .revoke_invitation(*workspace_id.as_bytes(), *invitation_id.as_bytes())
+        .await
+    {
+        Ok(row) => ok_json(
+            &prepared.request_id,
+            StatusCode::OK,
+            json!({
+                "invitation_id": fmt_id(row.invitation_id),
+                "role": row.role,
+                "expires_at": row.expires_at,
+                "status": row.status,
+                "revision": "1",
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn issue_credential(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<CredentialCreate>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let issued_by =
+        match human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await {
+            Ok((_, _, principal_id)) => principal_id,
+            Err(error) => return fail(&prepared.request_id, error),
+        };
+    let principal = match parse_uuid(&body.principal_id) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    match state
+        .store
+        .issue_credential(
+            *workspace_id.as_bytes(),
+            issued_by,
+            *principal.as_bytes(),
+            body.authority.scopes,
+            body.expires_at,
+            None,
+        )
+        .await
+    {
+        Ok(issued) => ok_json(
+            &prepared.request_id,
+            StatusCode::CREATED,
+            json!({
+                "credential": {
+                    "credential_id": fmt_id(issued.credential_id),
+                    "principal_id": fmt_id(issued.principal_id),
+                    "revision": "1",
+                    "expires_at": issued.expires_at,
+                    "authority": { "scopes": issued.scopes },
+                    "status": "active",
+                },
+                "token": issued.token,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn rotate_credential(
+    State(state): State<health::HubState>,
+    Path((workspace_id, credential_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(_body): Json<RevisionReason>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let actor =
+        match human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await {
+            Ok((_, _, principal_id)) => principal_id,
+            Err(error) => return fail(&prepared.request_id, error),
+        };
+    match state
+        .store
+        .rotate_credential(*workspace_id.as_bytes(), actor, *credential_id.as_bytes())
+        .await
+    {
+        Ok(issued) => ok_json(
+            &prepared.request_id,
+            StatusCode::OK,
+            json!({
+                "credential": {
+                    "credential_id": fmt_id(issued.credential_id),
+                    "principal_id": fmt_id(issued.principal_id),
+                    "revision": "1",
+                    "expires_at": issued.expires_at,
+                    "authority": { "scopes": issued.scopes },
+                    "status": "active",
+                },
+                "token": issued.token,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn revoke_credential(
+    State(state): State<health::HubState>,
+    Path((workspace_id, credential_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(_body): Json<RevisionReason>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    match state
+        .store
+        .revoke_credential(*workspace_id.as_bytes(), *credential_id.as_bytes())
+        .await
+    {
+        Ok(row) => ok_json(
+            &prepared.request_id,
+            StatusCode::OK,
+            json!({
+                "credential_id": fmt_id(row.credential_id),
+                "principal_id": fmt_id(row.principal_id),
+                "revision": "1",
+                "expires_at": row.expires_at,
+                "authority": { "scopes": row.scopes },
+                "status": row.status,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn create_project(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectCreate>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let owner =
+        match human_in_workspace(&state, &caller, workspace_id, Action::ProjectsManage).await {
+            Ok((_, _, principal_id)) => principal_id,
+            Err(error) => return fail(&prepared.request_id, error),
+        };
+    match state
+        .store
+        .create_project(
+            *workspace_id.as_bytes(),
+            owner,
+            body.name,
+            body.visibility.unwrap_or_else(|| "restricted".into()),
+            body.review_policy.to_string(),
+        )
+        .await
+    {
+        Ok(row) => ok_json(
+            &prepared.request_id,
+            StatusCode::CREATED,
+            json!({
+                "project_id": fmt_id(row.project_id),
+                "name": row.name,
+                "revision": row.revision.to_string(),
+                "created_at": row.created_at,
+                "review_policy": serde_json::from_str::<Value>(&row.review_policy).unwrap_or(json!({})),
+                "visibility": row.visibility,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn grant_project(
+    State(state): State<health::HubState>,
+    Path((workspace_id, project_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectAccessCreate>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let granted_by =
+        match human_in_workspace(&state, &caller, workspace_id, Action::ProjectsManage).await {
+            Ok((_, _, principal_id)) => principal_id,
+            Err(error) => return fail(&prepared.request_id, error),
+        };
+    let principal = match parse_uuid(&body.principal_id) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    match state
+        .store
+        .grant_project(
+            *workspace_id.as_bytes(),
+            *project_id.as_bytes(),
+            *principal.as_bytes(),
+            granted_by,
+            body.authority.scopes,
+        )
+        .await
+    {
+        Ok(row) => ok_json(
+            &prepared.request_id,
+            StatusCode::CREATED,
+            json!({
+                "project_grant_id": fmt_id(row.grant_id),
+                "project_id": fmt_id(row.project_id),
+                "principal_id": fmt_id(row.principal_id),
+                "revision": row.revision.to_string(),
+                "authority": { "scopes": row.scopes },
+                "status": row.status,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn revoke_grant(
+    State(state): State<health::HubState>,
+    Path((workspace_id, project_id, grant_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<RevisionReason>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::ProjectsManage).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    let revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    match state
+        .store
+        .revoke_project_grant(
+            *workspace_id.as_bytes(),
+            *project_id.as_bytes(),
+            *grant_id.as_bytes(),
+            revision,
+        )
+        .await
+    {
+        Ok(row) => ok_json(
+            &prepared.request_id,
+            StatusCode::OK,
+            json!({
+                "project_grant_id": fmt_id(row.grant_id),
+                "project_id": fmt_id(row.project_id),
+                "principal_id": fmt_id(row.principal_id),
+                "revision": row.revision.to_string(),
+                "authority": { "scopes": row.scopes },
+                "status": row.status,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+fn agent_json(row: &aw_application::registry::AgentRow) -> Value {
+    json!({
+        "agent_id": fmt_id(row.agent_id),
+        "display_name": row.display_name,
+        "owner_id": fmt_id(row.owner_id),
+        "revision": row.revision.to_string(),
+        "presence": "offline",
+        "work_state": "idle",
+        "lifecycle": row.lifecycle,
+        "availability": "unknown",
+        "authority": { "scopes": row.scopes },
+        "capabilities": [],
+        "parent_agent_id": row.parent_agent_id.map(fmt_id),
+    })
+}
+
+async fn register_agent(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<AgentRegister>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let owner =
+        match human_in_workspace(&state, &caller, workspace_id, Action::AgentsRegister).await {
+            Ok((_, _, principal_id)) => principal_id,
+            Err(error) => return fail(&prepared.request_id, error),
+        };
+    let scopes = body.authority.map(|a| a.scopes).unwrap_or_default();
+    match state
+        .store
+        .register_agent(
+            *workspace_id.as_bytes(),
+            owner,
+            body.display_name,
+            scopes,
+            None,
+        )
+        .await
+    {
+        Ok(row) => ok_json(&prepared.request_id, StatusCode::CREATED, agent_json(&row)),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn register_child(
+    State(state): State<health::HubState>,
+    Path((workspace_id, agent_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<AgentRegister>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, true).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let owner = match human_in_workspace(&state, &caller, workspace_id, Action::AgentsSpawn).await {
+        Ok((_, _, principal_id)) => principal_id,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    match state
+        .store
+        .register_agent(
+            *workspace_id.as_bytes(),
+            owner,
+            body.display_name,
+            body.authority.map(|a| a.scopes).unwrap_or_default(),
+            Some(*agent_id.as_bytes()),
+        )
+        .await
+    {
+        Ok(row) => {
+            let mut body = agent_json(&row);
+            if let Some(object) = body.as_object_mut() {
+                object.remove("token");
+            }
+            ok_json(&prepared.request_id, StatusCode::CREATED, body)
+        }
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+async fn open_session(
+    State(state): State<health::HubState>,
+    Path((workspace_id, agent_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<SessionStart>,
+) -> Response {
+    let prepared = match prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let caller = match authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let Caller::Bearer {
+        workspace_id: bound,
+        principal_id,
+        token_id,
+        kind: PrincipalKind::Agent,
+        ..
+    } = caller
+    else {
+        return fail(&prepared.request_id, IdentityError::PermissionDenied);
+    };
+    if bound != *workspace_id.as_bytes() || principal_id != *agent_id.as_bytes() {
+        return fail(&prepared.request_id, IdentityError::NotFound);
+    }
+    match state
+        .store
+        .open_session(
+            *workspace_id.as_bytes(),
+            *agent_id.as_bytes(),
+            token_id,
+            body.negotiation.to_string(),
+        )
+        .await
+    {
+        Ok(row) => ok_json(
+            &prepared.request_id,
+            StatusCode::CREATED,
+            json!({
+                "session_id": fmt_id(row.session_id),
+                "agent_id": fmt_id(row.agent_id),
+                "revision": "1",
+                "presence": "online",
+                "lifecycle": "active",
+                "capabilities": {
+                    "selected_version": "1.0",
+                    "capabilities": {},
+                    "deployment_incarnation": state.identity.incarnation().map(|id| id.to_string()),
+                },
+                "last_seen_at": row.last_seen_at,
+            }),
+        ),
+        Err(error) => fail(&prepared.request_id, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_ceiling_rejects_writes() {
+        let scopes = vec!["workspace.read".to_owned()];
+        assert!(ceiling_permits(&scopes, Action::WorkspaceRead));
+        assert!(!ceiling_permits(&scopes, Action::ProjectsManage));
+        assert!(!ceiling_permits(&scopes, Action::WorkspaceManage));
+        assert!(!ceiling_permits(&scopes, Action::CredentialsManage));
+        assert!(!ceiling_permits(&scopes, Action::MembersManage));
+    }
+}

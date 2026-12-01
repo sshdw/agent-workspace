@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 2
+
+- TASK-02 adds workspace identity, web sessions, scoped credentials, membership and project grants, agent registry lineage, and server-side revocation. [PR #6](https://github.com/sshdw/agent-workspace/pull/6)
+
 ## Stage 1
 
 - TASK-01 adds the pinned Rust workspace, a forward-only PostgreSQL migration command, Hub liveness and readiness, bounded credential primitives, and product CI with a native platform matrix and disposable PostgreSQL integration.

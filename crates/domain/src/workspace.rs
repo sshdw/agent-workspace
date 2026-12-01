@@ -1,0 +1,88 @@
+//! Workspace membership and last-owner rules.
+
+use crate::identity::Action;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Role {
+    Viewer,
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "viewer" => Some(Self::Viewer),
+            "member" => Some(Self::Member),
+            "admin" => Some(Self::Admin),
+            "owner" => Some(Self::Owner),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
+
+    pub fn allows(self, action: Action) -> bool {
+        match action {
+            Action::SessionSelf | Action::WorkspaceCreate => false,
+            Action::WorkspaceRead | Action::ProjectsRead | Action::AgentsRead => true,
+            Action::AgentsRegister | Action::AgentsSpawn | Action::AgentsSession => {
+                matches!(self, Self::Owner | Self::Admin | Self::Member)
+            }
+            Action::ProjectsManage => matches!(self, Self::Owner | Self::Admin),
+            Action::MembersManage | Action::WorkspaceManage => self == Self::Owner,
+            Action::CredentialsManage => matches!(self, Self::Owner | Self::Admin | Self::Member),
+        }
+    }
+
+    pub fn can_assign(self, target: Self) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Admin => matches!(target, Self::Member | Self::Viewer),
+            Self::Member | Self::Viewer => false,
+        }
+    }
+}
+
+/// Removing or demoting this owner would leave the workspace without an active owner.
+pub fn last_owner_protected(
+    active_owners: u32,
+    target_is_active_owner: bool,
+    next: Option<Role>,
+) -> bool {
+    if !target_is_active_owner || active_owners > 1 {
+        return false;
+    }
+    !matches!(next, Some(Role::Owner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_owner_cannot_leave_or_demote() {
+        assert!(last_owner_protected(1, true, None));
+        assert!(last_owner_protected(1, true, Some(Role::Admin)));
+        assert!(!last_owner_protected(1, true, Some(Role::Owner)));
+        assert!(!last_owner_protected(2, true, None));
+        assert!(!last_owner_protected(1, false, None));
+    }
+
+    #[test]
+    fn admin_cannot_invite_owners() {
+        assert!(Role::Owner.can_assign(Role::Owner));
+        assert!(!Role::Admin.can_assign(Role::Owner));
+        assert!(Role::Admin.can_assign(Role::Member));
+        assert!(!Role::Member.allows(Action::MembersManage));
+        assert!(Role::Owner.allows(Action::MembersManage));
+    }
+}

@@ -1,0 +1,180 @@
+//! Workspace, membership, invitation, project and credential commands.
+
+use std::future::Future;
+
+use crate::identity::{IdentityError, WorkspaceRow};
+
+#[derive(Clone, Debug)]
+pub struct CreateWorkspace {
+    pub user_id: [u8; 16],
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct InvitationIssued {
+    pub invitation_id: [u8; 16],
+    pub role: String,
+    pub expires_at: String,
+    pub invite_secret: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct IssuedCredential {
+    pub credential_id: [u8; 16],
+    pub principal_id: [u8; 16],
+    pub expires_at: String,
+    pub scopes: Vec<String>,
+    pub token: String,
+}
+
+pub trait WorkspaceStore: Clone + Send + Sync + 'static {
+    fn create_workspace(
+        &self,
+        command: CreateWorkspace,
+    ) -> impl Future<Output = Result<WorkspaceRow, IdentityError>> + Send;
+
+    fn get_workspace(
+        &self,
+        workspace_id: [u8; 16],
+    ) -> impl Future<Output = Result<WorkspaceRow, IdentityError>> + Send;
+
+    fn list_workspaces(
+        &self,
+        user_id: [u8; 16],
+    ) -> impl Future<Output = Result<Vec<WorkspaceRow>, IdentityError>> + Send;
+
+    fn patch_workspace(
+        &self,
+        workspace_id: [u8; 16],
+        expected_revision: i64,
+        name: String,
+    ) -> impl Future<Output = Result<WorkspaceRow, IdentityError>> + Send;
+
+    fn list_members(
+        &self,
+        workspace_id: [u8; 16],
+    ) -> impl Future<Output = Result<Vec<MemberRow>, IdentityError>> + Send;
+
+    fn revoke_member(
+        &self,
+        workspace_id: [u8; 16],
+        membership_id: [u8; 16],
+        expected_revision: i64,
+    ) -> impl Future<Output = Result<MemberRow, IdentityError>> + Send;
+
+    fn create_invitation(
+        &self,
+        workspace_id: [u8; 16],
+        issued_by: [u8; 16],
+        email: String,
+        role: String,
+    ) -> impl Future<Output = Result<InvitationIssued, IdentityError>> + Send;
+
+    fn list_invitations(
+        &self,
+        workspace_id: [u8; 16],
+    ) -> impl Future<Output = Result<Vec<InvitationRow>, IdentityError>> + Send;
+
+    fn revoke_invitation(
+        &self,
+        workspace_id: [u8; 16],
+        invitation_id: [u8; 16],
+    ) -> impl Future<Output = Result<InvitationRow, IdentityError>> + Send;
+
+    fn issue_credential(
+        &self,
+        workspace_id: [u8; 16],
+        issued_by: [u8; 16],
+        principal_id: [u8; 16],
+        scopes: Vec<String>,
+        expires_at: String,
+        previous_token: Option<[u8; 16]>,
+    ) -> impl Future<Output = Result<IssuedCredential, IdentityError>> + Send;
+
+    fn revoke_credential(
+        &self,
+        workspace_id: [u8; 16],
+        credential_id: [u8; 16],
+    ) -> impl Future<Output = Result<CredentialRow, IdentityError>> + Send;
+
+    /// Atomically revoke the named active credential and insert its replacement.
+    fn rotate_credential(
+        &self,
+        workspace_id: [u8; 16],
+        actor_principal: [u8; 16],
+        credential_id: [u8; 16],
+    ) -> impl Future<Output = Result<IssuedCredential, IdentityError>> + Send;
+
+    fn create_project(
+        &self,
+        workspace_id: [u8; 16],
+        owner_principal: [u8; 16],
+        name: String,
+        visibility: String,
+        review_policy: String,
+    ) -> impl Future<Output = Result<ProjectRow, IdentityError>> + Send;
+
+    fn grant_project(
+        &self,
+        workspace_id: [u8; 16],
+        project_id: [u8; 16],
+        principal_id: [u8; 16],
+        granted_by: [u8; 16],
+        scopes: Vec<String>,
+    ) -> impl Future<Output = Result<GrantRow, IdentityError>> + Send;
+
+    fn revoke_project_grant(
+        &self,
+        workspace_id: [u8; 16],
+        project_id: [u8; 16],
+        grant_id: [u8; 16],
+        expected_revision: i64,
+    ) -> impl Future<Output = Result<GrantRow, IdentityError>> + Send;
+}
+
+#[derive(Clone, Debug)]
+pub struct MemberRow {
+    pub membership_id: [u8; 16],
+    pub principal_id: [u8; 16],
+    pub display_name: String,
+    pub role: String,
+    pub revision: i64,
+    pub status: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct InvitationRow {
+    pub invitation_id: [u8; 16],
+    pub role: String,
+    pub expires_at: String,
+    pub status: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct CredentialRow {
+    pub credential_id: [u8; 16],
+    pub principal_id: [u8; 16],
+    pub expires_at: String,
+    pub scopes: Vec<String>,
+    pub status: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectRow {
+    pub project_id: [u8; 16],
+    pub name: String,
+    pub revision: i64,
+    pub created_at: String,
+    pub visibility: String,
+    pub review_policy: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GrantRow {
+    pub grant_id: [u8; 16],
+    pub project_id: [u8; 16],
+    pub principal_id: [u8; 16],
+    pub revision: i64,
+    pub scopes: Vec<String>,
+    pub status: &'static str,
+}

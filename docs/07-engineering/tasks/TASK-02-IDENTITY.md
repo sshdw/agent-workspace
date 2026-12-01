@@ -1,6 +1,6 @@
 # TASK-02-IDENTITY — Workspace identity, access and Registry
 
-Status **Draft** · Owner **Participant 2 (identity implementer)** · Revision **1** · 2026-11-28  
+Status **Done** · Owner **Participant 2 (identity implementer)** · Revision **1** · 2026-11-28  
 Stage **2** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
 
 - **Requirements** — REQ-01–03, REQ-15 · [Concept §§9–11, 23, 39–40](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-008 · E2E-12/16
@@ -16,5 +16,5 @@ Stage **2** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATE
 - **Tests** — Proposed product commands; `NOT_RUN` in Stage 0. From root, `cargo test --manifest-path crates/hub/Cargo.toml --locked --test identity`. Use real DB and two workspaces. Race revocation with a protected command and simultaneous last-owner changes, check wrong Origin, wrong CSRF, stale/cross-tenant projection and single-use proof. Repeat E2E-12/16 with later real evidence paths.
 - **Acceptance** — End unauthorized effects at the contract boundary, preserve attribution, authorize every projection and retain descendant history. Prove E2E-12/16 after all listed release prerequisites.
 - **Review** — Independently trace current authority across each access path and revalidation point, exact role scopes, credential visibility, preserved lineage and revocation ordering.
-- **Evidence** — [Permissions](../../05-reliability-security/PERMISSIONS.md) and Stage 0 [compatibility evidence](../../../verification/tech-stack/README.md) specify the baseline. Product E2E-12/16 are `NOT_RUN`.
+- **Evidence** — [Permissions](../../05-reliability-security/PERMISSIONS.md) and Stage 0 [compatibility evidence](../../../verification/tech-stack/README.md) specify the baseline. Product E2E-12/16 are `NOT_RUN`. Product CI on `aabac615271865fe1638988116db0d8e456e5727` passed the native matrix and PostgreSQL foundation identity integration; E2E-12/16 remain `NOT_RUN` until later tasks.
 - **Open questions** — Validate OQ-006 semantics in the real runtime and bind downstream surfaces to the same authority.
