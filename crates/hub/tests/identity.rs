@@ -117,11 +117,16 @@ impl Hub {
     }
 
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
-        self.client.post(format!("{}{path}", self.base))
+        self.client
+            .post(format!("{}{path}", self.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
     }
 
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
-        self.client.get(format!("{}{path}", self.base))
+        self.client
+            .get(format!("{}{path}", self.base))
+            .header("X-AW-Version", "1.0")
     }
 }
 
