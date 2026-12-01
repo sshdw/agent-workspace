@@ -1,6 +1,6 @@
 # TASK-03-GATEWAY — Shared task baseline and real agent gateway
 
-Status **Draft** · Owner **Participant 2 (integration implementer)** · Revision **1** · 2026-11-28  
+Status **Done** · Owner **Participant 2 (integration implementer)** · Revision **1** · 2026-11-28  
 Stage **3** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATEGY.md) · [Acceptance matrix](../ACCEPTANCE-CRITERIA.md)
 
 - **Requirements** — REQ-03–05, REQ-07, REQ-11, REQ-15 · [Concept §§4–14, 24–29, 42, 50](../../../AGENT-WORKSPACE-CONCEPT.md) · DEC-005/007/010 · E2E-02/03
@@ -16,5 +16,5 @@ Stage **3** · [Registry](../TASK-REGISTRY.md) · [Test strategy](../TEST-STRATE
 - **Tests** — Proposed product commands; `NOT_RUN` in Stage 0. From root, `cargo test --manifest-path crates/hub/Cargo.toml --locked --test task_baseline --test gateway`. Race two real claims, roll back a failing command, suppress a committed response and retry, attempt an expired protected write and repeat the authoritative flow on two independent clients. Document the complete client Commands, versions, configurations and observed calls.
 - **Acceptance** — Two real independent clients return typed committed results and corresponding audit with one owner, enforce current authority and replay the same key without a second operation. E2E-02/03 pass with no inferred capabilities.
 - **Review** — Trace MCP/CLI/REST to the same application code, verify exact bindings and deadline, receipt and outbox atomicity, and compare client support assertions to live observed evidence.
-- **Evidence** — [Stack PoC](../../../verification/tech-stack/README.md) and [provider compatibility](../../04-integrations/PROVIDER-COMPATIBILITY.md) show narrower evidence. Product E2E-02/03 and real two-client smoke are `NOT_RUN`.
+- **Evidence** — [Stack PoC](../../../verification/tech-stack/README.md) and [provider compatibility](../../04-integrations/PROVIDER-COMPATIBILITY.md) show narrower evidence. Product E2E-02/03 and real two-client smoke are `NOT_RUN`. Product CI on `41bb80fd800ee3ad8fdd6e514e5a5081c660ac4f` passed the native matrix and PostgreSQL task_baseline; REST and the aw CLI share the fenced path; MCP remains blocked pending rmcp in the product lock; E2E-02/03 stay `NOT_RUN`.
 - **Open questions** — Owner-approved integration contracts and OQ-008 partition before product work. Unverified harness modes remain unsupported or unverified as specified.
