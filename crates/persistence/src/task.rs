@@ -2453,11 +2453,8 @@ async fn finish_task(pool: &PgPool, command: CompleteTask) -> Result<TaskOutcome
     if aw_domain::review::blocks_completion(&policy, *result_id.as_bytes(), &verdicts) {
         return reject(tx, TaskFailure::Conflict(TaskConflict::ReviewRequired)).await;
     }
-    if policy.review_exit_required() {
-        if record.state != "review" {
-            return reject(tx, TaskFailure::Conflict(TaskConflict::InvalidTransition)).await;
-        }
-    } else if record.state != "working" {
+    let direct_working = record.state == "working" && !policy.review_exit_required();
+    if record.state != "review" && !direct_working {
         return reject(tx, TaskFailure::Conflict(TaskConflict::InvalidTransition)).await;
     }
     if let Some(lease) = live_lease(&mut tx, workspace_id, task_id).await? {
@@ -2469,7 +2466,7 @@ async fn finish_task(pool: &PgPool, command: CompleteTask) -> Result<TaskOutcome
         {
             return reject(tx, TaskFailure::Conflict(TaskConflict::StaleFence)).await;
         }
-        if !policy.review_exit_required() && !binding_matches(&access, &lease) {
+        if direct_working && !binding_matches(&access, &lease) {
             return reject(tx, TaskFailure::Conflict(TaskConflict::StaleFence)).await;
         }
         sqlx::query(
@@ -2503,7 +2500,7 @@ async fn finish_task(pool: &PgPool, command: CompleteTask) -> Result<TaskOutcome
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
-    } else if !policy.review_exit_required() {
+    } else if direct_working {
         return reject(tx, TaskFailure::Conflict(TaskConflict::StaleFence)).await;
     }
     let revision: i64 = sqlx::query_scalar(

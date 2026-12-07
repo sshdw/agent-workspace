@@ -691,6 +691,21 @@ async fn git_reviews_product_path() {
         json_at(denied, StatusCode::FORBIDDEN).await["error"]["code"],
         "permission_denied"
     );
+    let reported_only = human(
+        format!("/v1/workspaces/{workspace}/git/links"),
+        json!({"kind": "commit", "repository_id": repository_id, "summary": "still reported", "commit": "cccccccccccccccccccccccccccccccccccccccc"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(reported_only["state"], "reported");
+    let reported_link = reported_only["git_link_id"].as_str().unwrap();
+    let unproven = human(
+        format!("/v1/workspaces/{workspace}/tasks/{reviewed}/reviews/{review_id}/submit"),
+        json!({"expected_revision": "1", "expected_task_revision": task_revision, "result_id": result_v1, "verdict": "approved", "findings": "reported git evidence is not verified", "evidence": [{"check_id": "build", "status": "verified", "link": {"kind": "git_link", "id": reported_link}}]}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(unproven["error"]["code"], "invalid_reference");
     let approved = human(
         format!("/v1/workspaces/{workspace}/tasks/{reviewed}/reviews/{review_id}/submit"),
         json!({"expected_revision": "1", "expected_task_revision": task_revision, "result_id": result_v1, "verdict": "approved", "findings": "human approval of result v1"}),
@@ -698,23 +713,137 @@ async fn git_reviews_product_path() {
     ).await;
     assert_eq!(approved["verdict"], "approved");
     assert_eq!(approved["kind"], "human");
-    let (context_version, revision) = context(&hub, &workspace, &reviewed, &token_a).await;
-    let published = hub.client.post(format!("{}/v1/workspaces/{workspace}/tasks/{reviewed}/results", hub.base))
-        .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token_a}"))
-        .header("Idempotency-Key", Uuid::new_v4().to_string())
-        .json(&json!({"expected_revision": revision, "summary": "version two", "context_version": context_version, "ownership": {"attempt_id": attempt, "lease_id": lease, "generation": generation}}))
-        .send().await.unwrap();
-    let result_v2 = json_at(published, StatusCode::CREATED).await["result_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    assert_eq!(approved["validity"], "current");
     let (context_version, revision) = context(&hub, &workspace, &reviewed, &token_a).await;
     let completed = human(
         format!("/v1/workspaces/{workspace}/tasks/{reviewed}/complete"),
-        json!({"expected_revision": revision, "result_id": result_v2, "context_version": context_version}),
-        StatusCode::CONFLICT,
-    ).await;
-    assert_eq!(completed["error"]["code"], "review_required");
+        json!({"expected_revision": revision, "result_id": result_v1, "context_version": context_version}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(completed["status"], "done");
+    let own_created = hub
+        .client
+        .post(format!("{}/v1/workspaces/{workspace}/tasks", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"project_id": project_id, "title": "Own", "description": "Own", "priority": 0, "acceptance_criteria": ["recorded"], "review_policy": {"require_review": true, "allowed_reviewer_kinds": ["agent"], "required_check_ids": [], "critical": false}}))
+        .send()
+        .await
+        .unwrap();
+    let own = json_at(own_created, StatusCode::CREATED).await["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claimed = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{own}/claim",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": "1", "session_id": session_b}))
+        .send()
+        .await
+        .unwrap();
+    let claimed = json_at(claimed, StatusCode::OK).await;
+    let own_attempt = claimed["lease"]["attempt_id"].as_str().unwrap();
+    let own_lease = claimed["lease"]["lease_id"].as_str().unwrap();
+    let own_generation = claimed["lease"]["generation"].as_str().unwrap();
+    let (context_version, revision) = context(&hub, &workspace, &own, &token_b).await;
+    let started = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{own}/start",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": revision, "context_version": context_version, "ownership": {"attempt_id": own_attempt, "lease_id": own_lease, "generation": own_generation}}))
+        .send()
+        .await
+        .unwrap();
+    json_at(started, StatusCode::OK).await;
+    let (context_version, revision) = context(&hub, &workspace, &own, &token_b).await;
+    let published = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{own}/results",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": revision, "summary": "own result", "context_version": context_version, "ownership": {"attempt_id": own_attempt, "lease_id": own_lease, "generation": own_generation}}))
+        .send()
+        .await
+        .unwrap();
+    let own_result = json_at(published, StatusCode::CREATED).await["result_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (context_version, revision) = context(&hub, &workspace, &own, &token_b).await;
+    let requested = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{own}/reviews",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": revision, "result_id": own_result, "context_version": context_version, "ownership": {"attempt_id": own_attempt, "lease_id": own_lease, "generation": own_generation}}))
+        .send()
+        .await
+        .unwrap();
+    let own_review = json_at(requested, StatusCode::CREATED).await["review_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{own}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .send()
+        .await
+        .unwrap();
+    let own_revision = json_at(task, StatusCode::OK).await["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let self_approval = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{own}/reviews/{own_review}/submit",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": "1", "expected_task_revision": own_revision, "result_id": own_result, "verdict": "approved", "findings": "the result author cannot approve this result"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(self_approval, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
     let external_rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM aw.external_operations WHERE task_id = $1")
             .bind(Uuid::parse_str(&reviewed).unwrap())

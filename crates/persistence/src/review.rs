@@ -335,6 +335,7 @@ impl ReviewStore for ReviewAdapter {
         .await
         .map_err(task::unavailable)?;
         if snap.state == "working" {
+            end_execution(&mut tx, workspace_id, task_id, at).await?;
             sqlx::query(
                 "UPDATE aw.tasks SET state = 'review', revision = revision + 1, updated_at = $3
                  WHERE workspace_id = $1 AND task_id = $2",
@@ -493,6 +494,23 @@ impl ReviewStore for ReviewAdapter {
         if !review::reviewer_may_submit(&policy_of(&snapshot), kind) {
             return Err(TaskFailure::PermissionDenied);
         }
+        let author: Option<Uuid> = sqlx::query_scalar(
+            "SELECT published_by_principal_id FROM aw.task_results
+             WHERE workspace_id = $1 AND task_id = $2 AND result_id = $3",
+        )
+        .bind(workspace_id)
+        .bind(task_id)
+        .bind(result_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if author == Some(access.principal_id) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        let mut proven = Vec::with_capacity(command.evidence.len());
+        for item in &command.evidence {
+            proven.push(verified_columns(&mut tx, workspace_id, item).await?);
+        }
         let findings = json!({"text": command.findings});
         sqlx::query(
             "UPDATE aw.reviews
@@ -511,9 +529,8 @@ impl ReviewStore for ReviewAdapter {
         .await
         .map_err(task::unavailable)?;
         let mut evidence_body = Vec::new();
-        for item in &command.evidence {
+        for (item, (git_link, artifact)) in command.evidence.iter().zip(proven) {
             let evidence_id = Uuid::new_v4();
-            let (git_link, artifact) = link_columns(item);
             sqlx::query(
                 "INSERT INTO aw.review_evidence (
                     workspace_id, evidence_id, review_id, status, check_name, git_link_id,
@@ -585,6 +602,115 @@ impl ReviewStore for ReviewAdapter {
         )
         .await
     }
+}
+
+async fn verified_columns(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    item: &ReviewEvidence,
+) -> Result<(Option<Uuid>, Option<Uuid>), TaskFailure> {
+    if item.status != "verified" {
+        return Ok(link_columns(item));
+    }
+    let Some(link) = &item.link else {
+        return Err(TaskFailure::Unprocessable("invalid_reference"));
+    };
+    let id = uuid_of(link.id);
+    match link.kind.as_str() {
+        "git_link" => {
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT verification_status FROM aw.git_links
+                 WHERE workspace_id = $1 AND git_link_id = $2",
+            )
+            .bind(workspace_id)
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(task::unavailable)?;
+            if status.as_deref() != Some("verified") {
+                return Err(TaskFailure::Unprocessable("invalid_reference"));
+            }
+            Ok((Some(id), None))
+        }
+        "artifact" | "artifact_version" => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM aw.artifact_versions
+                    WHERE workspace_id = $1 AND artifact_version_id = $2
+                 )",
+            )
+            .bind(workspace_id)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(task::unavailable)?;
+            if !exists {
+                return Err(TaskFailure::Unprocessable("invalid_reference"));
+            }
+            Ok((None, Some(id)))
+        }
+        _ => Err(TaskFailure::Unprocessable("invalid_reference")),
+    }
+}
+
+async fn end_execution(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    let lease: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT lease_id, attempt_id FROM aw.task_leases
+         WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL
+         FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some((lease_id, attempt_id)) = lease else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE aw.resource_locks AS held
+         SET released_at = $3
+         WHERE held.workspace_id = $1 AND held.lease_id = $2 AND held.released_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM aw.resource_quarantines quarantine
+             WHERE quarantine.workspace_id = held.workspace_id
+               AND quarantine.resource_claim_id = held.resource_claim_id
+               AND quarantine.released_at IS NULL
+           )",
+    )
+    .bind(workspace_id)
+    .bind(lease_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    sqlx::query(
+        "UPDATE aw.task_leases
+         SET state = 'released', ended_at = $3, end_reason = 'review_requested'
+         WHERE workspace_id = $1 AND lease_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(lease_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    sqlx::query(
+        "UPDATE aw.task_attempts SET ended_at = $3, end_reason = 'review_requested'
+         WHERE workspace_id = $1 AND attempt_id = $2 AND ended_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(attempt_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    Ok(())
 }
 
 fn link_columns(item: &ReviewEvidence) -> (Option<Uuid>, Option<Uuid>) {
