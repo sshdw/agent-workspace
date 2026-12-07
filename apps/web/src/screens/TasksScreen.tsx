@@ -1,0 +1,143 @@
+import { Link, Route, Routes, useParams } from "react-router";
+import { useQuery } from "@tanstack/react-query";
+import { ReactFlow, type Edge, type Node } from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
+import { hubGet } from "../api/client.ts";
+import { QueryState } from "../components/QueryState.tsx";
+import { useWorkspace } from "../context/WorkspaceContext.tsx";
+import { usePermissions } from "../hooks/usePermissions.ts";
+import { TaskDetailScreen } from "./TaskDetailScreen.tsx";
+
+function taskListQuery(workspaceId: string, projectId: string | null) {
+  return {
+    queryKey: ["tasks", workspaceId, projectId],
+    queryFn: () =>
+      hubGet("/v1/workspaces/{workspace_id}/tasks", {
+        params: {
+          path: { workspace_id: workspaceId },
+          query: projectId ? { project_id: projectId } : {},
+        },
+      }),
+  };
+}
+
+export function TasksScreen() {
+  return (
+    <Routes>
+      <Route index element={<TasksListView />} />
+      <Route path="graph" element={<TasksGraphView />} />
+      <Route path=":taskId" element={<TaskDetailScreen />} />
+    </Routes>
+  );
+}
+
+function TasksListView() {
+  const { workspaceId, projectId } = useWorkspace();
+  const { can } = usePermissions();
+  const query = useQuery({
+    ...taskListQuery(workspaceId!, projectId),
+    enabled: Boolean(workspaceId),
+  });
+
+  return (
+    <QueryState
+      heading="Tasks"
+      isLoading={!workspaceId || query.isPending}
+      error={workspaceId ? query.error : new Error("Select a workspace.")}
+      isEmpty={Boolean(query.data && (query.data.items?.length ?? 0) === 0)}
+      emptyMessage="No tasks match these filters."
+      onRetry={() => void query.refetch()}
+    >
+      <p>
+        <Link to="/tasks/graph">Graph view</Link>
+        {can("tasks.create") ? (
+          <>
+            {" "}
+            · <span>Create task (use API when authorized)</span>
+          </>
+        ) : null}
+      </p>
+      <table className="aw-table">
+        <thead>
+          <tr>
+            <th>Title</th>
+            <th>State</th>
+            <th>Priority</th>
+            <th>Updated</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(query.data?.items ?? []).map((task: any) => (
+            <tr key={task.task_id}>
+              <td>
+                <Link to={`/tasks/${task.task_id}`}>{task.title}</Link>
+              </td>
+              <td>{task.status}</td>
+              <td>{task.priority}</td>
+              <td className="aw-mono">{task.updated_at}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </QueryState>
+  );
+}
+
+function TasksGraphView() {
+  const { workspaceId, projectId } = useWorkspace();
+  const query = useQuery({
+    ...taskListQuery(workspaceId!, projectId),
+    enabled: Boolean(workspaceId),
+  });
+
+  const tasks = query.data?.items ?? [];
+  const nodes: Node[] = tasks.map((t: any, index: number) => ({
+    id: t.task_id,
+    position: { x: (index % 4) * 220, y: Math.floor(index / 4) * 120 },
+    data: { label: t.title },
+    style: { border: t.parent_task_id ? "2px dashed var(--aw-caution-fg)" : "1px solid var(--aw-rule)" },
+  }));
+  const edges: Edge[] = [];
+  for (const t of tasks) {
+    if (t.parent_task_id) {
+      edges.push({
+        id: `decomp-${t.parent_task_id}-${t.task_id}`,
+        source: t.parent_task_id,
+        target: t.task_id,
+        label: "decomposition",
+        animated: false,
+      });
+    }
+    for (const dep of t.dependency_ids ?? []) {
+      edges.push({
+        id: `pred-${dep}-${t.task_id}`,
+        source: dep,
+        target: t.task_id,
+        label: "predecessor",
+        style: { strokeDasharray: "4 2" },
+      });
+    }
+  }
+
+  return (
+    <QueryState
+      heading="Task graph"
+      isLoading={!workspaceId || query.isPending}
+      error={workspaceId ? query.error : new Error("Select a workspace.")}
+      isEmpty={tasks.length === 0}
+      emptyMessage="No tasks to graph."
+      onRetry={() => void query.refetch()}
+    >
+      <p>
+        <Link to="/tasks">List view</Link> — solid borders: tasks; dashed nodes: decomposition children; dashed edges: predecessors.
+      </p>
+      <div style={{ height: 480 }} className="aw-surface" aria-label="Task dependency graph">
+        <ReactFlow nodes={nodes} edges={edges} fitView nodesDraggable={false} />
+      </div>
+    </QueryState>
+  );
+}
+
+export function useTaskIdParam() {
+  return useParams<{ taskId: string }>().taskId;
+}

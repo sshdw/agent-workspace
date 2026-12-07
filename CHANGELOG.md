@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 9
+
+- TASK-09 adds the Human UI SPA under `apps/web` with SCREENS.md routes, cookie session and CSRF client wiring, snapshot plus bounded `streamEvents` polling (no browser SSE), reported versus verified Git labels, and an honest OQ-007 usage limitation banner. `npm run typecheck`, `npm test`, and `npm run build` in `apps/web` pass on this host (Node 26; engines still pin Node 24.16.0). Browser visual QA and E2E-16/22 are NOT_RUN.
+
 ## Stage 8
 
 - TASK-08 records reported and verified Git links, review gates bound to the current result, and external reconciliation that stays unknown until the caller supplies authorized evidence. `aw.git_links` has no revision column, so those links stay at revision 1 and any other expected revision is rejected. Provider connectors, host attestation, and a Hub checkout are not implemented. E2E-10/18 product path is covered by the fixture integration; live provider and cross-host evidence are NOT_RUN.
