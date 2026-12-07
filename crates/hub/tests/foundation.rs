@@ -1066,7 +1066,7 @@ async fn postgres_foundation_lifecycle() {
     .unwrap();
     let mut ledger = ledger;
     ledger.sort_by_key(|row| row.0);
-    assert_eq!(ledger.len(), 2);
+    assert_eq!(ledger.len(), 3);
     assert_eq!(
         ledger[0],
         (
@@ -1078,6 +1078,8 @@ async fn postgres_foundation_lifecycle() {
     );
     assert_eq!(ledger[1].0, 7);
     assert!(ledger[1].1);
+    assert_eq!(ledger[2].0, 8);
+    assert!(ledger[2].1);
     admin_sql(
         &admin,
         "
