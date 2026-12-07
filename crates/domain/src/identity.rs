@@ -48,6 +48,12 @@ pub enum Action {
     QuotaRead,
     QuotaReport,
     QuotaManage,
+    GitRead,
+    GitReport,
+    GitManage,
+    TasksReview,
+    TasksApprove,
+    RecoveryReconcile,
 }
 
 impl Action {
@@ -91,6 +97,12 @@ impl Action {
             Self::QuotaRead => "quota.read",
             Self::QuotaReport => "quota.report",
             Self::QuotaManage => "quota.manage",
+            Self::GitRead => "git.read",
+            Self::GitReport => "git.report",
+            Self::GitManage => "git.manage",
+            Self::TasksReview => "tasks.review",
+            Self::TasksApprove => "tasks.approve",
+            Self::RecoveryReconcile => "recovery.reconcile",
         }
     }
 }

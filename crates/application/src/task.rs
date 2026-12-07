@@ -48,6 +48,8 @@ pub enum TaskConflict {
     Quota,
     ClaimQuota,
     ConflictingReport,
+    ExternalUnknown,
+    ReviewRequired,
 }
 
 impl TaskConflict {
@@ -68,6 +70,8 @@ impl TaskConflict {
             Self::UploadState => "upload_state_conflict",
             Self::Quota | Self::ClaimQuota => "quota_blocked",
             Self::ConflictingReport => "revision_conflict",
+            Self::ExternalUnknown => "external_outcome_unknown",
+            Self::ReviewRequired => "review_required",
         }
     }
 
@@ -91,6 +95,10 @@ impl TaskConflict {
             Self::ConflictingReport => {
                 "A stored observation already uses this source id with different evidence."
             }
+            Self::ExternalUnknown => {
+                "An external effect is unknown and blocks another dispatch until reconcile."
+            }
+            Self::ReviewRequired => "The current result does not have the required review.",
         }
     }
 }
@@ -343,6 +351,18 @@ pub struct PublishResult {
     pub unsupported: bool,
 }
 
+pub struct CompleteTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub result_id: [u8; 16],
+    pub context_version: String,
+    pub ownership: Option<Ownership>,
+    pub reason: Option<String>,
+}
+
 pub struct ReadResult {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -460,6 +480,11 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn publish_result(
         &self,
         command: PublishResult,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn complete_task(
+        &self,
+        command: CompleteTask,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn get_result(

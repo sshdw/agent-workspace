@@ -47,7 +47,8 @@ impl Role {
             | Action::EventsRead
             | Action::KnowledgeRead
             | Action::ArtifactsRead
-            | Action::QuotaRead => true,
+            | Action::QuotaRead
+            | Action::GitRead => true,
             Action::TasksCreate
             | Action::TasksUpdate
             | Action::TasksAssign
@@ -59,7 +60,12 @@ impl Role {
             | Action::ResourcesDeclare
             | Action::KnowledgePublish
             | Action::ArtifactsWrite
-            | Action::QuotaReport => {
+            | Action::QuotaReport
+            | Action::GitReport
+            | Action::GitManage
+            | Action::TasksReview
+            | Action::TasksApprove
+            | Action::RecoveryReconcile => {
                 matches!(self, Self::Owner | Self::Admin | Self::Member)
             }
             Action::TasksPause

@@ -18,7 +18,7 @@ The edges below are the hard merge and product execution order. All nodes inheri
 | [TASK-05-RELIABILITY](tasks/TASK-05-RELIABILITY.md) | Participant 1 | TASK-04-COORDINATION | Done |
 | [TASK-06-KNOWLEDGE-ARTIFACTS](tasks/TASK-06-KNOWLEDGE-ARTIFACTS.md) | Participant 2 | TASK-05-RELIABILITY | Done |
 | [TASK-07-USAGE](tasks/TASK-07-USAGE.md) | Participant 1 | TASK-05-RELIABILITY | Done. Fixture pools, observations, budgets, alerts, and claim gating landed. The live host telemetry adapter and E2E-25 remain blocked on OQ-007. |
-| [TASK-08-GIT-REVIEWS](tasks/TASK-08-GIT-REVIEWS.md) | Participant 2 | TASK-06-KNOWLEDGE-ARTIFACTS | Draft |
+| [TASK-08-GIT-REVIEWS](tasks/TASK-08-GIT-REVIEWS.md) | Participant 2 | TASK-06-KNOWLEDGE-ARTIFACTS | Done for the fixture path. Reported and verified git links, worktree overlap through the existing matrix, version-bound reviews, and external intent/submit/unknown/reconcile are implemented. Git link rows stay at revision 1. Provider connectors and host attestation are UNVERIFIED. There is no Hub checkout. E2E-10/18 product path is tested; live provider and cross-host evidence are NOT_RUN. |
 | [TASK-09-HUMAN-UI](tasks/TASK-09-HUMAN-UI.md) | Participant 2 | TASK-07-USAGE, TASK-08-GIT-REVIEWS | Draft. Full product integration inherits the live Usage gate. |
 | [TASK-10-INTEGRATION](tasks/TASK-10-INTEGRATION.md) | Participant 1 | TASK-09-HUMAN-UI | Draft. Earlier dogfooding permitted by the roadmap. |
 | [TASK-11-PRODUCTION-VALIDATION](tasks/TASK-11-PRODUCTION-VALIDATION.md) | Participant 1 | TASK-10-INTEGRATION | Draft |

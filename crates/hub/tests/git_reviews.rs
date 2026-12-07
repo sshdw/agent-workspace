@@ -1,0 +1,725 @@
+//! Git, review, and external-operation integration.
+//! Ignored unless the disposable foundation database is configured.
+
+use std::{
+    env,
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
+    sync::Once,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::postgres::PgPoolOptions;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const ADMIN_DSN: &str = "AW_FOUNDATION_ADMIN_DATABASE_URL";
+const RUNTIME_DSN: &str = "AW_HUB_DATABASE_URL";
+const MIGRATION_DSN: &str = "AW_HUB_MIGRATION_DATABASE_URL";
+const LISTEN_ADDR: &str = "AW_HUB_LISTEN_ADDR";
+const ORIGIN: &str = "https://hub.example.test";
+const PASSWORD: &str = "fixture passphrase exact";
+const BOOTSTRAP_SECRET: &str = "bootstrap-secret-fixture-value-ok";
+const CSRF_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const INCARNATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+fn bootstrap_digest() -> String {
+    let mut sha = Sha256::new();
+    sha.update(b"aw/bootstrap/v1\0");
+    sha.update(BOOTSTRAP_SECRET.as_bytes());
+    sha.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aw-hub"));
+    for (key, _) in env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("AW_HUB_") || name.starts_with("PG") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+struct RunningChild(Option<Child>);
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct Hub {
+    _child: RunningChild,
+    base: String,
+    client: Client,
+}
+
+impl Hub {
+    async fn launch(database: &str) -> Self {
+        let mut child = RunningChild(Some(
+            command(&["serve"])
+                .env(RUNTIME_DSN, database)
+                .env(LISTEN_ADDR, "127.0.0.1:0")
+                .env("AW_HUB_BOOTSTRAP_SECRET_DIGEST", bootstrap_digest())
+                .env("AW_HUB_TRUSTED_ORIGIN", ORIGIN)
+                .env("AW_HUB_CSRF_HMAC_KEY", CSRF_KEY)
+                .env("AW_HUB_DEPLOYMENT_INCARNATION", INCARNATION)
+                .spawn()
+                .expect("start the product Hub binary"),
+        ));
+        let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+        let announcement = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).unwrap();
+            line
+        });
+        let line = timeout(Duration::from_secs(10), announcement)
+            .await
+            .unwrap()
+            .unwrap();
+        let port: u16 = line
+            .trim()
+            .strip_prefix("aw-hub: listening on port ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        static TLS: Once = Once::new();
+        TLS.call_once(|| {
+            rustls::crypto::ring::default_provider()
+                .install_default()
+                .unwrap();
+        });
+        Self {
+            _child: child,
+            base: format!("http://127.0.0.1:{port}"),
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+        }
+    }
+}
+
+async fn json_at(response: reqwest::Response, status: StatusCode) -> Value {
+    let actual = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(actual, status, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn migrate(url: &str) {
+    let output = command(&["migrate"])
+        .env(MIGRATION_DSN, url)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn stamp_from_unix(unix: u64) -> String {
+    const DAY: u64 = 86_400;
+    let days = unix / DAY;
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let sod = unix % DAY;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000000Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn expiry() -> String {
+    stamp_from_unix(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 7 * 86_400,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires AW_FOUNDATION_ADMIN_DATABASE_URL; product CI includes this test"]
+async fn git_reviews_product_path() {
+    let fixture = env::var(ADMIN_DSN).expect("provide the dedicated disposable test database URL");
+    let url = reqwest::Url::parse(&fixture).unwrap();
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
+    assert_eq!(url.path(), "/aw_foundation_test");
+    let mut maintenance_url = url.clone();
+    maintenance_url.set_path("/postgres");
+    let maintenance = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(maintenance_url.as_str())
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'aw_foundation_test' AND pid <> pg_backend_pid()").execute(&maintenance).await.unwrap();
+    sqlx::query("DROP DATABASE IF EXISTS aw_foundation_test WITH (FORCE)")
+        .execute(&maintenance)
+        .await
+        .unwrap();
+    sqlx::query("CREATE DATABASE aw_foundation_test")
+        .execute(&maintenance)
+        .await
+        .unwrap();
+    maintenance.close().await;
+    let admin = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(fixture.as_str())
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "DO $$ BEGIN
+            CREATE ROLE aw_foundation_migration LOGIN PASSWORD 'foundation-migration-fixture';
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            CREATE ROLE aw_foundation_runtime LOGIN PASSWORD 'foundation-runtime-fixture';
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_migration;
+        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    let mut migration_url = url.clone();
+    migration_url
+        .set_username("aw_foundation_migration")
+        .unwrap();
+    migration_url
+        .set_password(Some("foundation-migration-fixture"))
+        .unwrap();
+    let mut runtime_url = url.clone();
+    runtime_url.set_username("aw_foundation_runtime").unwrap();
+    runtime_url
+        .set_password(Some("foundation-runtime-fixture"))
+        .unwrap();
+    migrate(migration_url.as_str());
+    sqlx::raw_sql(
+        "GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
+         GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
+         GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter, aw.nonnegative_amount
+            TO aw_foundation_runtime;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let hub = Hub::launch(runtime_url.as_str()).await;
+    let created = hub.client.post(format!("{}/v1/auth/bootstrap", hub.base))
+        .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Origin", ORIGIN)
+        .json(&json!({"setup_secret": BOOTSTRAP_SECRET, "email": "owner@example.test", "password": PASSWORD, "display_name": "Owner", "workspace_name": "Git"}))
+        .send().await.unwrap();
+    let cookie = created.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let bootstrap = json_at(created, StatusCode::CREATED).await;
+    let workspace = bootstrap["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let csrf = bootstrap["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let project = hub
+        .client
+        .post(format!("{}/v1/workspaces/{workspace}/projects", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"name": "Git", "visibility": "workspace", "review_policy": {}}))
+        .send()
+        .await
+        .unwrap();
+    let project_id = json_at(project, StatusCode::CREATED).await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let repository_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO aw.repositories (workspace_id, repository_id, name, revision) VALUES ($1, $2, 'git', 1)")
+        .bind(Uuid::parse_str(&workspace).unwrap()).bind(repository_id).execute(&admin).await.unwrap();
+    sqlx::query("INSERT INTO aw.project_repositories (workspace_id, project_id, repository_id) VALUES ($1, $2, $3)")
+        .bind(Uuid::parse_str(&workspace).unwrap()).bind(Uuid::parse_str(&project_id).unwrap()).bind(repository_id)
+        .execute(&admin).await.unwrap();
+
+    let human = |path: String, body: Value, status: StatusCode| {
+        let cookie = cookie.clone();
+        let csrf = csrf.clone();
+        let base = hub.base.clone();
+        let client = hub.client.clone();
+        async move {
+            let response = client
+                .post(format!("{base}{path}"))
+                .header("X-AW-Version", "1.0")
+                .header("Content-Type", "application/json")
+                .header("Origin", ORIGIN)
+                .header("Cookie", cookie)
+                .header("X-AW-CSRF", csrf)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            json_at(response, status).await
+        }
+    };
+
+    let reported = human(
+        format!("/v1/workspaces/{workspace}/git/links"),
+        json!({"kind": "commit", "repository_id": repository_id, "summary": "reported commit", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+        StatusCode::CREATED,
+    ).await;
+    assert_eq!(reported["state"], "reported");
+    assert_eq!(reported["revision"], "1");
+    assert_eq!(reported["kind"], "commit");
+    let link_id = reported["git_link_id"].as_str().unwrap();
+    let verified = human(
+        format!("/v1/workspaces/{workspace}/git/links/{link_id}/verify"),
+        json!({"expected_revision": "1", "outcome": "confirmed", "reason": "caller supplied evidence", "evidence": [{"kind": "artifact", "id": Uuid::new_v4().to_string()}]}),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(verified["state"], "verified");
+    assert_eq!(verified["revision"], "1");
+    let read = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/git/links/{link_id}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_at(read, StatusCode::OK).await["state"], "verified");
+    let rejected = human(
+        format!("/v1/workspaces/{workspace}/git/links"),
+        json!({"kind": "review", "repository_id": repository_id, "summary": "not a git link"}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(rejected["error"]["code"], "invalid_reference");
+
+    let mut trees = Vec::new();
+    for _ in 0..3 {
+        let worktree_id = Uuid::new_v4();
+        let reported_tree = human(
+            format!("/v1/workspaces/{workspace}/git/links"),
+            json!({"kind": "worktree", "repository_id": repository_id, "summary": "observed worktree", "worktree": {"repository_id": repository_id, "worktree_id": worktree_id, "branch": "refs/heads/main", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}),
+            StatusCode::CREATED,
+        ).await;
+        assert_eq!(reported_tree["kind"], "worktree");
+        assert_eq!(reported_tree["state"], "reported");
+        assert_eq!(reported_tree["revision"], "1");
+        trees.push(worktree_id);
+    }
+    for tree in &trees[..2] {
+        let verified_tree = human(
+            format!("/v1/workspaces/{workspace}/git/links/{tree}/verify"),
+            json!({"expected_revision": "1", "outcome": "confirmed", "reason": "authorized worktree evidence", "evidence": [{"kind": "artifact", "id": Uuid::new_v4().to_string()}]}),
+            StatusCode::OK,
+        ).await;
+        assert_eq!(verified_tree["state"], "verified");
+    }
+
+    async fn agent(
+        hub: &Hub,
+        cookie: &str,
+        csrf: &str,
+        workspace: &str,
+        name: &str,
+    ) -> (String, String) {
+        let created = hub
+            .client
+            .post(format!("{}/v1/workspaces/{workspace}/agents", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .json(&json!({"display_name": name}))
+            .send()
+            .await
+            .unwrap();
+        let agent_id = json_at(created, StatusCode::CREATED).await["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let issued = hub.client.post(format!("{}/v1/workspaces/{workspace}/credentials", hub.base))
+            .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Origin", ORIGIN)
+            .header("Cookie", cookie).header("X-AW-CSRF", csrf)
+            .json(&json!({"principal_id": agent_id, "authority": {"scopes": ["workspace.read", "tasks.read", "tasks.claim", "tasks.result", "tasks.review", "git.read"]}, "expires_at": expiry()}))
+            .send().await.unwrap();
+        let token = json_at(issued, StatusCode::CREATED).await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let opened = hub.client.post(format!("{}/v1/workspaces/{workspace}/agents/{agent_id}/sessions", hub.base))
+            .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token}"))
+            .json(&json!({"negotiation": {"client_kind": "cli", "client_version": "0.1.0", "versions": ["1.0"], "capabilities": ["tasks.claim"]}}))
+            .send().await.unwrap();
+        let session = json_at(opened, StatusCode::CREATED).await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (token, session)
+    }
+    let (token_a, session_a) = agent(&hub, &cookie, &csrf, &workspace, "A").await;
+    let (token_b, session_b) = agent(&hub, &cookie, &csrf, &workspace, "B").await;
+
+    async fn make_task(
+        hub: &Hub,
+        cookie: &str,
+        csrf: &str,
+        workspace: &str,
+        project_id: &str,
+        title: &str,
+        critical: bool,
+    ) -> String {
+        let response = hub.client.post(format!("{}/v1/workspaces/{workspace}/tasks", hub.base))
+            .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Origin", ORIGIN)
+            .header("Cookie", cookie).header("X-AW-CSRF", csrf).header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({"project_id": project_id, "title": title, "description": title, "priority": 0, "acceptance_criteria": ["recorded"], "review_policy": {"require_review": true, "allowed_reviewer_kinds": ["human"], "required_check_ids": [], "critical": critical}}))
+            .send().await.unwrap();
+        json_at(response, StatusCode::CREATED).await["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    let same = make_task(&hub, &cookie, &csrf, &workspace, &project_id, "Same", false).await;
+    let other = make_task(
+        &hub,
+        &cookie,
+        &csrf,
+        &workspace,
+        &project_id,
+        "Other",
+        false,
+    )
+    .await;
+    let distinct = make_task(
+        &hub,
+        &cookie,
+        &csrf,
+        &workspace,
+        &project_id,
+        "Distinct",
+        false,
+    )
+    .await;
+    let unknown = make_task(
+        &hub,
+        &cookie,
+        &csrf,
+        &workspace,
+        &project_id,
+        "Unknown",
+        false,
+    )
+    .await;
+    let reviewed = make_task(
+        &hub,
+        &cookie,
+        &csrf,
+        &workspace,
+        &project_id,
+        "Reviewed",
+        true,
+    )
+    .await;
+
+    let resource = |tree: Uuid| json!({"repository_id": repository_id, "kind": "file", "path": "src/lib.rs", "access": "exclusive", "worktree_id": tree});
+    let claim = |task: String, token: String, session: String, tree: Uuid| {
+        let workspace = workspace.clone();
+        let base = hub.base.clone();
+        let client = hub.client.clone();
+        async move {
+            client.post(format!("{base}/v1/workspaces/{workspace}/tasks/{task}/claim"))
+                .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token}"))
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({"expected_revision": "1", "session_id": session, "resource_set": [resource(tree)]}))
+                .send().await.unwrap()
+        }
+    };
+    let first = json_at(
+        claim(same, token_a.clone(), session_a.clone(), trees[0]).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(first["warnings"].as_array().unwrap().is_empty());
+    let blocked = json_at(
+        claim(other, token_b.clone(), session_b.clone(), trees[0]).await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(blocked["error"]["code"], "resource_conflict");
+    let same_assessment: String =
+        sqlx::query_scalar("SELECT assessment FROM aw.resource_conflicts WHERE conflict_id = $1")
+            .bind(
+                Uuid::parse_str(blocked["error"]["details"]["conflict_id"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(same_assessment, "block");
+    let warned = json_at(
+        claim(distinct, token_b.clone(), session_b.clone(), trees[1]).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(warned["warnings"][0]["state"], "warning");
+    let indeterminate = json_at(
+        claim(
+            unknown.clone(),
+            token_a.clone(),
+            session_a.clone(),
+            trees[2],
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(indeterminate["error"]["code"], "resource_conflict");
+    let unknown_assessment: String =
+        sqlx::query_scalar("SELECT assessment FROM aw.resource_conflicts WHERE conflict_id = $1")
+            .bind(
+                Uuid::parse_str(
+                    indeterminate["error"]["details"]["conflict_id"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(unknown_assessment, "indeterminate");
+
+    let lost = human(
+        format!("/v1/workspaces/{workspace}/git/operations"),
+        json!({"action": "create_branch", "repository_id": repository_id, "reason": "open a branch", "target_ref": "refs/heads/lost"}),
+        StatusCode::CREATED,
+    ).await;
+    assert_eq!(lost["state"], "intent");
+    let lost_id = lost["external_operation_id"].as_str().unwrap().to_owned();
+    let submitted = human(
+        format!("/v1/workspaces/{workspace}/git/operations/{lost_id}/submit"),
+        json!({"expected_revision": "1"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(submitted["state"], "submitted");
+    let unknown_effect = human(
+        format!("/v1/workspaces/{workspace}/git/operations/{lost_id}/reconcile"),
+        json!({"expected_revision": "2", "outcome": "unknown", "reason": "lost acknowledgement"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(unknown_effect["state"], "unknown");
+    let refused = human(
+        format!("/v1/workspaces/{workspace}/git/operations"),
+        json!({"action": "create_branch", "repository_id": repository_id, "reason": "do not dispatch again", "target_ref": "refs/heads/lost"}),
+        StatusCode::CONFLICT,
+    ).await;
+    assert_eq!(refused["error"]["code"], "external_outcome_unknown");
+    let confirmed = human(
+        format!("/v1/workspaces/{workspace}/git/operations"),
+        json!({"action": "create_branch", "repository_id": repository_id, "reason": "another branch", "target_ref": "refs/heads/ok"}),
+        StatusCode::CREATED,
+    ).await;
+    let confirmed_id = confirmed["external_operation_id"].as_str().unwrap();
+    human(
+        format!("/v1/workspaces/{workspace}/git/operations/{confirmed_id}/submit"),
+        json!({"expected_revision": "1"}),
+        StatusCode::OK,
+    )
+    .await;
+    let confirmed = human(
+        format!("/v1/workspaces/{workspace}/git/operations/{confirmed_id}/reconcile"),
+        json!({"expected_revision": "2", "outcome": "confirmed", "reason": "caller observed the branch", "evidence": [{"kind": "artifact", "id": Uuid::new_v4().to_string()}]}),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(confirmed["state"], "confirmed");
+    let failed = human(
+        format!("/v1/workspaces/{workspace}/git/operations"),
+        json!({"action": "create_pull_request", "repository_id": repository_id, "reason": "open a request", "target_ref": "refs/heads/no"}),
+        StatusCode::CREATED,
+    ).await;
+    let failed_id = failed["external_operation_id"].as_str().unwrap();
+    human(
+        format!("/v1/workspaces/{workspace}/git/operations/{failed_id}/submit"),
+        json!({"expected_revision": "1"}),
+        StatusCode::OK,
+    )
+    .await;
+    let failed = human(
+        format!("/v1/workspaces/{workspace}/git/operations/{failed_id}/reconcile"),
+        json!({"expected_revision": "2", "outcome": "failed", "reason": "the caller saw no change"}),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(failed["state"], "failed");
+    let merge = human(
+        format!("/v1/workspaces/{workspace}/git/operations"),
+        json!({"action": "merge", "repository_id": repository_id, "reason": "task state is not authority"}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    ).await;
+    assert_eq!(merge["error"]["code"], "invalid_reference");
+
+    let claimed = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{reviewed}/claim",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": "1", "session_id": session_a}))
+        .send()
+        .await
+        .unwrap();
+    let claimed = json_at(claimed, StatusCode::OK).await;
+    let attempt = claimed["lease"]["attempt_id"].as_str().unwrap().to_owned();
+    let lease = claimed["lease"]["lease_id"].as_str().unwrap().to_owned();
+    let generation = claimed["lease"]["generation"].as_str().unwrap().to_owned();
+    async fn context(hub: &Hub, workspace: &str, task: &str, token: &str) -> (String, String) {
+        let response = hub
+            .client
+            .get(format!(
+                "{}/v1/workspaces/{workspace}/tasks/{task}/context",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        let body = json_at(response, StatusCode::OK).await;
+        (
+            body["context_version"].as_str().unwrap().to_owned(),
+            body["task_revision"].as_str().unwrap().to_owned(),
+        )
+    }
+    let (context_version, revision) = context(&hub, &workspace, &reviewed, &token_a).await;
+    let started = hub.client.post(format!("{}/v1/workspaces/{workspace}/tasks/{reviewed}/start", hub.base))
+        .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": revision, "context_version": context_version, "ownership": {"attempt_id": attempt, "lease_id": lease, "generation": generation}}))
+        .send().await.unwrap();
+    json_at(started, StatusCode::OK).await;
+    let (context_version, revision) = context(&hub, &workspace, &reviewed, &token_a).await;
+    let published = hub.client.post(format!("{}/v1/workspaces/{workspace}/tasks/{reviewed}/results", hub.base))
+        .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": revision, "summary": "version one", "context_version": context_version, "ownership": {"attempt_id": attempt, "lease_id": lease, "generation": generation}}))
+        .send().await.unwrap();
+    let result_v1 = json_at(published, StatusCode::CREATED).await["result_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (context_version, revision) = context(&hub, &workspace, &reviewed, &token_a).await;
+    let requested = hub.client.post(format!("{}/v1/workspaces/{workspace}/tasks/{reviewed}/reviews", hub.base))
+        .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": revision, "result_id": result_v1, "context_version": context_version, "ownership": {"attempt_id": attempt, "lease_id": lease, "generation": generation}}))
+        .send().await.unwrap();
+    let review = json_at(requested, StatusCode::CREATED).await;
+    let review_id = review["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(review["validity"], "current");
+    let task = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{reviewed}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .unwrap();
+    let task_revision = json_at(task, StatusCode::OK).await["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let denied = hub.client.post(format!("{}/v1/workspaces/{workspace}/tasks/{reviewed}/reviews/{review_id}/submit", hub.base))
+        .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": "1", "expected_task_revision": task_revision, "result_id": result_v1, "verdict": "approved", "findings": "an agent cannot satisfy a human gate"}))
+        .send().await.unwrap();
+    assert_eq!(
+        json_at(denied, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
+    let approved = human(
+        format!("/v1/workspaces/{workspace}/tasks/{reviewed}/reviews/{review_id}/submit"),
+        json!({"expected_revision": "1", "expected_task_revision": task_revision, "result_id": result_v1, "verdict": "approved", "findings": "human approval of result v1"}),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(approved["verdict"], "approved");
+    assert_eq!(approved["kind"], "human");
+    let (context_version, revision) = context(&hub, &workspace, &reviewed, &token_a).await;
+    let published = hub.client.post(format!("{}/v1/workspaces/{workspace}/tasks/{reviewed}/results", hub.base))
+        .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"expected_revision": revision, "summary": "version two", "context_version": context_version, "ownership": {"attempt_id": attempt, "lease_id": lease, "generation": generation}}))
+        .send().await.unwrap();
+    let result_v2 = json_at(published, StatusCode::CREATED).await["result_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (context_version, revision) = context(&hub, &workspace, &reviewed, &token_a).await;
+    let completed = human(
+        format!("/v1/workspaces/{workspace}/tasks/{reviewed}/complete"),
+        json!({"expected_revision": revision, "result_id": result_v2, "context_version": context_version}),
+        StatusCode::CONFLICT,
+    ).await;
+    assert_eq!(completed["error"]["code"], "review_required");
+    let external_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM aw.external_operations WHERE task_id = $1")
+            .bind(Uuid::parse_str(&reviewed).unwrap())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(external_rows, 0);
+}

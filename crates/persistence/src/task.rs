@@ -5,11 +5,11 @@ use aw_application::{
     context::CheckContext,
     operation::OperationKind,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CreateTask, EventPoll, EventSnapshot, HoldTask,
-        ListConflicts, ListReady, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
-        ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
-        RenewLease, ReplaceDependencies, ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask,
-        TaskFailure, TaskOutcome, TaskStore,
+        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
+        EventSnapshot, HoldTask, ListConflicts, ListReady, Negotiate, OverrideConflict, Proof,
+        ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
+        ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask, ReviewPolicy,
+        SaveCheckpoint, StartTask, TaskConflict, TaskFailure, TaskOutcome, TaskStore,
     },
 };
 use aw_domain::{
@@ -78,7 +78,7 @@ fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
-fn context_version(task_id: Uuid, revision: i64, epoch: i64, material: &str) -> String {
+pub(crate) fn context_version(task_id: Uuid, revision: i64, epoch: i64, material: &str) -> String {
     let mut sha = Sha256::new();
     sha.update(b"aw/context/v1\0");
     sha.update(task_id.as_bytes());
@@ -2018,6 +2018,10 @@ impl TaskStore for TaskAdapter {
         .await
     }
 
+    async fn complete_task(&self, command: CompleteTask) -> Result<TaskOutcome, TaskFailure> {
+        finish_task(&self.pool, command).await
+    }
+
     async fn publish_result(&self, command: PublishResult) -> Result<TaskOutcome, TaskFailure> {
         task::body_text(&command.summary).map_err(|_| TaskFailure::InvalidRequest)?;
         if command.unsupported {
@@ -2291,6 +2295,267 @@ impl TaskStore for TaskAdapter {
     async fn poll_events(&self, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
         poll_events(&self.pool, command).await
     }
+}
+
+async fn finish_task(pool: &PgPool, command: CompleteTask) -> Result<TaskOutcome, TaskFailure> {
+    if command.context_version.len() < 16 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    if let Some(reason) = &command.reason
+        && reason_text(reason).is_err()
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let result_id = uuid_of(command.result_id);
+    let operation_id = uuid_of(command.operation_id);
+    let digest = fingerprint(
+        OperationKind::CompleteTask.as_str(),
+        &json!({
+            "context_version": command.context_version,
+            "expected_revision": command.expected_revision,
+            "reason": command.reason,
+            "result_id": result_id.to_string(),
+            "task_id": task_id.to_string(),
+        }),
+    )?;
+    let (mut tx, access, at, epoch) = begin(pool, &command.proof, workspace_id, true).await?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::TasksApprove,
+            at,
+        )
+        .await?,
+    )?;
+    let reject = |tx, failure: TaskFailure| {
+        let body = failure_body(failure);
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::CompleteTask,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body,
+                target_type: "task",
+                succeeded: false,
+                action: "tasks.approve",
+                version: record.revision,
+                session_id: None,
+                facts: Vec::new(),
+            },
+            at,
+        )
+    };
+    if held(&mut tx, workspace_id, task_id).await? {
+        return reject(tx, TaskFailure::Conflict(TaskConflict::SchedulingHeld)).await;
+    }
+    if record.revision != command.expected_revision {
+        return reject(tx, TaskFailure::Conflict(TaskConflict::Revision)).await;
+    }
+    if record.current_result_id != Some(result_id) {
+        return reject(tx, TaskFailure::Unprocessable("invalid_reference")).await;
+    }
+    let knowledge = crate::knowledge::knowledge_context(
+        &mut tx,
+        &access,
+        workspace_id,
+        task_id,
+        record.project_id,
+        at,
+    )
+    .await?;
+    let current = context_version(task_id, record.revision, epoch, &knowledge.material);
+    if current != command.context_version {
+        return reject(tx, TaskFailure::Conflict(TaskConflict::ContextStale)).await;
+    }
+    let policy = aw_domain::review::PolicyGate {
+        require_review: record
+            .review_policy
+            .get("require_review")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        allowed: string_list_named(&record.review_policy, "allowed_reviewer_kinds"),
+        checks: string_list_named(&record.review_policy, "required_check_ids"),
+        critical: record
+            .review_policy
+            .get("critical")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        architecture: record
+            .review_policy
+            .get("architecture")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let evidence_rows = sqlx::query(
+        "SELECT r.result_id, r.review_kind, r.verdict, e.check_name, e.status
+         FROM aw.reviews r
+         LEFT JOIN aw.review_evidence e
+           ON e.workspace_id = r.workspace_id AND e.review_id = r.review_id
+         WHERE r.workspace_id = $1 AND r.task_id = $2 AND r.state = 'completed'",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let mut verdicts: Vec<aw_domain::review::StoredVerdict> = Vec::new();
+    for row in evidence_rows {
+        let result: Uuid = row.try_get(0).map_err(unavailable)?;
+        let kind = row.try_get::<String, _>(1).map_err(unavailable)?;
+        let verdict = row.try_get::<String, _>(2).map_err(unavailable)?;
+        let check: Option<String> = row.try_get(3).map_err(unavailable)?;
+        let status: Option<String> = row.try_get(4).map_err(unavailable)?;
+        let Some(kind) = aw_domain::review::ReviewerKind::parse(&kind) else {
+            continue;
+        };
+        let approved = verdict == "approved";
+        if let Some(found) = verdicts.iter_mut().find(|item| {
+            item.result == *result.as_bytes() && item.kind == kind && item.approved == approved
+        }) {
+            if status.as_deref() == Some("verified")
+                && let Some(check) = check
+            {
+                found.verified_checks.push(check);
+            }
+            continue;
+        }
+        let mut verified_checks = Vec::new();
+        if status.as_deref() == Some("verified")
+            && let Some(check) = check
+        {
+            verified_checks.push(check);
+        }
+        verdicts.push(aw_domain::review::StoredVerdict {
+            result: *result.as_bytes(),
+            kind,
+            approved,
+            verified_checks,
+        });
+    }
+    if aw_domain::review::blocks_completion(&policy, *result_id.as_bytes(), &verdicts) {
+        return reject(tx, TaskFailure::Conflict(TaskConflict::ReviewRequired)).await;
+    }
+    if policy.review_exit_required() {
+        if record.state != "review" {
+            return reject(tx, TaskFailure::Conflict(TaskConflict::InvalidTransition)).await;
+        }
+    } else if record.state != "working" {
+        return reject(tx, TaskFailure::Conflict(TaskConflict::InvalidTransition)).await;
+    }
+    if let Some(lease) = live_lease(&mut tx, workspace_id, task_id).await? {
+        if let Some(ownership) = &command.ownership
+            && (lease.lease_id.as_bytes() != ownership.lease_id.as_slice()
+                || lease.attempt_id.as_bytes() != ownership.attempt_id.as_slice()
+                || lease.generation != ownership.generation
+                || !binding_matches(&access, &lease))
+        {
+            return reject(tx, TaskFailure::Conflict(TaskConflict::StaleFence)).await;
+        }
+        if !policy.review_exit_required() && !binding_matches(&access, &lease) {
+            return reject(tx, TaskFailure::Conflict(TaskConflict::StaleFence)).await;
+        }
+        sqlx::query(
+            "UPDATE aw.resource_locks SET released_at = $3
+             WHERE workspace_id = $1 AND lease_id = $2 AND released_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(lease.lease_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        sqlx::query(
+            "UPDATE aw.task_leases
+             SET state = 'released', ended_at = $3, end_reason = 'completed'
+             WHERE workspace_id = $1 AND lease_id = $2 AND ended_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(lease.lease_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        sqlx::query(
+            "UPDATE aw.task_attempts SET ended_at = $3, end_reason = 'completed'
+             WHERE workspace_id = $1 AND attempt_id = $2 AND ended_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(lease.attempt_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+    } else if !policy.review_exit_required() {
+        return reject(tx, TaskFailure::Conflict(TaskConflict::StaleFence)).await;
+    }
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE aw.tasks SET state = 'done', revision = revision + 1, updated_at = $3
+         WHERE workspace_id = $1 AND task_id = $2 RETURNING revision",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .bind(at)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let record = load_task(&mut tx, workspace_id, task_id, false)
+        .await?
+        .ok_or(TaskFailure::Unavailable)?;
+    let body = task_document(&mut tx, workspace_id, task_id, &record).await?;
+    commit_effect(
+        tx,
+        &access,
+        workspace_id,
+        operation_id,
+        Effect {
+            kind: OperationKind::CompleteTask,
+            fingerprint: &digest,
+            target_id: task_id,
+            project_id: record.project_id,
+            status: 200,
+            body,
+            target_type: "task",
+            succeeded: true,
+            action: "tasks.approve",
+            version: revision,
+            session_id: None,
+            facts: vec![("task.completed", "task", task_id, revision, "updated")],
+        },
+        at,
+    )
+    .await
+}
+
+fn string_list_named(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn read_task_or_context(
@@ -2631,19 +2896,22 @@ async fn fenced_transition(pool: &PgPool, command: Fenced) -> Result<TaskOutcome
         )
         .await;
     }
-    let expected_state = if command.summary.is_some() {
-        "working"
-    } else {
-        "claimed"
-    };
-    if record.state != expected_state {
+    let publishing = command.summary.is_some();
+    if publishing {
+        if !matches!(record.state.as_str(), "working" | "review") {
+            return reject(
+                tx,
+                TaskFailure::Conflict(aw_application::task::TaskConflict::InvalidTransition),
+            )
+            .await;
+        }
+    } else if record.state != "claimed" {
         return reject(
             tx,
             TaskFailure::Conflict(aw_application::task::TaskConflict::InvalidTransition),
         )
         .await;
     }
-    let publishing = command.summary.is_some();
     let (body, version, facts) = if let Some(summary) = command.summary {
         let version_no: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(version), 0) + 1 FROM aw.task_results
