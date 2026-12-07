@@ -33,6 +33,14 @@ pub enum OperationKind {
     UpdateBudget,
     CreateQuotaAlertRule,
     UpdateQuotaAlertRule,
+    ReportGitLink,
+    VerifyGitLink,
+    RecordExternalIntent,
+    MarkExternalSubmitted,
+    ReconcileExternalOperation,
+    RequestTaskReview,
+    SubmitTaskReview,
+    CompleteTask,
 }
 
 impl OperationKind {
@@ -69,6 +77,14 @@ impl OperationKind {
             Self::UpdateBudget => "updateBudget",
             Self::CreateQuotaAlertRule => "createQuotaAlertRule",
             Self::UpdateQuotaAlertRule => "updateQuotaAlertRule",
+            Self::ReportGitLink => "reportGitLink",
+            Self::VerifyGitLink => "verifyGitLink",
+            Self::RecordExternalIntent => "recordExternalIntent",
+            Self::MarkExternalSubmitted => "markExternalSubmitted",
+            Self::ReconcileExternalOperation => "reconcileExternalOperation",
+            Self::RequestTaskReview => "requestTaskReview",
+            Self::SubmitTaskReview => "submitTaskReview",
+            Self::CompleteTask => "completeTask",
         }
     }
 }

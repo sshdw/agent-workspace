@@ -1,10 +1,12 @@
 mod artifact;
 mod config;
+mod git;
 mod health;
 mod identity;
 mod knowledge;
 mod mcp;
 mod quota;
+mod reviews;
 mod task;
 
 use std::process::ExitCode;
@@ -50,6 +52,8 @@ async fn run() -> Result<(), &'static str> {
                 .merge(knowledge::routes())
                 .merge(artifact::routes())
                 .merge(quota::routes())
+                .merge(git::routes())
+                .merge(reviews::routes())
                 .with_state(state);
             let listener = tokio::net::TcpListener::bind(listen)
                 .await

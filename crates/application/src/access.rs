@@ -61,7 +61,10 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         Action::WorkspaceRead | Action::ProjectsRead | Action::AgentsRead => {
             role_decision(actor.role, action)
         }
-        Action::TasksPause | Action::ResourcesOverride | Action::ArtifactsDelete => {
+        Action::TasksPause
+        | Action::ResourcesOverride
+        | Action::ArtifactsDelete
+        | Action::RecoveryReconcile => {
             if actor.kind != PrincipalKind::Human {
                 Decision::Deny
             } else {
@@ -89,7 +92,12 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::ArtifactsWrite
         | Action::QuotaRead
         | Action::QuotaReport
-        | Action::QuotaManage => match actor.kind {
+        | Action::QuotaManage
+        | Action::GitRead
+        | Action::GitReport
+        | Action::GitManage
+        | Action::TasksReview
+        | Action::TasksApprove => match actor.kind {
             // Agents are not members. Their owner is evaluated by `task_decision`.
             PrincipalKind::Human => role_decision(actor.role, action),
             PrincipalKind::Agent | PrincipalKind::Service => Decision::Deny,
@@ -108,7 +116,10 @@ pub fn task_decision(
 ) -> Decision {
     if matches!(
         action,
-        Action::TasksPause | Action::ResourcesOverride | Action::ArtifactsDelete
+        Action::TasksPause
+            | Action::ResourcesOverride
+            | Action::ArtifactsDelete
+            | Action::RecoveryReconcile
     ) && kind != PrincipalKind::Human
     {
         return Decision::Deny;
@@ -143,6 +154,7 @@ pub fn grant_covers(scopes: &[String], action: Action) -> bool {
                     | Action::ResourcesRead
                     | Action::KnowledgeRead
                     | Action::ArtifactsRead
+                    | Action::GitRead
             ) && scope == Action::ProjectsRead.scope())
     })
 }

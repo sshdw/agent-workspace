@@ -1,6 +1,7 @@
 //! Runnerless Hub client for the task baseline smoke.
 
 mod client;
+mod git;
 mod mcp;
 mod quota_report;
 

@@ -2,6 +2,7 @@
 
 pub mod artifact;
 pub mod credential;
+pub mod git;
 pub mod identity;
 pub mod knowledge;
 pub mod local_store;
@@ -9,6 +10,7 @@ mod mutate;
 pub mod outbox;
 pub mod quota;
 pub mod resource;
+pub mod review;
 pub mod task;
 
 use std::{net::IpAddr, sync::OnceLock, time::Duration};
@@ -24,6 +26,7 @@ use tokio::time::timeout;
 
 const DDL: &str = include_str!("../migrations/0001_foundation.sql");
 const USAGE_DDL: &str = include_str!("../migrations/0007_usage.sql");
+const GIT_REVIEWS_DDL: &str = include_str!("../migrations/0008_git_reviews.sql");
 const LEDGER: &str = "public._sqlx_migrations";
 const POSTGRES_VERSION: &str = "180007";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -128,8 +131,11 @@ static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
 fn migrator() -> &'static Migrator {
     MIGRATOR.get_or_init(|| {
         // SQLx hashes raw SQL. Preserve a single checksum under LF and CRLF checkouts.
-        let mut migrator =
-            Migrator::with_migrations(vec![foundation_migration(DDL), usage_migration(USAGE_DDL)]);
+        let mut migrator = Migrator::with_migrations(vec![
+            foundation_migration(DDL),
+            usage_migration(USAGE_DDL),
+            git_reviews_migration(GIT_REVIEWS_DDL),
+        ]);
         migrator.dangerous_set_table_name(LEDGER);
         migrator
     })
@@ -149,6 +155,16 @@ fn usage_migration(ddl: &str) -> Migration {
     Migration::new(
         7,
         "usage".into(),
+        MigrationType::Simple,
+        AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
+        false,
+    )
+}
+
+fn git_reviews_migration(ddl: &str) -> Migration {
+    Migration::new(
+        8,
+        "git reviews".into(),
         MigrationType::Simple,
         AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
         false,
@@ -384,9 +400,10 @@ SELECT current_setting('server_version_num') = $1
     AND current_setting('transaction_read_only') = 'off'
     AND has_schema_privilege('aw', 'USAGE')
     AND CASE WHEN EXISTS (SELECT FROM valid_ledger) THEN (
-        SELECT count(*) = 2
+        SELECT count(*) = 3
             AND count(*) FILTER (WHERE version = $2 AND success AND checksum = $3) = 1
             AND count(*) FILTER (WHERE version = $6 AND success AND checksum = $7) = 1
+            AND count(*) FILTER (WHERE version = $8 AND success AND checksum = $9) = 1
         FROM public._sqlx_migrations
     ) ELSE false END
     AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
@@ -433,6 +450,7 @@ async fn schema_is_current<'c>(
     let mut embedded = migrator().iter();
     let foundation = embedded.next().expect("embedded foundation migration");
     let usage = embedded.next().expect("embedded usage migration");
+    let git_reviews = embedded.next().expect("embedded git reviews migration");
     sqlx::query_scalar(SCHEMA_QUERY)
         .bind(POSTGRES_VERSION)
         .bind(foundation.version)
@@ -441,6 +459,8 @@ async fn schema_is_current<'c>(
         .bind(runtime_role_required)
         .bind(usage.version)
         .bind(usage.checksum.as_ref())
+        .bind(git_reviews.version)
+        .bind(git_reviews.checksum.as_ref())
         .fetch_one(connection)
         .await
 }
@@ -475,20 +495,36 @@ mod tests {
             .iter()
             .map(|migration| migration.version)
             .collect();
-        assert_eq!(versions, vec![1, 7]);
-        let usage = include_str!("../migrations/0007_usage.sql").replace("\r\n", "\n");
-        let upper = usage.to_ascii_uppercase();
-        for verb in [
-            "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "INSERT", "UPDATE", "DELETE",
+        assert_eq!(versions, vec![1, 7, 8]);
+        for (label, sql) in [
+            (
+                "usage",
+                include_str!("../migrations/0007_usage.sql").replace("\r\n", "\n"),
+            ),
+            (
+                "git reviews",
+                include_str!("../migrations/0008_git_reviews.sql").replace("\r\n", "\n"),
+            ),
         ] {
-            assert!(
-                !upper.contains(verb),
-                "{verb} must stay out of the comment-only usage migration"
-            );
+            let upper = sql.to_ascii_uppercase();
+            for verb in [
+                "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "INSERT", "UPDATE", "DELETE",
+            ] {
+                assert!(
+                    !upper.contains(verb),
+                    "{verb} must stay out of the comment-only {label} migration"
+                );
+            }
         }
+        let usage = include_str!("../migrations/0007_usage.sql").replace("\r\n", "\n");
         assert_eq!(
             usage_migration(&usage).checksum,
             usage_migration(&usage.replace('\n', "\r\n")).checksum
+        );
+        let git_reviews = include_str!("../migrations/0008_git_reviews.sql").replace("\r\n", "\n");
+        assert_eq!(
+            git_reviews_migration(&git_reviews).checksum,
+            git_reviews_migration(&git_reviews.replace('\n', "\r\n")).checksum
         );
     }
 }

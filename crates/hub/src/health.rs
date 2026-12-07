@@ -10,8 +10,8 @@ use std::{
 use aw_application::RuntimeReadiness;
 
 use aw_persistence::{
-    PostgresReadiness, artifact::ArtifactAdapter, identity::IdentityAdapter,
-    knowledge::KnowledgeAdapter, quota::QuotaAdapter, task::TaskAdapter,
+    PostgresReadiness, artifact::ArtifactAdapter, git::GitAdapter, identity::IdentityAdapter,
+    knowledge::KnowledgeAdapter, quota::QuotaAdapter, review::ReviewAdapter, task::TaskAdapter,
 };
 use axum::{
     Json, Router,
@@ -38,6 +38,8 @@ pub struct HubState {
     pub knowledge: KnowledgeAdapter,
     pub artifacts: ArtifactAdapter,
     pub quota: QuotaAdapter,
+    pub git: GitAdapter,
+    pub reviews: ReviewAdapter,
     probes: Arc<Probes>,
 }
 
@@ -138,6 +140,8 @@ pub fn new_state(
     let tasks = TaskAdapter::new(pool.clone());
     let knowledge = KnowledgeAdapter::new(pool.clone());
     let quota = QuotaAdapter::new(pool.clone());
+    let git = GitAdapter::new(pool.clone());
+    let reviews = ReviewAdapter::new(pool.clone());
     let artifacts = ArtifactAdapter::new(pool, artifact_root);
     Ok(HubState {
         datastore,
@@ -147,6 +151,8 @@ pub fn new_state(
         knowledge,
         artifacts,
         quota,
+        git,
+        reviews,
         probes: Arc::new(Probes {
             request_ids: RequestIds::new()?,
             live: ProbeAdmission::new(120, 16, now),

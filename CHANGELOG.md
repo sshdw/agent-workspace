@@ -1,5 +1,9 @@
 # Changelog
 
+## Stage 8
+
+- TASK-08 records reported and verified Git links, review gates bound to the current result, and external reconciliation that stays unknown until the caller supplies authorized evidence. `aw.git_links` has no revision column, so those links stay at revision 1 and any other expected revision is rejected. Provider connectors, host attestation, and a Hub checkout are not implemented. E2E-10/18 product path is covered by the fixture integration; live provider and cross-host evidence are NOT_RUN.
+
 ## Stage 7
 
 - TASK-07 adds quota observations, budgets, alerts, and claim blocking on confirmed fresh exhaustion. Live provider telemetry and E2E-25 stay blocked on OQ-007. [PR #11](https://github.com/sshdw/agent-workspace/pull/11)

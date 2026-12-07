@@ -3,11 +3,11 @@
 use aw_application::{
     context::CheckContext,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CreateTask, EventPoll, EventSnapshot, HoldTask,
-        ListConflicts, ListReady, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
-        ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
-        RenewLease, ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy,
-        SaveCheckpoint, StartTask, TaskFailure, TaskOutcome, TaskStore,
+        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
+        EventSnapshot, HoldTask, ListConflicts, ListReady, Negotiate, OverrideConflict, Proof,
+        ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
+        ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResourceDeclaration,
+        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, TaskFailure, TaskOutcome, TaskStore,
     },
 };
 use aw_domain::ownership::Ownership;
@@ -111,6 +111,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/results",
             post(publish_result),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/complete",
+            post(complete_task),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/results/{result_id}",
@@ -727,6 +731,92 @@ async fn publish_result(
                 unsupported: !body.artifacts.is_empty()
                     || body.git.is_some()
                     || !body.evidence.is_empty(),
+            })
+            .await,
+    )
+}
+
+async fn complete_task(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match body
+        .get("expected_revision")
+        .and_then(Value::as_str)
+        .ok_or(TaskFailure::InvalidRequest)
+        .and_then(parse_revision)
+    {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let result_id = match body
+        .get("result_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+    {
+        Some(value) => value,
+        None => return task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    let context_version = match body.get("context_version").and_then(Value::as_str) {
+        Some(value) => value.to_owned(),
+        None => return task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    let ownership = match body.get("ownership") {
+        None => None,
+        Some(value) => {
+            let parsed = OwnershipBody {
+                attempt_id: match value
+                    .get("attempt_id")
+                    .and_then(Value::as_str)
+                    .and_then(|text| Uuid::parse_str(text).ok())
+                {
+                    Some(id) => id,
+                    None => return task_fail(&request_id, TaskFailure::InvalidRequest),
+                },
+                lease_id: match value
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .and_then(|text| Uuid::parse_str(text).ok())
+                {
+                    Some(id) => id,
+                    None => return task_fail(&request_id, TaskFailure::InvalidRequest),
+                },
+                generation: match value.get("generation").and_then(Value::as_str) {
+                    Some(text) => text.to_owned(),
+                    None => return task_fail(&request_id, TaskFailure::InvalidRequest),
+                },
+            };
+            match ownership_of(&parsed) {
+                Ok(value) => Some(value),
+                Err(error) => return task_fail(&request_id, error),
+            }
+        }
+    };
+    let reason = match body.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        _ => return task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .complete_task(CompleteTask {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                result_id: *result_id.as_bytes(),
+                context_version,
+                ownership,
+                reason,
             })
             .await,
     )
