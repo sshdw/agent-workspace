@@ -387,7 +387,7 @@ async fn git_reviews_product_path() {
         let issued = hub.client.post(format!("{}/v1/workspaces/{workspace}/credentials", hub.base))
             .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Origin", ORIGIN)
             .header("Cookie", cookie).header("X-AW-CSRF", csrf)
-            .json(&json!({"principal_id": agent_id, "authority": {"scopes": ["workspace.read", "tasks.read", "tasks.claim", "tasks.result", "tasks.review", "git.read"]}, "expires_at": expiry()}))
+            .json(&json!({"principal_id": agent_id, "authority": {"scopes": ["workspace.read", "tasks.read", "tasks.update", "tasks.claim", "tasks.result", "tasks.review", "git.read"]}, "expires_at": expiry()}))
             .send().await.unwrap();
         let token = json_at(issued, StatusCode::CREATED).await["token"]
             .as_str()
