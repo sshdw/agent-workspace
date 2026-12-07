@@ -71,7 +71,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const value = useMemo<WorkspaceContextValue>(
     () => ({
       identity: identityQuery.data ?? null,
-      identityLoading: identityQuery.isPending,
+      identityLoading: identityQuery.isLoading,
       identityError:
         identityQuery.error instanceof HubRequestError ? identityQuery.error : null,
       workspaceId,

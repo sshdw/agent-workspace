@@ -76,7 +76,13 @@ export async function hubGet<Path extends GetPath>(
     params: init?.params,
     headers: { ...contractHeaders(), ...(init?.headers ?? {}) },
   } as never);
-  if (error || !data) {
+  if (!response.ok) {
+    throw await readHubError(response);
+  }
+  if (error && response.status !== 204) {
+    throw await readHubError(response);
+  }
+  if (data === undefined && response.status !== 204) {
     throw await readHubError(response);
   }
   return data;
@@ -89,7 +95,13 @@ export async function hubPost<Path extends PostPath>(path: Path, init?: HubInit)
     body: rest.body,
     headers: { ...unsafeHeaders(idempotencyKey), ...(rest.headers ?? {}) },
   } as never);
-  if (error || !data) {
+  if (!response.ok) {
+    throw await readHubError(response);
+  }
+  if (error && response.status !== 204) {
+    throw await readHubError(response);
+  }
+  if (data === undefined && response.status !== 204) {
     throw await readHubError(response);
   }
   return data;

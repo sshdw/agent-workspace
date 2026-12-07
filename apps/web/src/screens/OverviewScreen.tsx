@@ -42,16 +42,14 @@ export function OverviewScreen() {
     enabled: Boolean(workspaceId),
     queryFn: () =>
       hubGet("/v1/workspaces/{workspace_id}/timeline", {
-        params: { path: { workspace_id: workspaceId! }, query: { page_size: 20 } },
+        params: { path: { workspace_id: workspaceId! }, query: { limit: 20 } },
       }),
   });
 
-  const loading =
-    !workspaceId ||
-    agents.isPending ||
-    tasks.isPending ||
-    conflicts.isPending ||
-    timeline.isPending;
+  const loading = Boolean(
+    workspaceId &&
+      (agents.isLoading || tasks.isLoading || conflicts.isLoading || timeline.isLoading),
+  );
   const error = agents.error ?? tasks.error ?? conflicts.error ?? timeline.error;
 
   return (

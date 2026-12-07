@@ -24,7 +24,7 @@ export function ConflictsScreen() {
   return (
     <QueryState
       heading="Conflicts and recovery"
-      isLoading={!workspaceId || query.isPending}
+      isLoading={Boolean(workspaceId && query.isLoading)}
       error={workspaceId ? query.error : new Error("Select a workspace.")}
       isEmpty={Boolean(query.data && (query.data.items?.length ?? 0) === 0)}
       emptyMessage="No conflicts in scope. Recovery packages open from task detail."
@@ -75,7 +75,7 @@ export function ReviewsGitScreen() {
   return (
     <QueryState
       heading="Reviews and Git"
-      isLoading={!workspaceId || git.isPending || externals.isPending}
+      isLoading={Boolean(workspaceId && (git.isLoading || externals.isLoading))}
       error={workspaceId ? (git.error ?? externals.error) : new Error("Select a workspace.")}
       isEmpty={Boolean(git.data && (git.data.items?.length ?? 0) === 0)}
       emptyMessage="No Git links in scope. Task reviews load on task detail."
@@ -130,7 +130,7 @@ export function AgentsScreen() {
   return (
     <QueryState
       heading="Agents and lineage"
-      isLoading={!workspaceId || query.isPending}
+      isLoading={Boolean(workspaceId && query.isLoading)}
       error={workspaceId ? query.error : new Error("Select a workspace.")}
       isEmpty={Boolean(query.data && (query.data.items?.length ?? 0) === 0)}
       emptyMessage="No agents registered."
@@ -179,7 +179,7 @@ export function InboxScreen() {
   return (
     <QueryState
       heading="Inbox"
-      isLoading={!workspaceId || inbox.isPending || messages.isPending}
+      isLoading={Boolean(workspaceId && (inbox.isLoading || messages.isLoading))}
       error={workspaceId ? (inbox.error ?? messages.error) : new Error("Select a workspace.")}
       isEmpty={Boolean(inbox.data && (inbox.data.items?.length ?? 0) === 0)}
       emptyMessage="Inbox is empty."
@@ -215,7 +215,7 @@ export function KnowledgeScreen() {
   return (
     <QueryState
       heading="Knowledge"
-      isLoading={!workspaceId || query.isPending}
+      isLoading={Boolean(workspaceId && query.isLoading)}
       error={workspaceId ? query.error : new Error("Select a workspace.")}
       isEmpty={Boolean(query.data && (query.data.items?.length ?? 0) === 0)}
       emptyMessage="No knowledge records."
@@ -259,7 +259,7 @@ export function ArtifactsScreen() {
   return (
     <QueryState
       heading="Artifacts"
-      isLoading={!workspaceId || folders.isPending || artifacts.isPending}
+      isLoading={Boolean(workspaceId && (folders.isLoading || artifacts.isLoading))}
       error={workspaceId ? (folders.error ?? artifacts.error) : new Error("Select a workspace.")}
       isEmpty={Boolean(artifacts.data && (artifacts.data.items?.length ?? 0) === 0)}
       emptyMessage="No artifacts in scope."
@@ -304,7 +304,7 @@ export function UsageScreen() {
   return (
     <QueryState
       heading="Usage"
-      isLoading={!workspaceId || pools.isPending || alerts.isPending}
+      isLoading={Boolean(workspaceId && (pools.isLoading || alerts.isLoading))}
       error={workspaceId ? (pools.error ?? alerts.error) : new Error("Select a workspace.")}
       isEmpty={Boolean(pools.data && (pools.data.items?.length ?? 0) === 0)}
       emptyMessage="No quota pools configured."
@@ -361,7 +361,7 @@ export function ActivityScreen() {
       hubGet("/v1/workspaces/{workspace_id}/timeline", {
         params: {
           path: { workspace_id: workspaceId! },
-          query: projectId ? { project_id: projectId, page_size: 50 } : { page_size: 50 },
+          query: projectId ? { project_id: projectId, limit: 50 } : { limit: 50 },
         },
       }),
   });
@@ -370,13 +370,13 @@ export function ActivityScreen() {
     enabled: wsEnabled(workspaceId),
     queryFn: () =>
       hubGet("/v1/workspaces/{workspace_id}/audit", {
-        params: { path: { workspace_id: workspaceId! }, query: { page_size: 50 } },
+        params: { path: { workspace_id: workspaceId! }, query: { limit: 50 } },
       }),
   });
   return (
     <QueryState
       heading="Activity and audit"
-      isLoading={!workspaceId || timeline.isPending || audit.isPending}
+      isLoading={Boolean(workspaceId && (timeline.isLoading || audit.isLoading))}
       error={workspaceId ? (timeline.error ?? audit.error) : new Error("Select a workspace.")}
       isEmpty={Boolean(timeline.data && (timeline.data.items?.length ?? 0) === 0)}
       emptyMessage="No timeline events in scope."
@@ -435,7 +435,9 @@ export function SettingsScreen() {
   return (
     <QueryState
       heading="Settings"
-      isLoading={!workspaceId || workspace.isPending || members.isPending || integrations.isPending}
+      isLoading={Boolean(
+        workspaceId && (workspace.isLoading || members.isLoading || integrations.isLoading),
+      )}
       error={workspaceId ? (workspace.error ?? members.error ?? integrations.error) : new Error("Select a workspace.")}
       isEmpty={false}
       emptyMessage=""
@@ -486,7 +488,7 @@ export function SearchScreen() {
           query: {
             q: term,
             ...(projectId ? { project_id: projectId } : {}),
-            page_size: 40,
+            limit: 40,
           },
         },
       }),
@@ -508,7 +510,7 @@ export function SearchScreen() {
         </label>
         <button type="submit">Search</button>
       </form>
-      {query.isPending ? <p role="status">Loading…</p> : null}
+      {query.isLoading ? <p role="status">Loading…</p> : null}
       {query.error ? (
         <div role="alert">
           {query.error instanceof Error ? query.error.message : "Search failed"}

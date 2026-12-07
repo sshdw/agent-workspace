@@ -66,7 +66,7 @@ export function usePermissions() {
 
   return {
     role,
-    workspaceLoading: workspaceQuery.isPending,
+    workspaceLoading: workspaceQuery.isLoading,
     can,
     projectId,
     workspaceId,

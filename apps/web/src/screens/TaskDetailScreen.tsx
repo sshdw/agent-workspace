@@ -2,6 +2,7 @@ import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { hubGet } from "../api/client.ts";
 import { QueryState } from "../components/QueryState.tsx";
+import { TaskSyncStatus } from "../components/SyncStatus.tsx";
 import { ReviewValidityLabel } from "../components/StatusLabels.tsx";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
 import { useTaskIdParam } from "./TasksScreen.tsx";
@@ -37,7 +38,9 @@ export function TaskDetailScreen() {
       }),
   });
 
-  const loading = task.isPending || context.isPending || reviews.isPending;
+  const loading =
+    Boolean(workspaceId && taskId) &&
+    (task.isLoading || context.isLoading || reviews.isLoading);
   const error = task.error ?? context.error ?? reviews.error;
 
   return (
@@ -55,6 +58,7 @@ export function TaskDetailScreen() {
     >
       {task.data ? (
         <div className="aw-surface">
+          {taskId ? <TaskSyncStatus taskId={taskId} /> : null}
           <p>
             <Link to="/tasks">← Tasks</Link>
           </p>

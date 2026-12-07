@@ -28,7 +28,7 @@ export function AccountScreen() {
   return (
     <QueryState
       heading="Account"
-      isLoading={identityLoading || workspaces.isPending}
+      isLoading={identityLoading || workspaces.isLoading}
       error={identityError ?? workspaces.error}
       isEmpty={false}
       emptyMessage=""

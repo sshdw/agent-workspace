@@ -1,11 +1,19 @@
-import { useEventStream } from "../hooks/useEventStream.ts";
+import { LIVE_UNSUPPORTED, useEventStream } from "../hooks/useEventStream.ts";
 
 export function SyncStatus() {
-  const stream = useEventStream("workspace");
-  return <SyncStatusBody stream={stream} />;
+  return (
+    <div className="aw-banner aw-banner--neutral" role="status" aria-live="polite">
+      <p>
+        <strong>Events</strong> — bounded poll not started
+        {` · ${LIVE_UNSUPPORTED}`}
+      </p>
+      <p>Select a task to poll authorized task events after snapshot.</p>
+    </div>
+  );
 }
 
-function SyncStatusBody({ stream }: { stream: ReturnType<typeof useEventStream> }) {
+export function TaskSyncStatus({ taskId }: { taskId: string }) {
+  const stream = useEventStream(taskId);
   const label = stream.syncing
     ? "Synchronizing…"
     : stream.live

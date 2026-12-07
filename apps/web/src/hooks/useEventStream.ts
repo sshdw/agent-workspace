@@ -21,14 +21,11 @@ type PollPayload = {
   resume_cursor?: string;
 };
 
-const LIVE_UNSUPPORTED =
+export const LIVE_UNSUPPORTED =
   "Live event delivery is unsupported. The Hub serves bounded JSON polling on streamEvents, not browser SSE.";
 
-type ProjectionKind = "workspace" | "project" | "task" | "inbox";
-
-export function useEventStream(projection: ProjectionKind, taskId?: string) {
-  const { workspaceId } = useWorkspace();
-  const [state, setState] = useState<EventStreamState>({
+export function idleEventStreamState(): EventStreamState {
+  return {
     live: false,
     delivery: null,
     syncing: false,
@@ -37,12 +34,18 @@ export function useEventStream(projection: ProjectionKind, taskId?: string) {
     resumeCursor: null,
     eventCount: 0,
     unsupportedMessage: LIVE_UNSUPPORTED,
-  });
+  };
+}
+
+/** Hub fixture path: projection=task with task_id only. */
+export function useEventStream(taskId: string) {
+  const { workspaceId } = useWorkspace();
+  const [state, setState] = useState<EventStreamState>(idleEventStreamState);
   const cursorRef = useRef<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const poll = useCallback(async () => {
-    if (!workspaceId) return;
+    if (!workspaceId || !taskId) return;
     setState((s) => ({ ...s, syncing: true, error: null }));
     try {
       let cursor = cursorRef.current;
@@ -53,18 +56,21 @@ export function useEventStream(projection: ProjectionKind, taskId?: string) {
             params: {
               path: { workspace_id: workspaceId },
               query: {
-                projection,
-                ...(taskId ? { task_id: taskId } : {}),
-                page_size: 100,
+                projection: "task",
+                task_id: taskId,
+                limit: 100,
                 ...(pageCursor ? { page_cursor: pageCursor } : {}),
               },
             },
             headers: contractHeaders(),
           });
-          if (snap.error || !snap.data) {
+          if (!snap.response.ok || (snap.error && snap.response.status !== 204)) {
             throw await readHubError(snap.response);
           }
-          const page = snap.data;
+          if (!snap.data && snap.response.status !== 204) {
+            throw await readHubError(snap.response);
+          }
+          const page = snap.data!;
           if (page.next_cursor) {
             pageCursor = page.next_cursor;
             continue;
@@ -82,14 +88,17 @@ export function useEventStream(projection: ProjectionKind, taskId?: string) {
         params: {
           path: { workspace_id: workspaceId },
           query: {
-            projection,
-            ...(taskId ? { task_id: taskId } : {}),
+            projection: "task",
+            task_id: taskId,
             cursor: cursorRef.current!,
           },
         },
         headers: contractHeaders(),
       });
-      if (polled.error || !polled.data) {
+      if (!polled.response.ok || (polled.error && polled.response.status !== 204)) {
+        throw await readHubError(polled.response);
+      }
+      if (!polled.data && polled.response.status !== 204) {
         throw await readHubError(polled.response);
       }
       const body = polled.data as PollPayload;
@@ -114,7 +123,7 @@ export function useEventStream(projection: ProjectionKind, taskId?: string) {
         error: err instanceof HubRequestError ? err : new HubRequestError(0, undefined, String(err)),
       }));
     }
-  }, [workspaceId, projection, taskId]);
+  }, [workspaceId, taskId]);
 
   useEffect(() => {
     cursorRef.current = null;

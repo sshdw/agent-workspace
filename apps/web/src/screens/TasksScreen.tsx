@@ -42,7 +42,7 @@ function TasksListView() {
   return (
     <QueryState
       heading="Tasks"
-      isLoading={!workspaceId || query.isPending}
+      isLoading={Boolean(workspaceId && query.isLoading)}
       error={workspaceId ? query.error : new Error("Select a workspace.")}
       isEmpty={Boolean(query.data && (query.data.items?.length ?? 0) === 0)}
       emptyMessage="No tasks match these filters."
@@ -122,7 +122,7 @@ function TasksGraphView() {
   return (
     <QueryState
       heading="Task graph"
-      isLoading={!workspaceId || query.isPending}
+      isLoading={Boolean(workspaceId && query.isLoading)}
       error={workspaceId ? query.error : new Error("Select a workspace.")}
       isEmpty={tasks.length === 0}
       emptyMessage="No tasks to graph."
