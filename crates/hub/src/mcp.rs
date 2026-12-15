@@ -1,5 +1,7 @@
-//! Bearer-only, stateless HTTP MCP over the reviewed SDK. Tool calls use the
-//! ordinary REST handlers so they do not become a second authorization path.
+//! Bearer-only, stateless HTTP MCP prototype for a disposable loopback fixture.
+//! The ordinary Hub does not mount it: the shared transport-handoff disclosure
+//! fence in PERMISSIONS.md is not implemented. Never use this with live data.
+//! Tool calls reuse the ordinary REST handlers instead of adding domain policy.
 //!
 //! SDK seam: rmcp 3.12.0, modelcontextprotocol/rust-sdk e81f924,
 //! crates/rmcp/src/transport/streamable_http_server/tower.rs (StreamableHttpService).
@@ -10,6 +12,7 @@ mod schema;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -22,7 +25,7 @@ use axum::{
     Json, Router,
     body::{Body, to_bytes},
     extract::{Path, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post_service,
@@ -54,6 +57,8 @@ const MAX_TOOL_ENVELOPE: usize = MAX_JSON - 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MCP_VERSION: &str = "2025-11-25";
 const MCP_HEADER: &str = "mcp-protocol-version";
+const TEST_HOST: &str = "hub.example.test";
+const TEST_ORIGIN: &str = "https://hub.example.test";
 const WORKSPACE_READ: &str = "workspace.read";
 const VERSION_VALUE: HeaderValue = HeaderValue::from_static(VERSION);
 const ID_KEY: HeaderName = HeaderName::from_static("idempotency-key");
@@ -62,8 +67,6 @@ const ID_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 struct Mcp {
     hub: HubState,
     catalog: Arc<Vec<Binding>>,
-    origin: Option<Arc<str>>,
-    authority: Option<Arc<str>>,
     in_flight: Arc<tokio::sync::Semaphore>,
     limits: Arc<Mutex<Limits>>,
 }
@@ -182,7 +185,17 @@ struct Binding {
     tool: Tool,
 }
 
-pub(super) fn routes(hub: HubState) -> Result<Router<HubState>, &'static str> {
+fn allows_fixture(listen: SocketAddr, origin: Option<&str>) -> bool {
+    listen == SocketAddr::from(([127, 0, 0, 1], 0)) && origin == Some(TEST_ORIGIN)
+}
+
+pub(super) fn fixture_routes(
+    hub: HubState,
+    listen: SocketAddr,
+) -> Result<Router<HubState>, &'static str> {
+    if !allows_fixture(listen, hub.identity.trusted_origin()) {
+        return Ok(Router::new());
+    }
     let schemas = schema::Schemas::load()?;
     let catalog = OPERATIONS
         .iter()
@@ -202,18 +215,7 @@ pub(super) fn routes(hub: HubState) -> Result<Router<HubState>, &'static str> {
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
 
-    // The deployment baseline uses one exact, operator-configured HTTPS origin.
-    // Do not infer it from the request or trust a caller-supplied forwarding header.
-    let origin = hub
-        .identity
-        .trusted_origin()
-        .filter(|origin| origin.starts_with("https://"));
-    let authority = origin
-        .and_then(|origin| origin.parse::<Uri>().ok())
-        .and_then(|uri| uri.authority().map(|a| Arc::<str>::from(a.as_str())));
     let state = Mcp {
-        origin: origin.map(Arc::from),
-        authority,
         hub,
         catalog: Arc::new(catalog),
         in_flight: Arc::new(tokio::sync::Semaphore::new(32)),
@@ -224,8 +226,8 @@ pub(super) fn routes(hub: HubState) -> Result<Router<HubState>, &'static str> {
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(MAX_JSON)
-        .with_allowed_hosts(state.authority.iter().map(|host| host.to_string()))
-        .with_allowed_origins(state.origin.iter().map(|origin| origin.to_string()))
+        .with_allowed_hosts([TEST_HOST])
+        .with_allowed_origins([TEST_ORIGIN])
         .enforce_origin_validation();
     let service = StreamableHttpService::new(
         move || Ok(factory.clone()),
@@ -262,10 +264,7 @@ async fn ingress(State(state): State<Mcp>, request: Request, next: Next) -> Resp
 async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: Next) -> Response {
     let (mut parts, body) = request.into_parts();
     let headers = &parts.headers;
-    let Some((origin, authority)) = state.origin.as_deref().zip(state.authority.as_deref()) else {
-        return task::task_fail(request_id, TaskFailure::Unavailable);
-    };
-    if !trusted_edge(headers, origin, authority) {
+    if !trusted_edge(headers, TEST_ORIGIN, TEST_HOST) {
         return identity::fail(request_id, IdentityError::OriginRejected);
     }
     if let Err(error) = health::negotiate(headers) {
@@ -341,12 +340,7 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
         return identity::fail(request_id, IdentityError::MediaType);
     }
     if !accepts_response_types(headers) {
-        return ingress_error(
-            request_id,
-            StatusCode::NOT_ACCEPTABLE,
-            "media_type_unsupported",
-            "The client must accept JSON and event-stream responses.",
-        );
+        return invalid_accept(request_id);
     }
     let bytes = match to_bytes(body, MAX_JSON).await {
         Ok(bytes) => bytes,
@@ -385,13 +379,18 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
         .get("id")
         .and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok());
     let notification = method.starts_with("notifications/");
-    if body.get("jsonrpc") != Some(&json!("2.0"))
+    if !(1..=200).contains(&method.chars().count())
+        || body.get("params").is_some_and(|params| !params.is_object())
+        || body.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
         || body
             .keys()
             .any(|k| !matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
         || (notification && body.contains_key("id"))
         || (!notification && id.is_none())
     {
+        if notification && !body.contains_key("id") {
+            return identity::fail(request_id, IdentityError::InvalidRequest);
+        }
         return rpc_error(
             None,
             ErrorData::invalid_request("Invalid JSON-RPC request.", None),
@@ -406,7 +405,9 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
         return ingress_error(
             request_id,
             StatusCode::BAD_REQUEST,
-            "version_unsupported",
+            // MCP protocol headers use HTTP 400; Workspace X-AW-Version
+            // negotiation is handled separately above.
+            "version_invalid",
             "Use the initialized MCP protocol version.",
         );
     }
@@ -429,6 +430,9 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
         };
     }
     if serde_json::from_value::<ClientJsonRpcMessage>(Value::Object(body)).is_err() {
+        if notification {
+            return identity::fail(request_id, IdentityError::InvalidRequest);
+        }
         return rpc_error(
             id,
             ErrorData::invalid_params("Invalid MCP request parameters.", None),
@@ -445,6 +449,10 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
+    normalize_sdk_response(request_id, response)
+}
+
+fn normalize_sdk_response(request_id: &str, response: Response) -> Response {
     match response.status() {
         StatusCode::ACCEPTED => response,
         StatusCode::OK
@@ -457,11 +465,15 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
         }
         // The SDK may reject transport headers for an otherwise well-formed envelope.
         // Do not return SDK diagnostics, which are not canonical Workspace ingress errors.
-        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => ingress_error(
+        StatusCode::BAD_REQUEST => identity::fail(request_id, IdentityError::InvalidRequest),
+        StatusCode::FORBIDDEN => identity::fail(request_id, IdentityError::OriginRejected),
+        StatusCode::NOT_ACCEPTABLE => invalid_accept(request_id),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => identity::fail(request_id, IdentityError::MediaType),
+        StatusCode::PAYLOAD_TOO_LARGE => ingress_error(
             request_id,
-            response.status(),
-            "invalid_request",
-            "The MCP request was not admitted.",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "The MCP message exceeds the body limit.",
         ),
         _ => task::task_fail(request_id, TaskFailure::Unavailable),
     }
@@ -535,6 +547,15 @@ fn ingress_error(request_id: &str, status: StatusCode, code: &str, message: &str
         request_id,
         status,
         json!({"error": {"code": code, "message": message, "request_id": request_id}}),
+    )
+}
+
+fn invalid_accept(request_id: &str) -> Response {
+    ingress_error(
+        request_id,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "The MCP Accept header must include JSON and event-stream responses.",
     )
 }
 
@@ -834,6 +855,62 @@ mod tests {
             }
         }
         assert!(schemas.get("aw.tasks.claim", "startTask").is_err());
+    }
+
+    #[test]
+    fn fixture_cannot_mount_on_deployment_addresses() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 0));
+        assert!(allows_fixture(local, Some(TEST_ORIGIN)));
+        assert!(!allows_fixture(local, None));
+        assert!(!allows_fixture(local, Some("https://operator.example.com")));
+        assert!(!allows_fixture(
+            SocketAddr::from(([127, 0, 0, 1], 8080)),
+            Some(TEST_ORIGIN)
+        ));
+        assert!(!allows_fixture(
+            SocketAddr::from(([192, 168, 0, 1], 0)),
+            Some(TEST_ORIGIN)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sdk_ingress_status_maps_to_the_canonical_code() {
+        let request_id = "a3fc42f7-6486-4dd9-9928-c078630144d5";
+        for (upstream, want_status, want_code) in [
+            (
+                StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
+                "origin_rejected",
+            ),
+            (
+                StatusCode::NOT_ACCEPTABLE,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "media_type_unsupported",
+            ),
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+            ),
+        ] {
+            let response = normalize_sdk_response(request_id, upstream.into_response());
+            assert_eq!(response.status(), want_status);
+            assert_eq!(response.headers()[health::REQUEST_ID_HEADER], request_id);
+            let bytes = to_bytes(response.into_body(), MAX_JSON).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], want_code);
+            assert_eq!(body["error"]["request_id"], request_id);
+        }
     }
 
     #[test]

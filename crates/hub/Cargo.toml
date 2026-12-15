@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A disposable localhost fixture only. Production activation requires a shared disclosure fence.
+mcp-http-test = ["dep:rmcp"]
+
 [dependencies]
 aw-application.workspace = true
 aw-domain.workspace = true
@@ -16,7 +20,7 @@ aw-persistence.workspace = true
 axum.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
-rmcp.workspace = true
+rmcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

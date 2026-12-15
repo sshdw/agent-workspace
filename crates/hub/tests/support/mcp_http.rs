@@ -247,7 +247,52 @@ pub(super) async fn exercise(fixture: Fixture<'_>) {
     denied(
         fixture.raw().bearer_auth(token).json(&list_message),
         StatusCode::BAD_REQUEST,
+        "version_invalid",
+    )
+    .await;
+    denied(
+        fixture
+            .raw()
+            .bearer_auth(token)
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .json(&list_message),
+        StatusCode::BAD_REQUEST,
+        "version_invalid",
+    )
+    .await;
+    denied(
+        hub.client
+            .post(format!("{}/mcp", hub.base))
+            .header(header::HOST, HOST)
+            .header(header::ACCEPT, ACCEPT)
+            .header("X-AW-Version", "1.1")
+            .header("MCP-Protocol-Version", PROTOCOL)
+            .bearer_auth(token)
+            .json(&list_message),
+        StatusCode::NOT_ACCEPTABLE,
         "version_unsupported",
+    )
+    .await;
+    denied(
+        hub.client
+            .post(format!("{}/mcp", hub.base))
+            .header(header::HOST, HOST)
+            .header(header::ACCEPT, "application/json")
+            .header("X-AW-Version", "1.0")
+            .header("MCP-Protocol-Version", PROTOCOL)
+            .bearer_auth(token)
+            .json(&list_message),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    denied(
+        fixture
+            .mcp()
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(list_message.to_string()),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "media_type_unsupported",
     )
     .await;
     denied(
@@ -284,6 +329,42 @@ pub(super) async fn exercise(fixture: Fixture<'_>) {
     );
     let (unknown, _) = fixture.rpc(4, "aw/unregistered", json!({})).await;
     assert_eq!(unknown["error"]["code"], -32601);
+    let longest_method = "x".repeat(200);
+    let (at_limit, _) = fixture.rpc(4, &longest_method, json!({})).await;
+    assert_eq!(at_limit["error"]["code"], -32601);
+
+    for (method, params) in [
+        (String::new(), json!({})),
+        ("x".repeat(201), json!({})),
+        ("tools/list".to_owned(), json!([])),
+        ("tools/list".to_owned(), Value::Null),
+    ] {
+        let response = fixture
+            .mcp()
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": method, "params": params,
+            }))
+            .send()
+            .await
+            .unwrap();
+        let error = json_at(response, StatusCode::OK).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert!(error["id"].is_null());
+    }
+    for (method, params) in [
+        (format!("notifications/{}", "x".repeat(201)), json!({})),
+        ("notifications/unregistered".to_owned(), Value::Null),
+        ("notifications/initialized".to_owned(), json!([])),
+    ] {
+        denied(
+            fixture
+                .mcp()
+                .json(&json!({"jsonrpc": "2.0", "method": method, "params": params})),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
 
     let negotiated = fixture.tool(5, "aw.capabilities.negotiate", json!({
         "workspace_id": workspace,
