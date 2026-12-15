@@ -49,6 +49,7 @@ async fn run() -> Result<(), &'static str> {
                 .merge(health::health_routes())
                 .merge(identity::routes())
                 .merge(task::routes())
+                .merge(mcp::routes(state.clone())?)
                 .merge(knowledge::routes())
                 .merge(artifact::routes())
                 .merge(quota::routes())

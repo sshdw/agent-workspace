@@ -115,6 +115,9 @@ enum Command {
 }
 
 fn run(args: &[String]) -> Result<i32, LocalError> {
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        return Err(local(6, "capability_unavailable", mcp::blocked_reason()));
+    }
     if !args.iter().any(|arg| arg == "--json") {
         return Err(local(2, "json_required", "pass --json for machine output"));
     }
@@ -439,6 +442,17 @@ mod tests {
     fn rejects_a_missing_base_without_reading_a_credential() {
         let error = parse(&["--json".into(), "negotiate".into()]).unwrap_err();
         assert_eq!(error.exit, 2);
-        assert_eq!(mcp::MCP_BRIDGE, "blocked");
+    }
+
+    #[test]
+    fn stdio_requires_protected_provisioning_before_startup() {
+        let error = run(&["mcp".to_owned()]).unwrap_err();
+        assert_eq!(error.exit, 6);
+        assert_eq!(error.code, "capability_unavailable");
+        assert!(
+            error
+                .message
+                .contains("protected Hub credential provisioning")
+        );
     }
 }

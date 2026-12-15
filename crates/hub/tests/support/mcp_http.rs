@@ -1,0 +1,550 @@
+//! Real Hub HTTP MCP protocol checks using the existing disposable task fixture.
+//! This reqwest peer is independent of rmcp, not a user harness compatibility test.
+
+use reqwest::{RequestBuilder, StatusCode, header};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{Hub, ORIGIN, json_at};
+
+pub(super) struct Fixture<'a> {
+    pub hub: &'a Hub,
+    pub admin: &'a PgPool,
+    pub token: &'a str,
+    pub credential_id: &'a str,
+    pub session: &'a str,
+    pub workspace: &'a str,
+    pub other_workspace: &'a str,
+    pub project: &'a str,
+    pub agent: &'a str,
+    pub cookie: &'a str,
+    pub csrf: &'a str,
+}
+
+const PROTOCOL: &str = "2025-11-25";
+const HOST: &str = "hub.example.test";
+const ACCEPT: &str = "application/json, text/event-stream";
+
+impl Fixture<'_> {
+    fn raw(&self) -> RequestBuilder {
+        self.hub
+            .client
+            .post(format!("{}/mcp", self.hub.base))
+            .header(header::HOST, HOST)
+            .header(header::ACCEPT, ACCEPT)
+            .header("X-AW-Version", "1.0")
+    }
+
+    fn mcp(&self) -> RequestBuilder {
+        self.raw()
+            .bearer_auth(self.token)
+            .header("MCP-Protocol-Version", PROTOCOL)
+    }
+
+    async fn rpc(&self, id: u64, method: &str, params: Value) -> (Value, String) {
+        rpc(self.mcp(), id, method, params).await
+    }
+
+    async fn tool(&self, id: u64, name: &str, arguments: Value) -> Value {
+        let (body, request_id) = self
+            .rpc(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )
+            .await;
+        assert_eq!(body["result"]["isError"], false, "{name}: {body}");
+        assert!(Uuid::parse_str(&request_id).is_ok());
+        let result = &body["result"]["structuredContent"];
+        let text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("JSON text result");
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *result);
+        result["data"].clone()
+    }
+
+    async fn context(&self, task: &str) -> Value {
+        let response = self
+            .hub
+            .client
+            .get(format!(
+                "{}/v1/workspaces/{}/tasks/{task}/context",
+                self.hub.base, self.workspace
+            ))
+            .bearer_auth(self.token)
+            .header("X-AW-Version", "1.0")
+            .send()
+            .await
+            .unwrap();
+        json_at(response, StatusCode::OK).await
+    }
+}
+
+async fn rpc(request: RequestBuilder, id: u64, method: &str, params: Value) -> (Value, String) {
+    let response = request
+        .json(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+        .send()
+        .await
+        .expect("send MCP request to the local Hub");
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/json",
+        "{method}"
+    );
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-aw-version"], "1.0");
+    assert!(response.headers().get("mcp-session-id").is_none());
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = json_at(response, StatusCode::OK).await;
+    assert_eq!(body["jsonrpc"], "2.0");
+    assert_eq!(body["id"], id);
+    (body, request_id)
+}
+
+async fn denied(request: RequestBuilder, status: StatusCode, code: &str) {
+    let response = request.send().await.unwrap();
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = json_at(response, status).await;
+    assert_eq!(body["error"]["code"], code);
+    assert_eq!(body["error"]["request_id"], request_id);
+}
+
+pub(super) async fn exercise(fixture: Fixture<'_>) {
+    let Fixture {
+        hub,
+        admin,
+        workspace,
+        other_workspace,
+        token,
+        credential_id,
+        session,
+        project,
+        agent,
+        cookie,
+        csrf,
+    } = fixture;
+    let (initialized, _) = rpc(
+        fixture.raw().bearer_auth(token),
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "aw-product-gateway-reqwest", "version": "0.13.5"},
+        }),
+    )
+    .await;
+    assert_eq!(
+        initialized["result"]["protocolVersion"], PROTOCOL,
+        "{initialized}"
+    );
+    let notice = fixture
+        .mcp()
+        .json(&json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notice.status(), StatusCode::ACCEPTED);
+    assert!(notice.headers().get("mcp-session-id").is_none());
+    assert!(notice.bytes().await.unwrap().is_empty());
+
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        let response = hub
+            .client
+            .request(method, format!("{}/mcp", hub.base))
+            .header(header::HOST, HOST)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    let list_message = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let (list, _) = fixture.rpc(2, "tools/list", json!({})).await;
+    let tools = list["result"]["tools"]
+        .as_array()
+        .expect("a real tool list");
+    let names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "aw.capabilities.negotiate",
+            "aw.operations.get",
+            "aw.tasks.claim",
+            "aw.tasks.get",
+            "aw.tasks.result",
+            "aw.tasks.start",
+        ]
+    );
+    for tool in tools {
+        assert!(tool["inputSchema"].is_object());
+        assert!(tool["outputSchema"].is_object());
+        assert!(!tool.to_string().contains("\"$ref\""));
+    }
+
+    denied(
+        fixture.raw().json(&list_message),
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    )
+    .await;
+    denied(
+        fixture
+            .raw()
+            .header(header::COOKIE, cookie)
+            .json(&list_message),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    denied(
+        fixture
+            .mcp()
+            .header(header::COOKIE, cookie)
+            .json(&list_message),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    denied(
+        fixture.mcp().bearer_auth(token).json(&list_message),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    denied(
+        fixture
+            .mcp()
+            .header(header::ORIGIN, "https://other.example.test")
+            .json(&list_message),
+        StatusCode::FORBIDDEN,
+        "origin_rejected",
+    )
+    .await;
+    denied(
+        hub.client
+            .post(format!("{}/mcp", hub.base))
+            .header(header::HOST, "wrong.example.test")
+            .bearer_auth(token)
+            .json(&list_message),
+        StatusCode::FORBIDDEN,
+        "origin_rejected",
+    )
+    .await;
+    denied(
+        fixture.raw().bearer_auth(token).json(&list_message),
+        StatusCode::BAD_REQUEST,
+        "version_unsupported",
+    )
+    .await;
+    denied(
+        fixture
+            .mcp()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(vec![b' '; 1024 * 1024 + 1]),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+
+    let duplicate = fixture
+        .mcp()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"tag":1,"tag":2}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(duplicate, StatusCode::OK).await["error"]["code"],
+        -32600
+    );
+    let malformed = fixture
+        .mcp()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(malformed, StatusCode::OK).await["error"]["code"],
+        -32700
+    );
+    let (unknown, _) = fixture.rpc(4, "aw/unregistered", json!({})).await;
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    let negotiated = fixture.tool(5, "aw.capabilities.negotiate", json!({
+        "workspace_id": workspace,
+        "body": {
+            "client_kind": "mcp_http", "client_version": "0.13.5", "versions": ["1.0"],
+            "capabilities": ["tasks.read", "tasks.claim", "events.read", "quota.provider.window", "lifecycle.stop"],
+        },
+    })).await;
+    assert_eq!(negotiated["selected_version"], "1.0");
+    assert_eq!(
+        negotiated["capabilities"]["events.read"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        negotiated["capabilities"]["quota.provider.window"]["status"],
+        "unknown"
+    );
+    assert_eq!(
+        negotiated["capabilities"]["lifecycle.stop"]["status"],
+        "unsupported"
+    );
+
+    let created = hub
+        .client
+        .post(format!("{}/v1/workspaces/{workspace}/tasks", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, cookie)
+        .header("X-AW-CSRF", csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "project_id": project, "title": "HTTP MCP",
+            "description": "Record one task result through the MCP gateway.",
+            "priority": 0, "acceptance_criteria": ["a single authorized result"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    let task = json_at(created, StatusCode::CREATED).await;
+    let task_id = task["task_id"].as_str().unwrap();
+    let read = fixture
+        .tool(
+            6,
+            "aw.tasks.get",
+            json!({"workspace_id": workspace, "task_id": task_id}),
+        )
+        .await;
+    assert_eq!(read["task_id"], task_id);
+
+    let (hidden, request_id) = fixture.rpc(7, "tools/call", json!({
+        "name": "aw.tasks.get", "arguments": {"workspace_id": other_workspace, "task_id": task_id},
+    })).await;
+    assert_eq!(hidden["result"]["isError"], true);
+    let error = &hidden["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["request_id"], request_id);
+    assert!(hidden["result"]["structuredContent"].get("data").is_none());
+
+    let limited = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/credentials",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, cookie)
+        .header("X-AW-CSRF", csrf)
+        .json(&json!({
+            "principal_id": agent, "authority": {"scopes": ["workspace.read", "tasks.read"]},
+            "expires_at": super::credential_expiry(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    let limited = json_at(limited, StatusCode::CREATED).await;
+    let limited_token = limited["token"].as_str().unwrap();
+    let limited_request = || {
+        fixture
+            .raw()
+            .bearer_auth(limited_token)
+            .header("MCP-Protocol-Version", PROTOCOL)
+    };
+    let (limited_list, _) = rpc(limited_request(), 8, "tools/list", json!({})).await;
+    let names: Vec<_> = limited_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["aw.capabilities.negotiate", "aw.tasks.get"]);
+
+    let claim_key = Uuid::new_v4().to_string();
+    let claim_body = json!({"expected_revision": "1", "session_id": session});
+    let claim_args = json!({
+        "workspace_id": workspace, "task_id": task_id, "idempotency_key": claim_key, "body": claim_body,
+    });
+    let (denied_claim, request_id) = rpc(
+        limited_request(),
+        9,
+        "tools/call",
+        json!({
+            "name": "aw.tasks.claim", "arguments": claim_args,
+        }),
+    )
+    .await;
+    assert_eq!(denied_claim["result"]["isError"], true);
+    assert_eq!(
+        denied_claim["result"]["structuredContent"]["error"]["code"],
+        "permission_denied"
+    );
+    assert_eq!(
+        denied_claim["result"]["structuredContent"]["error"]["request_id"],
+        request_id
+    );
+
+    let claim = fixture.tool(10, "aw.tasks.claim", claim_args.clone()).await;
+    assert_eq!(claim["lease"]["owner"]["principal_id"], agent);
+    assert_eq!(claim["lease"]["session_id"], session);
+    let replay = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{task_id}/claim",
+            hub.base
+        ))
+        .bearer_auth(token)
+        .header("X-AW-Version", "1.0")
+        .header("Idempotency-Key", &claim_key)
+        .json(&claim_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    let replay = json_at(replay, StatusCode::OK).await;
+    assert_eq!(replay["lease"]["lease_id"], claim["lease"]["lease_id"]);
+    let receipt = fixture
+        .tool(
+            11,
+            "aw.operations.get",
+            json!({
+                "workspace_id": workspace, "operation_id": claim_key,
+            }),
+        )
+        .await;
+    assert_eq!(receipt["status"], "committed");
+    assert_eq!(receipt["target"]["id"], task_id);
+    let mut changed = claim_args.clone();
+    changed["body"]["expected_revision"] = json!("2");
+    let (conflict, _) = fixture
+        .rpc(
+            12,
+            "tools/call",
+            json!({
+                "name": "aw.tasks.claim", "arguments": changed,
+            }),
+        )
+        .await;
+    assert_eq!(
+        conflict["result"]["structuredContent"]["error"]["code"],
+        "idempotency_conflict"
+    );
+
+    let ownership = json!({
+        "attempt_id": claim["lease"]["attempt_id"],
+        "lease_id": claim["lease"]["lease_id"],
+        "generation": claim["lease"]["generation"],
+    });
+    let context = fixture.context(task_id).await;
+    let start_key = Uuid::new_v4().to_string();
+    let start = fixture
+        .tool(
+            13,
+            "aw.tasks.start",
+            json!({
+                "workspace_id": workspace, "task_id": task_id, "idempotency_key": start_key,
+                "body": {
+                    "ownership": ownership, "expected_revision": claim["task"]["revision"],
+                    "context_version": context["context_version"],
+                },
+            }),
+        )
+        .await;
+    assert_eq!(start["status"], "working");
+    let context = fixture.context(task_id).await;
+    let result_key = Uuid::new_v4().to_string();
+    let result_args = json!({
+        "workspace_id": workspace, "task_id": task_id, "idempotency_key": result_key,
+        "body": {
+            "ownership": ownership, "expected_revision": start["revision"],
+            "context_version": context["context_version"], "summary": "One authorized MCP result.",
+        },
+    });
+    let result = fixture
+        .tool(14, "aw.tasks.result", result_args.clone())
+        .await;
+    assert_eq!(result["summary"], "One authorized MCP result.");
+    let replay = fixture
+        .tool(15, "aw.tasks.result", result_args.clone())
+        .await;
+    assert_eq!(replay, result);
+    let result_id = result["result_id"].as_str().unwrap();
+    let read = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{task_id}/results/{result_id}",
+            hub.base
+        ))
+        .bearer_auth(token)
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    let read = json_at(read, StatusCode::OK).await;
+    assert_eq!(read["result_id"], result_id);
+    assert_eq!(read["summary"], result["summary"]);
+
+    let workspace_id = Uuid::parse_str(workspace).unwrap();
+    let task_uuid = Uuid::parse_str(task_id).unwrap();
+    let result_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM aw.task_results WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(task_uuid)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    assert_eq!(result_count, 1);
+    for (action, operation_id) in [
+        ("tasks.claim", claim_key),
+        ("tasks.update", start_key),
+        ("tasks.result", result_key),
+    ] {
+        let records: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.audit_records WHERE workspace_id = $1 AND operation_id = $2 AND actor_principal_id = $3 AND action = $4 AND result = 'succeeded'",
+        ).bind(workspace_id).bind(Uuid::parse_str(&operation_id).unwrap()).bind(Uuid::parse_str(agent).unwrap())
+            .bind(action).fetch_one(admin).await.unwrap();
+        assert_eq!(records, 1, "one successful audit per MCP operation");
+    }
+
+    let revoked = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/credentials/{credential_id}/revoke",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, cookie)
+        .header("X-AW-CSRF", csrf)
+        .json(&json!({"expected_revision": "1", "reason": "MCP authority regression"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_at(revoked, StatusCode::OK).await["status"], "revoked");
+    denied(
+        fixture.mcp().json(&json!({
+            "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+            "params": {"name": "aw.tasks.result", "arguments": result_args},
+        })),
+        StatusCode::UNAUTHORIZED,
+        "invalid_credential",
+    )
+    .await;
+}

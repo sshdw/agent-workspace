@@ -229,7 +229,7 @@ pub(crate) fn into_response(
 }
 
 #[derive(Deserialize)]
-struct NegotiationBody {
+pub(super) struct NegotiationBody {
     client_kind: String,
     client_version: String,
     versions: Vec<String>,
@@ -252,7 +252,7 @@ fn capability_name(value: &str) -> bool {
         })
 }
 
-async fn negotiate(
+pub(super) async fn negotiate(
     State(state): State<health::HubState>,
     Path(workspace_id): Path<Uuid>,
     headers: HeaderMap,
@@ -422,7 +422,7 @@ fn cursor_query(uri: &axum::http::Uri) -> Option<String> {
     })
 }
 
-async fn get_task(
+pub(super) async fn get_task(
     State(state): State<health::HubState>,
     Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
@@ -532,7 +532,7 @@ struct ResourceBody {
 }
 
 #[derive(Deserialize)]
-struct ClaimBody {
+pub(super) struct ClaimBody {
     expected_revision: String,
     #[serde(default)]
     session_id: Option<Uuid>,
@@ -558,7 +558,7 @@ fn declarations(items: Vec<ResourceBody>) -> Vec<ResourceDeclaration> {
         .collect()
 }
 
-async fn claim_task(
+pub(super) async fn claim_task(
     State(state): State<health::HubState>,
     Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
@@ -623,7 +623,7 @@ async fn get_lease(
 }
 
 #[derive(Deserialize)]
-struct OwnedBody {
+pub(super) struct OwnedBody {
     ownership: OwnershipBody,
     expected_revision: String,
     context_version: String,
@@ -648,7 +648,7 @@ fn ownership_of(body: &OwnershipBody) -> Result<Ownership, TaskFailure> {
     .ok_or(TaskFailure::InvalidRequest)
 }
 
-async fn start_task(
+pub(super) async fn start_task(
     State(state): State<health::HubState>,
     Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
@@ -684,7 +684,7 @@ async fn start_task(
 }
 
 #[derive(Deserialize)]
-struct ResultBody {
+pub(super) struct ResultBody {
     ownership: OwnershipBody,
     expected_revision: String,
     summary: String,
@@ -697,7 +697,7 @@ struct ResultBody {
     evidence: Vec<Value>,
 }
 
-async fn publish_result(
+pub(super) async fn publish_result(
     State(state): State<health::HubState>,
     Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
@@ -853,7 +853,7 @@ async fn get_result(
     )
 }
 
-async fn get_operation(
+pub(super) async fn get_operation(
     State(state): State<health::HubState>,
     Path((workspace_id, operation_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,

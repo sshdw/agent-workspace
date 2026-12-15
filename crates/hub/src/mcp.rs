@@ -1,18 +1,823 @@
-//! HTTP MCP is not mounted.
+//! Bearer-only, stateless HTTP MCP over the reviewed SDK. Tool calls use the
+//! ordinary REST handlers so they do not become a second authorization path.
 //!
-//! BLOCKED: `rmcp` 3.12.0 is the approved SDK (ADR-0001), but it is not a
-//! product-workspace dependency. Linking it would import a transitive graph
-//! that is not in the locked product build. A bespoke JSON-RPC server would be
-//! a second protocol stack, which TASK-03 rejects. REST and the `aw` CLI call
-//! `aw_application::task::TaskStore` directly.
+//! SDK seam: rmcp 3.12.0, modelcontextprotocol/rust-sdk e81f924,
+//! crates/rmcp/src/transport/streamable_http_server/tower.rs (StreamableHttpService).
+//! The upstream distribution is Apache-2.0 with legacy MIT contributions.
 
-#[allow(dead_code)]
-pub const MCP_TRANSPORT: &str = "blocked";
+mod schema;
 
-#[allow(dead_code)]
-pub fn blocked_reason() -> &'static str {
-    "rmcp 3.12.0 is approved in ADR-0001 but is absent from the product Cargo.lock; \
-     adding it pulls an unreviewed transitive graph, and a bespoke MCP stack is rejected"
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use aw_application::{
+    identity::IdentityError,
+    task::{Negotiate, Proof, TaskFailure, TaskStore},
+};
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::{Path, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post_service,
+};
+use rmcp::{
+    RoleServer, ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ErrorCode,
+        ErrorData, JsonRpcError, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+        RequestId, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::RequestContext,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
+    },
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    health::{self, HubState, VERSION, VERSION_HEADER},
+    identity::{self, Caller},
+    task,
+};
+
+const MAX_JSON: usize = 1024 * 1024;
+const MAX_TOOL_ENVELOPE: usize = MAX_JSON - 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_VERSION: &str = "2025-11-25";
+const MCP_HEADER: &str = "mcp-protocol-version";
+const WORKSPACE_READ: &str = "workspace.read";
+const VERSION_VALUE: HeaderValue = HeaderValue::from_static(VERSION);
+const ID_KEY: HeaderName = HeaderName::from_static("idempotency-key");
+
+#[derive(Clone)]
+struct Mcp {
+    hub: HubState,
+    catalog: Arc<Vec<Binding>>,
+    origin: Option<Arc<str>>,
+    authority: Option<Arc<str>>,
+    in_flight: Arc<tokio::sync::Semaphore>,
+    limits: Arc<Mutex<Limits>>,
+}
+
+#[derive(Default)]
+struct Limits {
+    principals: HashMap<([u8; 16], [u8; 16]), Bucket>,
+    workspaces: HashMap<[u8; 16], Bucket>,
+}
+
+struct Bucket {
+    remaining: f64,
+    updated_at: Instant,
+}
+
+fn bucket<K: Eq + std::hash::Hash>(
+    entries: &mut HashMap<K, Bucket>,
+    key: K,
+    burst: usize,
+    now: Instant,
+) -> Option<&mut Bucket> {
+    // Bound state and discard only buckets that would have fully refilled.
+    if entries.len() >= 4096 && !entries.contains_key(&key) {
+        entries.retain(|_, b| now.saturating_duration_since(b.updated_at).as_secs() < 60);
+        if entries.len() >= 4096 {
+            return None;
+        }
+    }
+    let burst = burst as f64;
+    let bucket = entries.entry(key).or_insert(Bucket {
+        remaining: burst,
+        updated_at: now,
+    });
+    let restored = now
+        .saturating_duration_since(bucket.updated_at)
+        .as_secs_f64()
+        * burst
+        / 60.0;
+    bucket.remaining = (bucket.remaining + restored).min(burst);
+    bucket.updated_at = now;
+    Some(bucket)
+}
+
+impl Limits {
+    fn admit(&mut self, workspace: [u8; 16], principal: [u8; 16]) -> bool {
+        let now = Instant::now();
+        let Some(principal) = bucket(&mut self.principals, (workspace, principal), 120, now) else {
+            return false;
+        };
+        let Some(workspace) = bucket(&mut self.workspaces, workspace, 600, now) else {
+            return false;
+        };
+        if principal.remaining < 1.0 || workspace.remaining < 1.0 {
+            return false;
+        }
+        principal.remaining -= 1.0;
+        workspace.remaining -= 1.0;
+        true
+    }
+}
+
+#[derive(Clone)]
+struct Admitted {
+    request_id: String,
+    workspace: [u8; 16],
+    permitted: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Negotiate,
+    ReadReceipt,
+    Claim,
+    GetTask,
+    Publish,
+    Start,
+}
+
+const OPERATIONS: &[(&str, &str, &str, Operation)] = &[
+    (
+        "aw.capabilities.negotiate",
+        "negotiateClient",
+        WORKSPACE_READ,
+        Operation::Negotiate,
+    ),
+    (
+        "aw.operations.get",
+        "getOperation",
+        "operations.read",
+        Operation::ReadReceipt,
+    ),
+    (
+        "aw.tasks.claim",
+        "claimTask",
+        "tasks.claim",
+        Operation::Claim,
+    ),
+    ("aw.tasks.get", "getTask", "tasks.read", Operation::GetTask),
+    (
+        "aw.tasks.result",
+        "publishTaskResult",
+        "tasks.result",
+        Operation::Publish,
+    ),
+    (
+        "aw.tasks.start",
+        "startTask",
+        "tasks.update",
+        Operation::Start,
+    ),
+];
+
+struct Binding {
+    scope: &'static str,
+    operation: Operation,
+    tool: Tool,
+}
+
+pub(super) fn routes(hub: HubState) -> Result<Router<HubState>, &'static str> {
+    let schemas = schema::Schemas::load()?;
+    let catalog = OPERATIONS
+        .iter()
+        .map(|(name, operation_id, scope, operation)| {
+            let (input, output) = schemas.get(name, operation_id)?;
+            let description = input
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or("the MCP tool is missing a description")?;
+            let mut tool = Tool::new(*name, description.to_owned(), Arc::new(input));
+            tool.output_schema = Some(Arc::new(output));
+            Ok(Binding {
+                scope,
+                operation: *operation,
+                tool,
+            })
+        })
+        .collect::<Result<Vec<_>, &'static str>>()?;
+
+    // The deployment baseline uses one exact, operator-configured HTTPS origin.
+    // Do not infer it from the request or trust a caller-supplied forwarding header.
+    let origin = hub
+        .identity
+        .trusted_origin()
+        .filter(|origin| origin.starts_with("https://"));
+    let authority = origin
+        .and_then(|origin| origin.parse::<Uri>().ok())
+        .and_then(|uri| uri.authority().map(|a| Arc::<str>::from(a.as_str())));
+    let state = Mcp {
+        origin: origin.map(Arc::from),
+        authority,
+        hub,
+        catalog: Arc::new(catalog),
+        in_flight: Arc::new(tokio::sync::Semaphore::new(32)),
+        limits: Arc::new(Mutex::new(Limits::default())),
+    };
+    let factory = state.clone();
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_max_request_body_bytes(MAX_JSON)
+        .with_allowed_hosts(state.authority.iter().map(|host| host.to_string()))
+        .with_allowed_origins(state.origin.iter().map(|origin| origin.to_string()))
+        .enforce_origin_validation();
+    let service = StreamableHttpService::new(
+        move || Ok(factory.clone()),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    );
+    Ok(Router::new()
+        .route("/mcp", post_service(service))
+        .route_layer(middleware::from_fn_with_state(state, ingress)))
+}
+
+async fn ingress(State(state): State<Mcp>, request: Request, next: Next) -> Response {
+    let request_id = health::request_id(&state.hub);
+    if request.method() != axum::http::Method::POST {
+        let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("POST"));
+        return with_version(response, &request_id);
+    }
+    let Ok(_permit) = state.in_flight.clone().try_acquire_owned() else {
+        return rate_limited(&request_id);
+    };
+    let response = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        guarded_request(&state, &request_id, request, next),
+    )
+    .await
+    .unwrap_or_else(|_| task::task_fail(&request_id, TaskFailure::Unavailable));
+    with_version(response, &request_id)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: Next) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let headers = &parts.headers;
+    let Some((origin, authority)) = state.origin.as_deref().zip(state.authority.as_deref()) else {
+        return task::task_fail(request_id, TaskFailure::Unavailable);
+    };
+    if !trusted_edge(headers, origin, authority) {
+        return identity::fail(request_id, IdentityError::OriginRejected);
+    }
+    if let Err(error) = health::negotiate(headers) {
+        return error.response(request_id);
+    }
+    if headers.contains_key(header::COOKIE)
+        || headers.contains_key("x-aw-csrf")
+        || headers.get_all(header::AUTHORIZATION).iter().count() > 1
+        || headers.contains_key("mcp-session-id")
+    {
+        return identity::fail(request_id, IdentityError::InvalidRequest);
+    }
+    let Some(proof_hex) = identity::bearer_proof(headers) else {
+        let error = if headers.contains_key(header::AUTHORIZATION) {
+            IdentityError::InvalidCredential
+        } else {
+            IdentityError::AuthenticationRequired
+        };
+        return identity::fail(request_id, error);
+    };
+    if !proof_hex
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return identity::fail(request_id, IdentityError::InvalidCredential);
+    }
+    let caller = match identity::authenticate(&state.hub, headers, false).await {
+        Ok(Caller::Bearer {
+            workspace_id,
+            principal_id,
+            ..
+        }) => (workspace_id, principal_id),
+        Ok(Caller::Human { .. }) => {
+            return identity::fail(request_id, IdentityError::PermissionDenied);
+        }
+        Err(error) => return identity::fail(request_id, error),
+    };
+    if !state
+        .limits
+        .lock()
+        .is_ok_and(|mut limits| limits.admit(caller.0, caller.1))
+    {
+        return rate_limited(request_id);
+    }
+    // The canonical negotiation operation checks current workspace membership,
+    // token ceiling, and workspace.read for the bound principal.
+    let permitted = match state
+        .hub
+        .tasks
+        .negotiate(Negotiate {
+            proof: Proof {
+                class: aw_application::task::ProofClass::Bearer,
+                hex: proof_hex,
+            },
+            workspace_id: caller.0,
+            versions: vec![VERSION.to_owned()],
+            capabilities: state
+                .catalog
+                .iter()
+                .map(|tool| tool.scope.to_owned())
+                .collect(),
+        })
+        .await
+    {
+        Ok((reports, _)) => reports
+            .into_iter()
+            .filter(|report| report.permitted && report.status == "available")
+            .map(|report| report.name)
+            .collect(),
+        Err(error) => return task::task_fail(request_id, error),
+    };
+    if !supported_media(headers) {
+        return identity::fail(request_id, IdentityError::MediaType);
+    }
+    if !accepts_response_types(headers) {
+        return ingress_error(
+            request_id,
+            StatusCode::NOT_ACCEPTABLE,
+            "media_type_unsupported",
+            "The client must accept JSON and event-stream responses.",
+        );
+    }
+    let bytes = match to_bytes(body, MAX_JSON).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return ingress_error(
+                request_id,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "The MCP message exceeds the body limit or is incomplete.",
+            );
+        }
+    };
+    let body = match schema::unique_json(&bytes) {
+        Ok(Value::Object(body)) => body,
+        Ok(_) => {
+            return rpc_error(
+                None,
+                ErrorData::invalid_request("Expected one request object.", None),
+            );
+        }
+        Err(err) if err.is_data() => {
+            return rpc_error(
+                None,
+                ErrorData::invalid_request("Invalid request fields.", None),
+            );
+        }
+        Err(_) => return rpc_error(None, ErrorData::parse_error("Malformed JSON.", None)),
+    };
+    let Some(method) = body.get("method").and_then(Value::as_str) else {
+        return rpc_error(
+            None,
+            ErrorData::invalid_request("Invalid JSON-RPC request.", None),
+        );
+    };
+    let id = body
+        .get("id")
+        .and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok());
+    let notification = method.starts_with("notifications/");
+    if body.get("jsonrpc") != Some(&json!("2.0"))
+        || body
+            .keys()
+            .any(|k| !matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
+        || (notification && body.contains_key("id"))
+        || (!notification && id.is_none())
+    {
+        return rpc_error(
+            None,
+            ErrorData::invalid_request("Invalid JSON-RPC request.", None),
+        );
+    }
+    let mut versions = headers.get_all(MCP_HEADER).iter();
+    let version = versions.next();
+    if versions.next().is_some()
+        || version.is_some_and(|v| v != MCP_VERSION)
+        || (method != "initialize" && version.is_none())
+    {
+        return ingress_error(
+            request_id,
+            StatusCode::BAD_REQUEST,
+            "version_unsupported",
+            "Use the initialized MCP protocol version.",
+        );
+    }
+    if !matches!(
+        method,
+        "initialize"
+            | "ping"
+            | "tools/list"
+            | "tools/call"
+            | "notifications/initialized"
+            | "notifications/cancelled"
+    ) {
+        return if notification {
+            StatusCode::ACCEPTED.into_response()
+        } else {
+            rpc_error(
+                id,
+                ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found.", None),
+            )
+        };
+    }
+    if serde_json::from_value::<ClientJsonRpcMessage>(Value::Object(body)).is_err() {
+        return rpc_error(
+            id,
+            ErrorData::invalid_params("Invalid MCP request parameters.", None),
+        );
+    }
+    if let Some(value) = parts.headers.get_mut(header::AUTHORIZATION) {
+        value.set_sensitive(true);
+    }
+    parts.extensions.insert(Admitted {
+        request_id: request_id.to_owned(),
+        workspace: caller.0,
+        permitted,
+    });
+    let response = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    match response.status() {
+        StatusCode::ACCEPTED => response,
+        StatusCode::OK
+            if response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|media| media == "application/json") =>
+        {
+            response
+        }
+        // The SDK may reject transport headers for an otherwise well-formed envelope.
+        // Do not return SDK diagnostics, which are not canonical Workspace ingress errors.
+        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => ingress_error(
+            request_id,
+            response.status(),
+            "invalid_request",
+            "The MCP request was not admitted.",
+        ),
+        _ => task::task_fail(request_id, TaskFailure::Unavailable),
+    }
+}
+
+fn trusted_edge(headers: &HeaderMap, origin: &str, authority: &str) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    hosts
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h.eq_ignore_ascii_case(authority))
+        && hosts.next().is_none()
+        && origins.next().is_none_or(|value| value == origin)
+        && origins.next().is_none()
+}
+
+fn supported_media(headers: &HeaderMap) -> bool {
+    let mut content = headers.get_all(header::CONTENT_TYPE).iter();
+    content
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        })
+        && content.next().is_none()
+        && !headers.contains_key(header::CONTENT_ENCODING)
+}
+
+fn accepts_response_types(headers: &HeaderMap) -> bool {
+    let mut json = false;
+    let mut events = false;
+    for value in headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+    {
+        for media in value.split(',') {
+            let mut attributes = media.split(';').map(str::trim);
+            let Some(mime) = attributes.next() else {
+                continue;
+            };
+            if attributes.any(|item| {
+                item.split_once('=').is_some_and(|(key, value)| {
+                    key.eq_ignore_ascii_case("q")
+                        && !value
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|q| q > 0.0 && q <= 1.0)
+                })
+            }) {
+                continue;
+            }
+            json |= mime.eq_ignore_ascii_case("application/json");
+            events |= mime.eq_ignore_ascii_case("text/event-stream");
+        }
+    }
+    json && events
+}
+
+fn with_version(response: Response, request_id: &str) -> Response {
+    let mut response = health::with_headers(response, request_id);
+    response.headers_mut().insert(VERSION_HEADER, VERSION_VALUE);
+    response
+}
+
+fn ingress_error(request_id: &str, status: StatusCode, code: &str, message: &str) -> Response {
+    identity::ok_json(
+        request_id,
+        status,
+        json!({"error": {"code": code, "message": message, "request_id": request_id}}),
+    )
+}
+
+fn rate_limited(request_id: &str) -> Response {
+    let mut response = ingress_error(
+        request_id,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "The MCP request limit was reached.",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+fn rpc_error(id: Option<RequestId>, error: ErrorData) -> Response {
+    let mut body = json!(JsonRpcError::new(id, error));
+    if body.get("id").is_none() {
+        body["id"] = Value::Null;
+    }
+    Json(body).into_response()
+}
+
+impl Mcp {
+    fn admitted(context: &RequestContext<RoleServer>) -> Result<(&Parts, &Admitted), ErrorData> {
+        let parts = context.extensions.get::<Parts>().ok_or_else(|| {
+            ErrorData::internal_error("MCP admission context is unavailable.", None)
+        })?;
+        let request = parts.extensions.get::<Admitted>().ok_or_else(|| {
+            ErrorData::internal_error("MCP admission context is unavailable.", None)
+        })?;
+        Ok((parts, request))
+    }
+}
+
+impl ServerHandler for Mcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::V_2025_11_25])
+    }
+
+    async fn list_tools(
+        &self,
+        page: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        if page.is_some_and(|page| page.cursor.is_some()) {
+            return Err(ErrorData::invalid_params(
+                "The tool list has no cursor.",
+                None,
+            ));
+        }
+        let (_, request) = Self::admitted(&context)?;
+        Ok(ListToolsResult::with_all_items(
+            self.catalog
+                .iter()
+                .filter(|tool| request.permitted.contains(tool.scope))
+                .map(|tool| tool.tool.clone())
+                .collect(),
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let (parts, admitted) = Self::admitted(&context)?;
+        let binding = self
+            .catalog
+            .iter()
+            .find(|entry| entry.tool.name == request.name)
+            .ok_or_else(|| ErrorData::invalid_params("Unknown MCP tool.", None))?;
+        if request.input_responses.is_some() || request.request_state.is_some() {
+            return Err(ErrorData::invalid_params(
+                "Continuation is not supported.",
+                None,
+            ));
+        }
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        if !schema::matches(&args, &binding.tool.input_schema) {
+            return Err(ErrorData::invalid_params(
+                "Invalid MCP tool arguments.",
+                None,
+            ));
+        }
+        let workspace = argument_id(&args, "workspace_id")?;
+        let response = if workspace.as_bytes() != &admitted.workspace {
+            task::task_fail(&admitted.request_id, TaskFailure::NotFound)
+        } else if !admitted.permitted.contains(binding.scope) {
+            task::task_fail(&admitted.request_id, TaskFailure::PermissionDenied)
+        } else {
+            let mut headers = HeaderMap::new();
+            if let Some(credential) = parts.headers.get(header::AUTHORIZATION) {
+                headers.insert(header::AUTHORIZATION, credential.clone());
+            }
+            headers.insert(VERSION_HEADER, VERSION_VALUE);
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            if let Some(key) = args.get("idempotency_key").and_then(Value::as_str) {
+                headers.insert(
+                    ID_KEY,
+                    HeaderValue::from_str(key).map_err(invalid_arguments)?,
+                );
+            }
+            binding
+                .operation
+                .dispatch(&self.hub, workspace, headers, &args, &admitted.request_id)
+                .await?
+        };
+        let succeeded = response.status().is_success();
+        let bytes = to_bytes(response.into_body(), MAX_TOOL_ENVELOPE)
+            .await
+            .map_err(bad_result)?;
+        let mut body: Value = serde_json::from_slice(&bytes).map_err(bad_result)?;
+        if succeeded
+            && matches!(binding.operation, Operation::Negotiate)
+            && let Some(capabilities) = body.get_mut("capabilities").and_then(Value::as_object_mut)
+        {
+            for (name, report) in capabilities {
+                if report["status"] == "available"
+                    && !self.catalog.iter().any(|tool| tool.scope == name)
+                {
+                    report["status"] = json!("unsupported");
+                    report["reason"] =
+                        json!("No operation exposes this capability over this MCP profile.");
+                }
+            }
+        }
+        let payload = if succeeded {
+            json!({"data": body})
+        } else {
+            let error = body
+                .get_mut("error")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| bad_result(()))?;
+            error.insert("request_id".into(), json!(admitted.request_id));
+            body
+        };
+        let output = binding
+            .tool
+            .output_schema
+            .as_ref()
+            .ok_or_else(|| bad_result(()))?;
+        if !schema::matches(&payload, output) {
+            return Err(bad_result(()));
+        }
+        let result = if succeeded {
+            CallToolResult::structured(payload)
+        } else {
+            CallToolResult::structured_error(payload)
+        };
+        if serde_json::to_vec(&result).map_err(bad_result)?.len() > MAX_TOOL_ENVELOPE {
+            return Err(ErrorData::internal_error(
+                "The MCP response exceeds its output limit.",
+                None,
+            ));
+        }
+        Ok(result.into())
+    }
+}
+
+fn invalid_arguments(_: impl Sized) -> ErrorData {
+    ErrorData::invalid_params("Invalid MCP tool arguments.", None)
+}
+
+fn bad_result(_: impl Sized) -> ErrorData {
+    ErrorData::internal_error(
+        "The Hub operation did not produce a valid MCP result.",
+        None,
+    )
+}
+
+fn argument_id(args: &Value, name: &str) -> Result<Uuid, ErrorData> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok().filter(|id| id.to_string() == s))
+        .ok_or_else(|| invalid_arguments(()))
+}
+
+fn argument_body<T: DeserializeOwned>(args: &Value) -> Result<Json<T>, ErrorData> {
+    serde_json::from_value(args["body"].clone())
+        .map(Json)
+        .map_err(invalid_arguments)
+}
+
+impl Operation {
+    async fn dispatch(
+        self,
+        hub: &HubState,
+        workspace: Uuid,
+        headers: HeaderMap,
+        args: &Value,
+        request_id: &str,
+    ) -> Result<Response, ErrorData> {
+        let state = State(hub.clone());
+        let body = &args["body"];
+        let unsupported = || {
+            task::task_fail(
+                request_id,
+                TaskFailure::Unprocessable("capability_unavailable"),
+            )
+        };
+        Ok(match self {
+            Self::Negotiate => {
+                if body["client_kind"] != "mcp_http" {
+                    return Err(invalid_arguments(()));
+                }
+                task::negotiate(state, Path(workspace), headers, argument_body(args)?).await
+            }
+            Self::ReadReceipt => {
+                task::get_operation(
+                    state,
+                    Path((workspace, argument_id(args, "operation_id")?)),
+                    headers,
+                )
+                .await
+            }
+            Self::GetTask => {
+                task::get_task(
+                    state,
+                    Path((workspace, argument_id(args, "task_id")?)),
+                    headers,
+                )
+                .await
+            }
+            Self::Claim => {
+                // The approved baseline is a claim without resources or recovery.
+                // The existing handler does not bind the optional context_version.
+                if ["override_id", "recovery_id", "context_version"]
+                    .iter()
+                    .any(|key| body.get(key).is_some())
+                    || body["resource_set"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                {
+                    return Ok(unsupported());
+                }
+                task::claim_task(
+                    state,
+                    Path((workspace, argument_id(args, "task_id")?)),
+                    headers,
+                    argument_body(args)?,
+                )
+                .await
+            }
+            Self::Start => {
+                if body.get("reason").is_some() {
+                    return Ok(unsupported());
+                }
+                task::start_task(
+                    state,
+                    Path((workspace, argument_id(args, "task_id")?)),
+                    headers,
+                    argument_body(args)?,
+                )
+                .await
+            }
+            Self::Publish => {
+                if body.get("git").is_some()
+                    || ["artifacts", "evidence"]
+                        .iter()
+                        .any(|key| body[key].as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    return Ok(unsupported());
+                }
+                task::publish_result(
+                    state,
+                    Path((workspace, argument_id(args, "task_id")?)),
+                    headers,
+                    argument_body(args)?,
+                )
+                .await
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -20,8 +825,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_is_not_reported_as_available() {
-        assert_eq!(MCP_TRANSPORT, "blocked");
-        assert!(blocked_reason().contains("rmcp 3.12.0"));
+    fn schema_registry_pins_bindings_and_expands_local_references() {
+        let schemas = schema::Schemas::load().unwrap();
+        for (name, id, _, _) in OPERATIONS {
+            let (input, output) = schemas.get(name, id).unwrap();
+            for schema in [input, output] {
+                assert!(!Value::Object(schema).to_string().contains("\"$ref\""));
+            }
+        }
+        assert!(schemas.get("aw.tasks.claim", "startTask").is_err());
+    }
+
+    #[test]
+    fn strict_host_origin_and_media_checks() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("hub.example.test"));
+        assert!(trusted_edge(
+            &headers,
+            "https://hub.example.test",
+            "hub.example.test"
+        ));
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://hub.example.test"),
+        );
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://elsewhere.example.test"),
+        );
+        assert!(!trusted_edge(
+            &headers,
+            "https://hub.example.test",
+            "hub.example.test"
+        ));
+        headers.remove(header::ORIGIN);
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream;q=0"),
+        );
+        assert!(!accepts_response_types(&headers));
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        assert!(accepts_response_types(&headers));
     }
 }
