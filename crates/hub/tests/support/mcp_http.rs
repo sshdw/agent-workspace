@@ -4,6 +4,7 @@
 use reqwest::{RequestBuilder, StatusCode, header};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::{Hub, ORIGIN, json_at};
@@ -114,6 +115,28 @@ async fn denied(request: RequestBuilder, status: StatusCode, code: &str) {
     let body = json_at(response, status).await;
     assert_eq!(body["error"]["code"], code);
     assert_eq!(body["error"]["request_id"], request_id);
+}
+
+async fn blocked_by(admin: &PgPool, blocker: i32, statement: &str) -> i32 {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                 AND $1 = ANY(pg_blocking_pids(pid)) AND query LIKE $2",
+            )
+            .bind(blocker)
+            .bind(statement)
+            .fetch_optional(admin)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the independent transaction must be waiting at the intended SQL boundary")
 }
 
 pub(super) async fn exercise(fixture: Fixture<'_>) {
@@ -604,21 +627,48 @@ pub(super) async fn exercise(fixture: Fixture<'_>) {
         assert_eq!(records, 1, "one successful audit per MCP operation");
     }
 
-    let revoked = hub
-        .client
-        .post(format!(
-            "{}/v1/workspaces/{workspace}/credentials/{credential_id}/revoke",
-            hub.base
-        ))
-        .header("X-AW-Version", "1.0")
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, cookie)
-        .header("X-AW-CSRF", csrf)
-        .json(&json!({"expected_revision": "1", "reason": "MCP authority regression"}))
-        .send()
+    // Pause the real SDK call inside get_task, after it has taken the shared
+    // workspace clock. Queue an actual HTTP revoke for the same clock. As soon
+    // as the domain read commits, revoke owns the clock before body demand.
+    let mut pause = admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE aw.tasks IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *pause)
         .await
         .unwrap();
+    let pause_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *pause)
+        .await
+        .unwrap();
+    let pending = tokio::spawn(fixture.mcp().json(&json!({
+        "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+        "params": {"name": "aw.tasks.get", "arguments": {"workspace_id": workspace, "task_id": task_id}},
+    })).send());
+    let reader = blocked_by(admin, pause_pid, "%FROM aw.tasks%").await;
+    let revoke = tokio::spawn(
+        hub.client
+            .post(format!(
+                "{}/v1/workspaces/{workspace}/credentials/{credential_id}/revoke",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, cookie)
+            .header("X-AW-CSRF", csrf)
+            .json(&json!({"expected_revision": "1", "reason": "MCP authority regression"}))
+            .send(),
+    );
+    blocked_by(admin, reader, "%workspace_clocks%FOR UPDATE%").await;
+    pause.commit().await.unwrap();
+    let revoked = revoke.await.unwrap().unwrap();
     assert_eq!(json_at(revoked, StatusCode::OK).await["status"], "revoked");
+    match pending.await.unwrap() {
+        Ok(mut response) => {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers().get(header::CONTENT_LENGTH).is_none());
+            assert!(response.chunk().await.is_err(), "no SDK bytes after revoke");
+        }
+        Err(error) => assert!(!error.is_timeout(), "the server must close promptly"),
+    }
     denied(
         fixture.mcp().json(&json!({
             "jsonrpc": "2.0", "id": 16, "method": "tools/call",

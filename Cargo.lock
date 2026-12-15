@@ -86,6 +86,7 @@ dependencies = [
  "axum",
  "getrandom 0.4.3",
  "hmac",
+ "http-body",
  "reqwest",
  "rmcp",
  "rustls",

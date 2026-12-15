@@ -1,4 +1,6 @@
-//! Task, lease and result adapter. Mutations take the workspace clock, then the credential.
+//! Task, lease and result adapter. Global session authority precedes the workspace clock.
+
+pub mod disclosure;
 
 use aw_application::{
     access::{self, Decision},
@@ -27,7 +29,7 @@ use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::credential::{CredentialKind, OpaqueProof};
+use crate::credential::{CredentialDigest, CredentialKind, OpaqueProof};
 use crate::outbox::{self, Audit, Fact, Receipt};
 use crate::quota;
 use crate::resource::{self, RawDeclaration};
@@ -130,6 +132,7 @@ fn class_of(class: ProofClass) -> CredentialClass {
     }
 }
 
+#[derive(Eq, PartialEq)]
 pub(crate) struct Access {
     pub(crate) principal_id: Uuid,
     pub(crate) kind: PrincipalKind,
@@ -222,29 +225,38 @@ async fn membership_role(
     Ok(role.as_deref().and_then(Role::parse))
 }
 
+fn proof_digest(proof: &Proof) -> Result<CredentialDigest, TaskFailure> {
+    let kind = match proof.class {
+        ProofClass::Bearer => CredentialKind::Bearer,
+        ProofClass::WebSession => CredentialKind::WebSession,
+    };
+    OpaqueProof::parse(kind, &proof.hex)
+        .map(|proof| proof.digest())
+        .map_err(|_| TaskFailure::InvalidCredential)
+}
+
 async fn load_access(
     tx: &mut Transaction<'_, Postgres>,
-    proof: &Proof,
+    class: ProofClass,
+    digest: &CredentialDigest,
     workspace_id: Uuid,
     at: OffsetDateTime,
     write: bool,
 ) -> Result<Access, TaskFailure> {
-    match proof.class {
-        ProofClass::Bearer => load_bearer(tx, proof, workspace_id, at, write).await,
-        ProofClass::WebSession => load_session(tx, proof, workspace_id, at, write).await,
+    match class {
+        ProofClass::Bearer => load_bearer(tx, digest, workspace_id, at, write).await,
+        ProofClass::WebSession => load_session(tx, digest, workspace_id, at).await,
     }
 }
 
 #[allow(clippy::type_complexity)]
 async fn load_bearer(
     tx: &mut Transaction<'_, Postgres>,
-    proof: &Proof,
+    digest: &CredentialDigest,
     workspace_id: Uuid,
     at: OffsetDateTime,
     write: bool,
 ) -> Result<Access, TaskFailure> {
-    let parsed = OpaqueProof::parse(CredentialKind::Bearer, &proof.hex)
-        .map_err(|_| TaskFailure::InvalidCredential)?;
     let lock = if write {
         "FOR UPDATE OF t"
     } else {
@@ -268,7 +280,7 @@ async fn load_bearer(
         Option<Uuid>,
         Option<Uuid>,
     )> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(parsed.digest().as_storage_bytes().as_slice())
+        .bind(digest.as_storage_bytes().as_slice())
         .bind(at)
         .fetch_optional(&mut **tx)
         .await
@@ -321,34 +333,60 @@ async fn load_bearer(
     })
 }
 
+/// Browser mutations and outbound reads acquire the same locks in the same order.
+/// The second lookup after the workspace lock still checks proof and deadlines.
+async fn lock_browser_authority(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: &CredentialDigest,
+    write: bool,
+) -> Result<(Uuid, OffsetDateTime), TaskFailure> {
+    let hash = digest.as_storage_bytes().as_slice();
+    let account: Uuid = sqlx::query_scalar(
+        "SELECT u.user_id FROM aw.human_users u
+         JOIN aw.web_sessions s ON s.user_id = u.user_id
+         WHERE s.secret_hash = $1 AND u.disabled_at IS NULL FOR SHARE OF u",
+    )
+    .bind(hash)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(TaskFailure::InvalidCredential)?;
+    let sql = if write {
+        "SELECT LEAST(expires_at, idle_expires_at) FROM aw.web_sessions
+         WHERE user_id = $1 AND secret_hash = $2 AND revoked_at IS NULL FOR UPDATE"
+    } else {
+        "SELECT LEAST(expires_at, idle_expires_at) FROM aw.web_sessions
+         WHERE user_id = $1 AND secret_hash = $2 AND revoked_at IS NULL FOR SHARE"
+    };
+    let deadline = sqlx::query_scalar(sql)
+        .bind(account)
+        .bind(hash)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?
+        .ok_or(TaskFailure::InvalidCredential)?;
+    Ok((account, deadline))
+}
+
 async fn load_session(
     tx: &mut Transaction<'_, Postgres>,
-    proof: &Proof,
+    digest: &CredentialDigest,
     workspace_id: Uuid,
     at: OffsetDateTime,
-    write: bool,
 ) -> Result<Access, TaskFailure> {
-    let parsed = OpaqueProof::parse(CredentialKind::WebSession, &proof.hex)
-        .map_err(|_| TaskFailure::InvalidCredential)?;
-    let lock = if write {
-        "FOR UPDATE OF s"
-    } else {
-        "FOR SHARE OF s"
-    };
-    let sql = format!(
+    let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
         "SELECT s.web_session_id, s.user_id,
                 (s.revoked_at IS NULL AND s.expires_at > $2 AND s.idle_expires_at > $2
                     AND u.disabled_at IS NULL)
          FROM aw.web_sessions s
          JOIN aw.human_users u ON u.user_id = s.user_id
-         WHERE s.secret_hash = $1 {lock}"
-    );
-    let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(parsed.digest().as_storage_bytes().as_slice())
-        .bind(at)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(unavailable)?;
+         WHERE s.secret_hash = $1",
+    )
+    .bind(digest.as_storage_bytes().as_slice())
+    .bind(at)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
     let Some((session_id, user_id, live)) = row else {
         return Err(TaskFailure::InvalidCredential);
     };
@@ -1256,9 +1294,13 @@ pub(crate) async fn begin(
     write: bool,
 ) -> Result<(Transaction<'static, Postgres>, Access, OffsetDateTime, i64), TaskFailure> {
     let mut tx = pool.begin().await.map_err(unavailable)?;
+    let digest = proof_digest(proof)?;
+    if proof.class == ProofClass::WebSession {
+        lock_browser_authority(&mut tx, &digest, write).await?;
+    }
     lock_clock(&mut tx, workspace_id, write).await?;
     let at = decision_time(&mut tx).await?;
-    let access = load_access(&mut tx, proof, workspace_id, at, write).await?;
+    let access = load_access(&mut tx, proof.class, &digest, workspace_id, at, write).await?;
     let epoch = authz_epoch(&mut tx, workspace_id).await?;
     Ok((tx, access, at, epoch))
 }
@@ -5511,8 +5553,31 @@ async fn event_snapshot(pool: &PgPool, command: EventSnapshot) -> Result<TaskOut
     })
 }
 
-#[allow(clippy::type_complexity)]
 async fn poll_events(pool: &PgPool, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
+    let batch = scan_events(pool, &command).await?;
+    let body = json!({
+        "delivery": "bounded_poll",
+        "live": false,
+        "events": batch.events.into_iter().map(|(_, event)| event).collect::<Vec<_>>(),
+        "resume_cursor": batch.resume_cursor,
+    });
+    Ok(TaskOutcome {
+        status: 200,
+        body_json: serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?,
+        replay: false,
+    })
+}
+
+struct EventBatch {
+    project_id: Uuid,
+    after: i64,
+    through: i64,
+    events: Vec<(i64, Value)>,
+    resume_cursor: String,
+}
+
+#[allow(clippy::type_complexity)]
+async fn scan_events(pool: &PgPool, command: &EventPoll) -> Result<EventBatch, TaskFailure> {
     let cursor = match (&command.cursor, &command.last_event_id) {
         (None, None) => return Err(TaskFailure::Precondition("precondition_required")),
         (Some(cursor), Some(header)) if cursor != header => return Err(TaskFailure::Cursor),
@@ -5630,7 +5695,7 @@ async fn poll_events(pool: &PgPool, command: EventPoll) -> Result<TaskOutcome, T
         if let Some(operation_id) = row.11 {
             event["operation_id"] = json!(operation_id.to_string());
         }
-        events.push(event);
+        events.push((row.0, event));
         last_position = row.0;
     }
     let resume_at = if truncated { last_position } else { high_water };
@@ -5642,17 +5707,12 @@ async fn poll_events(pool: &PgPool, command: EventPoll) -> Result<TaskOutcome, T
         resume_at,
         task_id,
     )?;
-    let body = json!({
-        "delivery": "bounded_poll",
-        "live": false,
-        "events": events,
-        "resume_cursor": resume_cursor,
-    });
-    let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
     tx.commit().await.map_err(unavailable)?;
-    Ok(TaskOutcome {
-        status: 200,
-        body_json,
-        replay: false,
+    Ok(EventBatch {
+        project_id: record.project_id,
+        after: position,
+        through: resume_at,
+        events,
+        resume_cursor,
     })
 }

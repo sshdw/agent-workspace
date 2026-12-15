@@ -1,6 +1,5 @@
 //! Bearer-only, stateless HTTP MCP prototype for a disposable loopback fixture.
-//! The ordinary Hub does not mount it: the shared transport-handoff disclosure
-//! fence in PERMISSIONS.md is not implemented. Never use this with live data.
+//! The ordinary Hub does not mount it. Never use this with live data.
 //! Tool calls reuse the ordinary REST handlers instead of adding domain policy.
 //!
 //! SDK seam: rmcp 3.12.0, modelcontextprotocol/rust-sdk e81f924,
@@ -13,14 +12,16 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use aw_application::{
     identity::IdentityError,
-    task::{Negotiate, Proof, TaskFailure, TaskStore},
+    operation::OperationKind,
+    task::{Negotiate, Proof, ProofClass, TaskFailure, TaskStore},
 };
+use aw_persistence::task::disclosure::McpTarget;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -47,12 +48,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    disclosure::{self, MAX_JSON},
     health::{self, HubState, VERSION, VERSION_HEADER},
     identity::{self, Caller},
     task,
 };
 
-const MAX_JSON: usize = 1024 * 1024;
 const MAX_TOOL_ENVELOPE: usize = MAX_JSON - 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MCP_VERSION: &str = "2025-11-25";
@@ -133,6 +134,8 @@ struct Admitted {
     request_id: String,
     workspace: [u8; 16],
     permitted: HashSet<String>,
+    // This request's actual dispatched tool binds its output before SDK serialization.
+    target: Arc<OnceLock<McpTarget>>,
 }
 
 #[derive(Clone, Copy)]
@@ -309,16 +312,26 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
     {
         return rate_limited(request_id);
     }
+    let proof = Proof {
+        class: ProofClass::Bearer,
+        hex: proof_hex,
+    };
+    let admission = match state
+        .hub
+        .tasks
+        .admit_mcp(Uuid::from_bytes(caller.0), &proof)
+        .await
+    {
+        Ok(admission) => admission,
+        Err(error) => return task::task_fail(request_id, error),
+    };
     // The canonical negotiation operation checks current workspace membership,
     // token ceiling, and workspace.read for the bound principal.
     let permitted = match state
         .hub
         .tasks
         .negotiate(Negotiate {
-            proof: Proof {
-                class: aw_application::task::ProofClass::Bearer,
-                hex: proof_hex,
-            },
+            proof,
             workspace_id: caller.0,
             versions: vec![VERSION.to_owned()],
             capabilities: state
@@ -429,6 +442,7 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
             )
         };
     }
+    let tool_call = method == "tools/call";
     if serde_json::from_value::<ClientJsonRpcMessage>(Value::Object(body)).is_err() {
         if notification {
             return identity::fail(request_id, IdentityError::InvalidRequest);
@@ -441,15 +455,39 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
     if let Some(value) = parts.headers.get_mut(header::AUTHORIZATION) {
         value.set_sensitive(true);
     }
+    let target = Arc::new(OnceLock::new());
     parts.extensions.insert(Admitted {
         request_id: request_id.to_owned(),
         workspace: caller.0,
         permitted,
+        target: target.clone(),
     });
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
-    normalize_sdk_response(request_id, response)
+    let response = normalize_sdk_response(request_id, response);
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    // Wrap only the outermost, fully serialized SDK message. Collecting the
+    // inner REST body or producing an SDK result is not a transport handoff.
+    let Ok(bytes) = to_bytes(response.into_body(), MAX_JSON).await else {
+        return task::task_fail(request_id, TaskFailure::Unavailable);
+    };
+    let target = match target.get() {
+        Some(target) => *target,
+        None if !tool_call => McpTarget::Workspace,
+        // Protocol errors may precede dispatch. A successful tool response
+        // without its server-selected target must never fall back to workspace ACL.
+        None if serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|value| value.get("error").is_some() && value.get("result").is_none()) =>
+        {
+            McpTarget::Workspace
+        }
+        None => return task::task_fail(request_id, TaskFailure::Unavailable),
+    };
+    disclosure::json(admission.for_mcp(target), bytes)
+        .unwrap_or_else(|error| task::task_fail(request_id, error))
 }
 
 fn normalize_sdk_response(request_id: &str, response: Response) -> Response {
@@ -693,14 +731,17 @@ impl ServerHandler for Mcp {
             }
         }
         let payload = if succeeded {
+            let target = binding.operation.target(&args, &body)?;
+            admitted.target.set(target).map_err(bad_result)?;
             json!({"data": body})
         } else {
-            let error = body
-                .get_mut("error")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| bad_result(()))?;
-            error.insert("request_id".into(), json!(admitted.request_id));
-            body
+            // A concealed/denied call returns only its canonical error,
+            // including when the requested target is outside this workspace.
+            admitted
+                .target
+                .set(McpTarget::Workspace)
+                .map_err(bad_result)?;
+            public_tool_error(&body, &admitted.request_id)?
         };
         let output = binding
             .tool
@@ -723,6 +764,20 @@ impl ServerHandler for Mcp {
         }
         Ok(result.into())
     }
+}
+
+fn public_tool_error(body: &Value, request_id: &str) -> Result<Value, ErrorData> {
+    // Some task errors carry resource IDs, policy details or quota evidence.
+    // Only the canonical code and a constant message are safe at workspace scope.
+    let code = body
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad_result(()))?;
+    Ok(json!({"error": {
+        "code": code,
+        "message": "The Hub rejected the requested operation.",
+        "request_id": request_id,
+    }}))
 }
 
 fn invalid_arguments(_: impl Sized) -> ErrorData {
@@ -750,6 +805,31 @@ fn argument_body<T: DeserializeOwned>(args: &Value) -> Result<Json<T>, ErrorData
 }
 
 impl Operation {
+    fn target(self, args: &Value, body: &Value) -> Result<McpTarget, ErrorData> {
+        Ok(match self {
+            Self::Negotiate => McpTarget::Workspace,
+            Self::ReadReceipt => McpTarget::Receipt {
+                operation_id: argument_id(args, "operation_id")?,
+                task_id: argument_id(&body["target"], "id").map_err(bad_result)?,
+                project_id: argument_id(&body["target"], "project_id").map_err(bad_result)?,
+            },
+            Self::GetTask => McpTarget::Task {
+                task_id: argument_id(args, "task_id")?,
+                project_id: argument_id(body, "project_id").map_err(bad_result)?,
+            },
+            Self::Claim | Self::Start | Self::Publish => McpTarget::Mutation {
+                operation_id: argument_id(args, "idempotency_key")?,
+                task_id: argument_id(args, "task_id")?,
+                kind: match self {
+                    Self::Claim => OperationKind::ClaimTask,
+                    Self::Start => OperationKind::StartTask,
+                    Self::Publish => OperationKind::PublishResult,
+                    _ => unreachable!(),
+                },
+            },
+        })
+    }
+
     async fn dispatch(
         self,
         hub: &HubState,
@@ -844,6 +924,18 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_error_omits_target_fields_and_text() {
+        let body = json!({"error": {
+            "code": "claim_conflict", "message": "private content",
+            "details": {"reason": "private reason"}, "request_id": "private request"
+        }});
+        let public = public_tool_error(&body, "outer").unwrap();
+        assert_eq!(public["error"]["code"], "claim_conflict");
+        assert_eq!(public["error"]["request_id"], "outer");
+        assert!(!public.to_string().contains("private"));
+    }
 
     #[test]
     fn schema_registry_pins_bindings_and_expands_local_references() {
