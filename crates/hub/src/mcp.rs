@@ -21,7 +21,7 @@ use aw_application::{
     operation::OperationKind,
     task::{Negotiate, Proof, ProofClass, TaskFailure, TaskStore},
 };
-use aw_persistence::task::disclosure::McpTarget;
+use aw_persistence::task::disclosure::{Admission, McpErrorScope, McpTarget};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -134,6 +134,7 @@ struct Admitted {
     request_id: String,
     workspace: [u8; 16],
     permitted: HashSet<String>,
+    disclosure_admission: Admission,
     // This request's actual dispatched tool binds its output before SDK serialization.
     target: Arc<OnceLock<McpTarget>>,
 }
@@ -460,6 +461,7 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
         request_id: request_id.to_owned(),
         workspace: caller.0,
         permitted,
+        disclosure_admission: admission.clone(),
         target: target.clone(),
     });
     let response = next
@@ -686,10 +688,25 @@ impl ServerHandler for Mcp {
             ));
         }
         let workspace = argument_id(&args, "workspace_id")?;
-        let response = if workspace.as_bytes() != &admitted.workspace {
-            task::task_fail(&admitted.request_id, TaskFailure::NotFound)
+        let (response, public_error) = if workspace.as_bytes() != &admitted.workspace {
+            (
+                task::task_fail(&admitted.request_id, TaskFailure::NotFound),
+                true,
+            )
         } else if !admitted.permitted.contains(binding.scope) {
-            task::task_fail(&admitted.request_id, TaskFailure::PermissionDenied)
+            // This is a catalog/scope denial, before looking up any target.
+            (
+                task::task_fail(&admitted.request_id, TaskFailure::PermissionDenied),
+                true,
+            )
+        } else if binding.operation.outside_fixture(&args["body"]) {
+            (
+                task::task_fail(
+                    &admitted.request_id,
+                    TaskFailure::Unprocessable("capability_unavailable"),
+                ),
+                true,
+            )
         } else {
             let mut headers = HeaderMap::new();
             if let Some(credential) = parts.headers.get(header::AUTHORIZATION) {
@@ -706,10 +723,13 @@ impl ServerHandler for Mcp {
                     HeaderValue::from_str(key).map_err(invalid_arguments)?,
                 );
             }
-            binding
-                .operation
-                .dispatch(&self.hub, workspace, headers, &args, &admitted.request_id)
-                .await?
+            (
+                binding
+                    .operation
+                    .dispatch(&self.hub, workspace, headers, &args)
+                    .await?,
+                matches!(binding.operation, Operation::Negotiate),
+            )
         };
         let succeeded = response.status().is_success();
         let bytes = to_bytes(response.into_body(), MAX_TOOL_ENVELOPE)
@@ -735,13 +755,24 @@ impl ServerHandler for Mcp {
             admitted.target.set(target).map_err(bad_result)?;
             json!({"data": body})
         } else {
-            // A concealed/denied call returns only its canonical error,
-            // including when the requested target is outside this workspace.
-            admitted
-                .target
-                .set(McpTarget::Workspace)
-                .map_err(bad_result)?;
-            public_tool_error(&body, &admitted.request_id)?
+            let code = body
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_result(()))?;
+            let (code, target) = if public_error || code == "not_found" {
+                (code, McpTarget::Workspace)
+            } else if let Some(scope) = binding.operation.error_scope(&args, code)? {
+                match admitted.disclosure_admission.bind_mcp_error(scope).await {
+                    Ok(target) => (code, target),
+                    Err(_) => ("not_found", McpTarget::Workspace),
+                }
+            } else {
+                // Unknown or cross-resource error metadata has no supported
+                // proof. Conceal it exactly like a missing target.
+                ("not_found", McpTarget::Workspace)
+            };
+            admitted.target.set(target).map_err(bad_result)?;
+            tool_error_payload(code, &admitted.request_id)
         };
         let output = binding
             .tool
@@ -766,18 +797,12 @@ impl ServerHandler for Mcp {
     }
 }
 
-fn public_tool_error(body: &Value, request_id: &str) -> Result<Value, ErrorData> {
-    // Some task errors carry resource IDs, policy details or quota evidence.
-    // Only the canonical code and a constant message are safe at workspace scope.
-    let code = body
-        .pointer("/error/code")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad_result(()))?;
-    Ok(json!({"error": {
+fn tool_error_payload(code: &str, request_id: &str) -> Value {
+    json!({"error": {
         "code": code,
         "message": "The Hub rejected the requested operation.",
         "request_id": request_id,
-    }}))
+    }})
 }
 
 fn invalid_arguments(_: impl Sized) -> ErrorData {
@@ -805,6 +830,80 @@ fn argument_body<T: DeserializeOwned>(args: &Value) -> Result<Json<T>, ErrorData
 }
 
 impl Operation {
+    fn mutation_kind(self) -> Option<OperationKind> {
+        match self {
+            Self::Claim => Some(OperationKind::ClaimTask),
+            Self::Start => Some(OperationKind::StartTask),
+            Self::Publish => Some(OperationKind::PublishResult),
+            _ => None,
+        }
+    }
+
+    fn outside_fixture(self, body: &Value) -> bool {
+        match self {
+            // The approved fixture does not bind optional context or resources for claims.
+            Self::Claim => {
+                ["override_id", "recovery_id", "context_version"]
+                    .iter()
+                    .any(|key| body.get(key).is_some())
+                    || body["resource_set"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+            }
+            Self::Start => body.get("reason").is_some(),
+            Self::Publish => {
+                body.get("git").is_some()
+                    || ["artifacts", "evidence"]
+                        .iter()
+                        .any(|key| body[key].as_array().is_some_and(|a| !a.is_empty()))
+            }
+            _ => false,
+        }
+    }
+
+    fn error_scope(self, args: &Value, code: &str) -> Result<Option<McpErrorScope>, ErrorData> {
+        let mutation_kind = self.mutation_kind();
+        if matches!(code, "idempotency_conflict" | "idempotency_expired") {
+            let expired = code == "idempotency_expired";
+            let (operation_id, mutation) = if matches!(self, Self::ReadReceipt) && expired {
+                (argument_id(args, "operation_id")?, None)
+            } else if let Some(kind) = mutation_kind {
+                (
+                    argument_id(args, "idempotency_key")?,
+                    Some((argument_id(args, "task_id")?, kind)),
+                )
+            } else {
+                return Ok(None);
+            };
+            return Ok(Some(McpErrorScope::Receipt {
+                operation_id,
+                mutation,
+                expired,
+            }));
+        }
+        // These codes describe the one requested task. Quota, recovery,
+        // resource and other codes may imply additional, unproved scope.
+        if let Some(kind) = mutation_kind
+            && matches!(
+                code,
+                "revision_conflict"
+                    | "context_stale"
+                    | "claim_conflict"
+                    | "stale_fence"
+                    | "scheduling_held"
+                    | "dependency_incomplete"
+                    | "invalid_transition"
+                    | "review_required"
+            )
+        {
+            return Ok(Some(McpErrorScope::Task {
+                task_id: argument_id(args, "task_id")?,
+                kind,
+            }));
+        }
+        Ok(None)
+    }
+
     fn target(self, args: &Value, body: &Value) -> Result<McpTarget, ErrorData> {
         Ok(match self {
             Self::Negotiate => McpTarget::Workspace,
@@ -820,12 +919,7 @@ impl Operation {
             Self::Claim | Self::Start | Self::Publish => McpTarget::Mutation {
                 operation_id: argument_id(args, "idempotency_key")?,
                 task_id: argument_id(args, "task_id")?,
-                kind: match self {
-                    Self::Claim => OperationKind::ClaimTask,
-                    Self::Start => OperationKind::StartTask,
-                    Self::Publish => OperationKind::PublishResult,
-                    _ => unreachable!(),
-                },
+                kind: self.mutation_kind().ok_or_else(|| bad_result(()))?,
             },
         })
     }
@@ -836,16 +930,9 @@ impl Operation {
         workspace: Uuid,
         headers: HeaderMap,
         args: &Value,
-        request_id: &str,
     ) -> Result<Response, ErrorData> {
         let state = State(hub.clone());
         let body = &args["body"];
-        let unsupported = || {
-            task::task_fail(
-                request_id,
-                TaskFailure::Unprocessable("capability_unavailable"),
-            )
-        };
         Ok(match self {
             Self::Negotiate => {
                 if body["client_kind"] != "mcp_http" {
@@ -870,17 +957,6 @@ impl Operation {
                 .await
             }
             Self::Claim => {
-                // The approved baseline is a claim without resources or recovery.
-                // The existing handler does not bind the optional context_version.
-                if ["override_id", "recovery_id", "context_version"]
-                    .iter()
-                    .any(|key| body.get(key).is_some())
-                    || body["resource_set"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty())
-                {
-                    return Ok(unsupported());
-                }
                 task::claim_task(
                     state,
                     Path((workspace, argument_id(args, "task_id")?)),
@@ -890,9 +966,6 @@ impl Operation {
                 .await
             }
             Self::Start => {
-                if body.get("reason").is_some() {
-                    return Ok(unsupported());
-                }
                 task::start_task(
                     state,
                     Path((workspace, argument_id(args, "task_id")?)),
@@ -902,13 +975,6 @@ impl Operation {
                 .await
             }
             Self::Publish => {
-                if body.get("git").is_some()
-                    || ["artifacts", "evidence"]
-                        .iter()
-                        .any(|key| body[key].as_array().is_some_and(|a| !a.is_empty()))
-                {
-                    return Ok(unsupported());
-                }
                 task::publish_result(
                     state,
                     Path((workspace, argument_id(args, "task_id")?)),
@@ -926,15 +992,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_error_omits_target_fields_and_text() {
-        let body = json!({"error": {
-            "code": "claim_conflict", "message": "private content",
-            "details": {"reason": "private reason"}, "request_id": "private request"
-        }});
-        let public = public_tool_error(&body, "outer").unwrap();
-        assert_eq!(public["error"]["code"], "claim_conflict");
-        assert_eq!(public["error"]["request_id"], "outer");
-        assert!(!public.to_string().contains("private"));
+    fn protected_error_has_no_unscoped_fallback() {
+        let args = json!({"task_id": Uuid::nil(), "idempotency_key": Uuid::nil()});
+        assert!(matches!(
+            Operation::Claim
+                .error_scope(&args, "claim_conflict")
+                .unwrap(),
+            Some(McpErrorScope::Task { .. })
+        ));
+        assert!(matches!(
+            Operation::Claim
+                .error_scope(&args, "idempotency_conflict")
+                .unwrap(),
+            Some(McpErrorScope::Receipt { expired: false, .. })
+        ));
+        assert!(
+            Operation::Claim
+                .error_scope(&args, "quota_blocked")
+                .unwrap()
+                .is_none()
+        );
+        let concealed = tool_error_payload("not_found", "outer");
+        assert_eq!(concealed["error"]["code"], "not_found");
+        assert_eq!(concealed["error"]["request_id"], "outer");
+        assert!(concealed["error"].get("details").is_none());
     }
 
     #[test]

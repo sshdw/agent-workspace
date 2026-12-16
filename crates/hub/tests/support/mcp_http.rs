@@ -627,6 +627,8 @@ pub(super) async fn exercise(fixture: Fixture<'_>) {
         assert_eq!(records, 1, "one successful audit per MCP operation");
     }
 
+    protected_error_scopes(&fixture, &claim_args).await;
+
     // Pause the real SDK call inside get_task, after it has taken the shared
     // workspace clock. Queue an actual HTTP revoke for the same clock. As soon
     // as the domain read commits, revoke owns the clock before body demand.
@@ -678,4 +680,133 @@ pub(super) async fn exercise(fixture: Fixture<'_>) {
         "invalid_credential",
     )
     .await;
+}
+
+async fn reported_error(fixture: &Fixture<'_>, id: u64, name: &str, args: &Value) -> String {
+    let (envelope, request_id) = fixture
+        .rpc(id, "tools/call", json!({"name": name, "arguments": args}))
+        .await;
+    let result = &envelope["result"];
+    assert_eq!(result["isError"], true, "{name}: {envelope}");
+    let payload = &result["structuredContent"];
+    assert_eq!(payload["error"]["request_id"], request_id);
+    assert!(payload.get("data").is_none());
+    assert!(payload["error"].get("details").is_none());
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, *payload);
+    payload["error"]["code"].as_str().unwrap().to_owned()
+}
+
+async fn distinct_task(fixture: &Fixture<'_>) -> String {
+    let Fixture {
+        hub,
+        workspace,
+        cookie,
+        csrf,
+        ..
+    } = fixture;
+    let send = |route: &str| {
+        hub.client
+            .post(format!("{}/v1/workspaces/{workspace}/{route}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, *cookie)
+            .header("X-AW-CSRF", *csrf)
+    };
+    let project = send("projects").json(&json!({
+        "name": "MCP separate accessible project", "visibility": "workspace", "review_policy": {}
+    })).send().await.unwrap();
+    let project = json_at(project, StatusCode::CREATED).await;
+    let task = send("tasks")
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "project_id": project["project_id"], "title": "MCP visible request target",
+            "description": "Separate from the stored receipt target.", "priority": 0,
+            "acceptance_criteria": ["no hidden metadata"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    json_at(task, StatusCode::CREATED).await["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn protected_error_scopes(fixture: &Fixture<'_>, original: &Value) {
+    let workspace = Uuid::parse_str(fixture.workspace).unwrap();
+    let project = Uuid::parse_str(fixture.project).unwrap();
+    let operation = Uuid::parse_str(original["idempotency_key"].as_str().unwrap()).unwrap();
+    let other_task = distinct_task(fixture).await;
+    let mut changed = original.clone();
+    changed["task_id"] = json!(other_task);
+    let mut visible_state = changed.clone();
+    visible_state["idempotency_key"] = json!(Uuid::new_v4());
+    visible_state["body"]["expected_revision"] = json!("999");
+    assert_eq!(
+        reported_error(fixture, 21, "aw.tasks.claim", &visible_state).await,
+        "revision_conflict"
+    );
+    assert_eq!(
+        reported_error(fixture, 22, "aw.tasks.claim", &changed).await,
+        "idempotency_conflict"
+    );
+
+    let set_hidden = |hide: bool| {
+        sqlx::query(
+            "UPDATE aw.projects SET archived_at = CASE WHEN $3 THEN clock_timestamp() END
+         WHERE workspace_id = $1 AND project_id = $2",
+        )
+        .bind(workspace)
+        .bind(project)
+        .bind(hide)
+        .execute(fixture.admin)
+    };
+    set_hidden(true).await.unwrap();
+    // The new requested task is visible, but the stored actor receipt refers
+    // to another, now concealed task. Neither JSON representation reveals it.
+    assert_eq!(
+        reported_error(fixture, 23, "aw.tasks.claim", &changed).await,
+        "not_found"
+    );
+    set_hidden(false).await.unwrap();
+
+    let changed_rows = sqlx::query(
+        "UPDATE aw.operations SET completed_at = clock_timestamp() - interval '2 minutes',
+           result_expires_at = clock_timestamp() - interval '1 minute',
+           compacted_at = clock_timestamp(), response_status = NULL, response_body = NULL
+         WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3",
+    )
+    .bind(workspace)
+    .bind(Uuid::parse_str(fixture.agent).unwrap())
+    .bind(operation)
+    .execute(fixture.admin)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(changed_rows, 1);
+    let read = json!({"workspace_id": fixture.workspace, "operation_id": operation});
+    assert_eq!(
+        reported_error(fixture, 24, "aw.operations.get", &read).await,
+        "idempotency_expired"
+    );
+    assert_eq!(
+        reported_error(fixture, 25, "aw.tasks.claim", original).await,
+        "idempotency_expired"
+    );
+
+    set_hidden(true).await.unwrap();
+    assert_eq!(
+        reported_error(fixture, 26, "aw.operations.get", &read).await,
+        "not_found"
+    );
+    assert_eq!(
+        reported_error(fixture, 27, "aw.tasks.claim", original).await,
+        "not_found"
+    );
+    assert_eq!(
+        reported_error(fixture, 28, "aw.tasks.claim", &changed).await,
+        "not_found"
+    );
+    set_hidden(false).await.unwrap();
 }

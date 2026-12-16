@@ -132,7 +132,7 @@ fn class_of(class: ProofClass) -> CredentialClass {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Access {
     pub(crate) principal_id: Uuid,
     pub(crate) kind: PrincipalKind,
@@ -5554,7 +5554,7 @@ async fn event_snapshot(pool: &PgPool, command: EventSnapshot) -> Result<TaskOut
 }
 
 async fn poll_events(pool: &PgPool, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
-    let batch = scan_events(pool, &command).await?;
+    let batch = scan_events(pool, &command, true).await?;
     let body = json!({
         "delivery": "bounded_poll",
         "live": false,
@@ -5577,7 +5577,11 @@ struct EventBatch {
 }
 
 #[allow(clippy::type_complexity)]
-async fn scan_events(pool: &PgPool, command: &EventPoll) -> Result<EventBatch, TaskFailure> {
+async fn scan_events(
+    pool: &PgPool,
+    command: &EventPoll,
+    include_recovery: bool,
+) -> Result<EventBatch, TaskFailure> {
     let cursor = match (&command.cursor, &command.last_event_id) {
         (None, None) => return Err(TaskFailure::Precondition("precondition_required")),
         (Some(cursor), Some(header)) if cursor != header => return Err(TaskFailure::Cursor),
@@ -5639,6 +5643,7 @@ async fn scan_events(pool: &PgPool, command: &EventPoll) -> Result<EventBatch, T
                 e.correlation_id, e.operation_id, e.session_id
          FROM aw.outbox_events e
          WHERE e.workspace_id = $1 AND e.project_id = $2 AND e.event_position > $3
+           AND ($5 OR (e.aggregate_type <> 'recovery' AND e.event_type <> 'recovery.changed'))
            AND (
              (e.aggregate_type = 'task' AND e.aggregate_id = $4)
              OR (e.aggregate_type = 'lease' AND EXISTS (
@@ -5659,6 +5664,7 @@ async fn scan_events(pool: &PgPool, command: &EventPoll) -> Result<EventBatch, T
     .bind(record.project_id)
     .bind(position)
     .bind(task_id)
+    .bind(include_recovery)
     .fetch_all(&mut *tx)
     .await
     .map_err(unavailable)?;

@@ -46,7 +46,10 @@ impl http_body::Body for FencedBody {
                 // The irrevocable acceptance decision is this poll's Ready(frame).
                 // The closure runs synchronously inside the DB fence. Only DB work
                 // can suspend. Nothing awaits or enqueues bytes after acceptance.
-                let accept = || Poll::Ready(Some(Ok(Frame::data(chunk))));
+                let frame = Frame::data(chunk);
+                let accept = || Poll::Ready(Some(Ok(frame)));
+                // This timer bounds a continuously polled request. Persistence
+                // separately bounds the transaction even if polling stops.
                 match tokio::time::timeout(CHECK_TIMEOUT, disclosure.handoff(accept)).await {
                     Ok(Ok(decision)) => decision,
                     _ => Poll::Ready(Some(Err(io::Error::other(

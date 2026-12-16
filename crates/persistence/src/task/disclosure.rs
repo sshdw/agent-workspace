@@ -1,12 +1,25 @@
 //! Revalidate prepared output at the point where the transport requests bytes.
 //! A preparation stamp carries no authority, no plaintext proof and no open transaction.
 
+use std::{
+    sync::Arc,
+    time::{Duration as MonotonicDuration, Instant},
+};
+
+use aw_application::access;
+
 use super::{
     Access, Action, CredentialDigest, EventPoll, OffsetDateTime, OperationKind, PgPool, Postgres,
     Proof, ProofClass, TaskAdapter, TaskConflict, TaskFailure, Transaction, Uuid, Value,
-    apply_gate, decision_time, encode_cursor, gate_project, load_access, lock_clock, proof_digest,
-    scan_events, unavailable, uuid_of,
+    decision_time, encode_cursor, load_access, lock_clock, proof_digest, read_scopes, scan_events,
+    unavailable, uuid_of,
 };
+
+// Start the monotonic allowance before BEGIN; install the longer server-side
+// bound before touching authority rows. The server also terminates the
+// transaction when a suspended response body is never polled again.
+const ACCEPT_TIMEOUT: MonotonicDuration = MonotonicDuration::from_secs(3);
+const FENCE_TIMEOUT_SQL: &str = "SET LOCAL transaction_timeout = '4s'";
 
 /// Only the projections supported by the gated HTTP fixture.
 #[derive(Clone, Copy)]
@@ -26,6 +39,41 @@ pub enum McpTarget {
         task_id: Uuid,
         kind: OperationKind,
     },
+    Error(BoundMcpError),
+}
+
+/// Inputs identify operations to look up; they are never proof of a target.
+#[derive(Clone, Copy)]
+pub enum McpErrorScope {
+    Task {
+        task_id: Uuid,
+        kind: OperationKind,
+    },
+    Receipt {
+        operation_id: Uuid,
+        mutation: Option<(Uuid, OperationKind)>,
+        expired: bool,
+    },
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct TaskScope {
+    task_id: Uuid,
+    project_id: Uuid,
+    action: Action,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ReceiptScope {
+    task: TaskScope,
+    operation_kind: OperationKind,
+}
+
+#[derive(Clone, Copy)]
+pub struct BoundMcpError {
+    request: McpErrorScope,
+    requested: Option<TaskScope>,
+    receipt: Option<ReceiptScope>,
 }
 
 enum Target {
@@ -38,7 +86,7 @@ enum Target {
     },
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct Stamp {
     account: Uuid,
     access: Access,
@@ -46,10 +94,11 @@ struct Stamp {
     history: Uuid,
 }
 
+#[derive(Clone)]
 pub struct Admission {
     pool: PgPool,
     workspace: Uuid,
-    digest: CredentialDigest,
+    digest: Arc<CredentialDigest>,
     stamp: Stamp,
 }
 
@@ -90,7 +139,7 @@ impl TaskAdapter {
         let workspace = uuid_of(command.workspace_id);
         let task_id = uuid_of(command.task_id);
         let admission = self.capture(workspace, &command.proof).await?;
-        let batch = scan_events(&self.pool, &command).await?;
+        let batch = scan_events(&self.pool, &command, false).await?;
         let mut events = Vec::with_capacity(batch.events.len());
         for (position, mut event) in batch.events {
             // The task event scope alone does not establish separate actor or receipt access.
@@ -133,13 +182,125 @@ impl TaskAdapter {
         Ok(Admission {
             pool: self.pool.clone(),
             workspace,
-            digest,
+            digest: Arc::new(digest),
             stamp,
         })
     }
 }
 
 impl Admission {
+    /// Resolve and authorize an error's provenance independently of its text.
+    /// An unresolved resource is concealed by the adapter, not downgraded to
+    /// an unscoped copy of the original code.
+    pub async fn bind_mcp_error(&self, request: McpErrorScope) -> Result<McpTarget, TaskFailure> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let (current, mut deadline) = authority(
+            &mut tx,
+            self.workspace,
+            self.stamp.access.class,
+            &self.digest,
+        )
+        .await?;
+        if current != self.stamp {
+            return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
+        }
+        let binding = self.resolve_error(&mut tx, request, &mut deadline).await?;
+        if deadline <= decision_time(&mut tx).await? {
+            return Err(TaskFailure::InvalidCredential);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(McpTarget::Error(binding))
+    }
+
+    async fn resolve_error(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        request: McpErrorScope,
+        deadline: &mut OffsetDateTime,
+    ) -> Result<BoundMcpError, TaskFailure> {
+        let workspace = self.workspace;
+        let access = &self.stamp.access;
+        let at = decision_time(tx).await?;
+        let (mutation, receipt_request) = match request {
+            McpErrorScope::Task { task_id, kind } => (Some((task_id, kind)), None),
+            McpErrorScope::Receipt {
+                operation_id,
+                mutation,
+                expired,
+            } => (mutation, Some((operation_id, expired))),
+        };
+        let requested = if let Some((task_id, kind)) = mutation {
+            let target = resolve_task_scope(tx, workspace, task_id, mutation_action(kind)?).await?;
+            gate_task(tx, access, workspace, target, at, deadline).await?;
+            Some(target)
+        } else {
+            None
+        };
+        let receipt = if let Some((operation_id, expired)) = receipt_request {
+            if mutation.is_none() && !access.allows(Action::OperationsRead) {
+                return Err(TaskFailure::PermissionDenied);
+            }
+            let (task_id, project_id, kind, expires, compacted): (
+                Uuid,
+                Uuid,
+                String,
+                OffsetDateTime,
+                bool,
+            ) = sqlx::query_as(
+                "SELECT o.target_id, t.project_id, o.operation_kind, o.result_expires_at,
+                        (o.compacted_at IS NOT NULL OR o.response_body IS NULL)
+                 FROM aw.operations o JOIN aw.tasks t
+                   ON t.workspace_id = o.workspace_id AND t.task_id = o.target_id
+                 WHERE o.workspace_id = $1 AND o.actor_principal_id = $2
+                   AND o.operation_id = $3 AND o.target_type = 'task'",
+            )
+            .bind(workspace)
+            .bind(access.principal_id)
+            .bind(operation_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(unavailable)?
+            .ok_or(TaskFailure::NotFound)?;
+            // Only fixture operation families have an approved projection here.
+            let operation_kind = [
+                OperationKind::ClaimTask,
+                OperationKind::StartTask,
+                OperationKind::PublishResult,
+            ]
+            .into_iter()
+            .find(|candidate| candidate.as_str() == kind)
+            .ok_or(TaskFailure::NotFound)?;
+            if expired != (compacted || expires <= at) {
+                return Err(TaskFailure::NotFound);
+            }
+            if !expired {
+                *deadline = (*deadline).min(expires);
+            }
+            let action = if mutation.is_some() {
+                mutation_action(operation_kind)?
+            } else {
+                Action::TasksRead
+            };
+            let task = TaskScope {
+                task_id,
+                project_id,
+                action,
+            };
+            gate_task(tx, access, workspace, task, at, deadline).await?;
+            Some(ReceiptScope {
+                task,
+                operation_kind,
+            })
+        } else {
+            None
+        };
+        Ok(BoundMcpError {
+            request,
+            requested,
+            receipt,
+        })
+    }
+
     pub fn for_mcp(self, target: McpTarget) -> Disclosure {
         Disclosure {
             admission: self,
@@ -240,15 +401,27 @@ impl Disclosure {
             digest,
             stamp,
         } = &self.admission;
+        let started = Instant::now();
         let mut tx = pool.begin().await.map_err(unavailable)?;
+        sqlx::query(FENCE_TIMEOUT_SQL)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
         let (current, mut deadline) =
             authority(&mut tx, *workspace, stamp.access.class, digest).await?;
         if current != *stamp {
             return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
         }
         self.recheck_target(&mut tx, &mut deadline).await?;
-        // The last statement uses database time after every potentially blocking lock.
-        if deadline <= decision_time(&mut tx).await? {
+        // Only the database establishes authority time. Charge all time since
+        // sending that final query against the remaining validity, including
+        // delays before the next body poll. The earlier local cutoff is also
+        // inside the independently enforced transaction lifetime.
+        let sample_started = Instant::now();
+        let remaining = MonotonicDuration::try_from(deadline - decision_time(&mut tx).await?)
+            .map_err(|_| TaskFailure::InvalidCredential)?;
+        let observed = Instant::now();
+        if !within_deadline(started, sample_started, observed, remaining) {
             return Err(TaskFailure::InvalidCredential);
         }
         let accepted = accept();
@@ -267,6 +440,16 @@ impl Disclosure {
         let access = &self.admission.stamp.access;
         let (task_id, project, action) = match self.target {
             Target::Mcp(McpTarget::Workspace) => return Ok(()),
+            Target::Mcp(McpTarget::Error(prepared)) => {
+                let current = self
+                    .admission
+                    .resolve_error(tx, prepared.request, deadline)
+                    .await?;
+                if current.requested != prepared.requested || current.receipt != prepared.receipt {
+                    return Err(TaskFailure::NotFound);
+                }
+                return Ok(());
+            }
             Target::Mcp(McpTarget::Task {
                 task_id,
                 project_id,
@@ -301,12 +484,7 @@ impl Disclosure {
                 task_id,
                 kind,
             }) => {
-                let action = match kind {
-                    OperationKind::ClaimTask => Action::TasksClaim,
-                    OperationKind::StartTask => Action::TasksUpdate,
-                    OperationKind::PublishResult => Action::TasksResult,
-                    _ => return Err(TaskFailure::PermissionDenied),
-                };
+                let action = mutation_action(kind)?;
                 // Bind even a replay to the actor's committed operation and original project.
                 let (project_id, expires): (Uuid, OffsetDateTime) = sqlx::query_as(
                     "SELECT a.project_id, o.result_expires_at
@@ -337,42 +515,146 @@ impl Disclosure {
                 (task_id, project_id, Action::EventsRead)
             }
         };
-        sqlx::query(
-            "SELECT 1 FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 AND project_id = $3",
-        )
-        .bind(workspace)
-        .bind(task_id)
-        .bind(project)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(unavailable)?
-        .ok_or(TaskFailure::NotFound)?;
+        let expected = TaskScope {
+            task_id,
+            project_id: project,
+            action,
+        };
+        let resolved = resolve_task_scope(tx, workspace, task_id, action).await?;
+        if resolved != expected {
+            return Err(TaskFailure::NotFound);
+        }
         let at = decision_time(tx).await?;
-        apply_gate(gate_project(tx, access, workspace, project, Action::TasksRead, at).await?)?;
-        if action != Action::TasksRead {
-            apply_gate(gate_project(tx, access, workspace, project, action, at).await?)?;
+        gate_task(tx, access, workspace, resolved, at, deadline).await
+    }
+}
+
+fn within_deadline(
+    started: Instant,
+    sample_started: Instant,
+    observed: Instant,
+    remaining: MonotonicDuration,
+) -> bool {
+    observed.duration_since(started) < ACCEPT_TIMEOUT
+        && observed.duration_since(sample_started) < remaining
+}
+
+fn mutation_action(kind: OperationKind) -> Result<Action, TaskFailure> {
+    Ok(match kind {
+        OperationKind::ClaimTask => Action::TasksClaim,
+        OperationKind::StartTask => Action::TasksUpdate,
+        OperationKind::PublishResult => Action::TasksResult,
+        _ => return Err(TaskFailure::PermissionDenied),
+    })
+}
+
+async fn resolve_task_scope(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    task_id: Uuid,
+    action: Action,
+) -> Result<TaskScope, TaskFailure> {
+    let project_id = sqlx::query_scalar(
+        "SELECT project_id FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(workspace)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    Ok(TaskScope {
+        task_id,
+        project_id,
+        action,
+    })
+}
+
+/// Intersect action-specific actor authority (including its bearer ceiling)
+/// with the owner's current project access. A direct agent grant cannot keep
+/// a restricted project visible after the owner's project authorization ends.
+async fn gate_task(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    workspace: Uuid,
+    target: TaskScope,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    let allowed: Option<String> = sqlx::query_scalar(
+        "SELECT visibility FROM aw.projects
+         WHERE workspace_id = $1 AND project_id = $2 AND archived_at IS NULL",
+    )
+    .bind(workspace)
+    .bind(target.project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    if !actor.allows(Action::TasksRead) || !actor.allows(target.action) {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    match allowed.as_deref() {
+        Some("workspace") => return Ok(()),
+        Some("restricted") => (),
+        _ => return Err(TaskFailure::NotFound),
+    }
+
+    let principal = actor.owner_principal_id.unwrap_or(actor.principal_id);
+    let grants: Vec<(Value, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT permission_scope, expires_at FROM aw.project_grants
+         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3
+           AND parent_grant_id IS NULL AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > $4)",
+    )
+    .bind(workspace)
+    .bind(target.project_id)
+    .bind(principal)
+    .bind(at)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    for action in [Action::TasksRead, target.action] {
+        // Cover this action by a proved direct grant with the longest
+        // remaining term. NULL expires_at means it is valid indefinitely.
+        let expiry = grants
+            .iter()
+            .filter(|(scope, _)| access::grant_covers(&read_scopes(scope), action))
+            .map(|(_, expires)| *expires)
+            .max_by_key(|expires| (expires.is_none(), *expires))
+            .ok_or(TaskFailure::NotFound)?;
+        if let Some(expires) = expiry {
+            *deadline = (*deadline).min(expires);
         }
-        // Recheck the time boundary even if a grant expires during the final ACL reads
-        // without a revoke or epoch bump. Never infer unimplemented delegated authority.
-        let (expiry, delegated): (Option<OffsetDateTime>, bool) = sqlx::query_as(
-            "SELECT min(expires_at), count(parent_grant_id) > 0 FROM aw.project_grants
-             WHERE workspace_id = $1 AND project_id = $2 AND principal_id IN ($3, $4)
-               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $5)",
-        )
-        .bind(workspace)
-        .bind(project)
-        .bind(access.principal_id)
-        .bind(access.owner_principal_id)
-        .bind(at)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(unavailable)?;
-        if delegated {
-            return Err(TaskFailure::PermissionDenied);
-        }
-        if let Some(expiry) = expiry {
-            *deadline = (*deadline).min(expiry);
-        }
-        Ok(())
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_clock_sample_and_transaction_have_conservative_deadlines() {
+        let started = Instant::now();
+        let queried = started + MonotonicDuration::from_millis(100);
+        let remaining = MonotonicDuration::from_millis(150);
+        assert!(within_deadline(
+            started,
+            queried,
+            queried + MonotonicDuration::from_millis(149),
+            remaining
+        ));
+        assert!(!within_deadline(
+            started,
+            queried,
+            queried + remaining,
+            remaining
+        ));
+        assert!(!within_deadline(
+            started,
+            queried,
+            started + ACCEPT_TIMEOUT,
+            MonotonicDuration::from_secs(60)
+        ));
     }
 }
