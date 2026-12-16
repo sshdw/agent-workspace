@@ -99,13 +99,19 @@ def worker(account, workspace, name, scopes):
         entry = negotiated["capabilities"][feature]
         check(entry["status"] == "available" and entry["permitted"] is (feature in scopes),
               "negotiated permission mismatch: " + feature)
+    # Reuse the quota test's fixture probe, not an approved production capability.
+    quota_probe = "provider.quota.live"
     report = client.request(prefix + "/negotiate", {
-        **negotiation, "capabilities": ["lifecycle.stop", "quota.live", "events.receive"]
+        **negotiation, "capabilities": ["lifecycle.stop", quota_probe, "events.receive"]
     })["capabilities"]
-    for feature, state in [("lifecycle.stop", "unsupported"), ("quota.live", "unknown"),
-                           ("events.receive", "unsupported")]:
-        check(report[feature]["status"] == state and report[feature]["permitted"] is False,
+    for feature in ("lifecycle.stop", "events.receive"):
+        check(report[feature]["status"] == "unsupported" and report[feature]["permitted"] is False,
               "unavailable capability: " + feature)
+    quota = report[quota_probe]
+    reason = quota.get("reason")
+    check(quota["status"] == "unknown" and quota["permitted"] is False
+          and isinstance(reason, str) and "OQ-007" in reason,
+          "live quota fixture probe must remain unknown, not permitted and blocked by OQ-007")
     session = client.request(prefix + f"/agents/{agent}/sessions",
                              {"negotiation": negotiation}, status=201)
     check(session["agent_id"] == agent and session["lifecycle"] == "active" and

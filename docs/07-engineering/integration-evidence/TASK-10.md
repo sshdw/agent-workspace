@@ -37,6 +37,11 @@ Both launcher modes passed 2 CLI and 2 Hub tests locally. A zero exit validates
 the checked invariants, **not** unavailable features. Ordinary workspace tests skip
 the database scenario; existing Product CI does not run this launcher.
 
+Negotiation returned `unsupported` and not permitted for `lifecycle.stop` and
+`events.receive`. For the existing test probe `provider.quota.live`, it returned
+`unknown`, not permitted, with OQ-007 in the reason. This is a fixture observation,
+not an approved production capability or proof of provider quota access.
+
 | Surface | Observed on this build |
 | --- | --- |
 | REST | Owner bootstrap, invitation acceptance, agent registration, two distinct sessions and scoped negotiation succeeded. Restricted task returned 404 before a read grant. Read-only claim returned 403 without changing state. Inbox GET returned 404. |
