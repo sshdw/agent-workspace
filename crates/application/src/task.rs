@@ -217,6 +217,29 @@ pub struct CreateTask {
     pub unsupported: bool,
 }
 
+/// Collection reads share the same read fence, not the ready-work eligibility filter.
+pub enum TaskCollection {
+    Tasks {
+        project_id: Option<[u8; 16]>,
+        status: Option<String>,
+        agent_id: Option<[u8; 16]>,
+        oldest: bool,
+    },
+    Reviews {
+        task_id: [u8; 16],
+    },
+}
+
+pub struct ListTaskPage {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub target: TaskCollection,
+    pub limit: i64,
+    pub cursor: Option<String>,
+    pub cursor_key: [u8; 32],
+    pub incarnation: [u8; 16],
+}
+
 pub struct ReadTask {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -437,6 +460,9 @@ pub struct EventPoll {
 }
 
 pub trait TaskStore: Clone + Send + Sync + 'static {
+    /// A collection can only be handed off through its accompanying read fence.
+    type PageDisclosure: Send;
+
     fn negotiate(
         &self,
         command: Negotiate,
@@ -446,6 +472,11 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
         &self,
         command: CreateTask,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn list_task_page(
+        &self,
+        command: ListTaskPage,
+    ) -> impl Future<Output = Result<(String, Self::PageDisclosure), TaskFailure>> + Send;
 
     fn get_task(
         &self,

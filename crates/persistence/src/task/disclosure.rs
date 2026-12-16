@@ -7,6 +7,7 @@ use std::{
 };
 
 use aw_application::access;
+use sha2::Digest;
 
 use super::{
     Access, Action, CredentialDigest, EventPoll, OffsetDateTime, OperationKind, PgPool, Postgres,
@@ -117,6 +118,10 @@ pub struct BoundMcpError {
 }
 
 enum Target {
+    Page {
+        query: Box<super::pages::Page>,
+        projection: [u8; 32],
+    },
     Mcp(McpTarget),
     Events {
         task_id: Uuid,
@@ -154,6 +159,37 @@ pub struct PreparedEvents {
 }
 
 impl TaskAdapter {
+    /// Both REST collections use the same admission and transport fence as
+    /// other finite disclosures. Retain only the query, digest and stamp.
+    pub(super) async fn prepare_task_page(
+        &self,
+        command: aw_application::task::ListTaskPage,
+    ) -> Result<(String, Disclosure), TaskFailure> {
+        let workspace = uuid_of(command.workspace_id);
+        let digest = proof_digest(&command.proof)?;
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let (stamp, mut deadline) =
+            authority(&mut tx, workspace, command.proof.class, &digest).await?;
+        let query =
+            super::pages::Page::new(command, &stamp.access, stamp.epoch, stamp.history, &digest)?;
+        let body = query.project(&mut tx, &stamp.access, &mut deadline).await?;
+        if deadline <= decision_time(&mut tx).await? {
+            return Err(TaskFailure::InvalidCredential);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        let target = Target::Page {
+            query: Box::new(query),
+            projection: super::Sha256::digest(body.as_bytes()).into(),
+        };
+        let admission = Admission {
+            pool: self.pool.clone(),
+            workspace,
+            digest: Arc::new(digest),
+            stamp,
+        };
+        Ok((body, Disclosure { admission, target }))
+    }
+
     /// Capture identity and visibility *before* negotiation, SDK dispatch or serialization.
     pub async fn admit_mcp(
         &self,
@@ -575,6 +611,18 @@ impl Disclosure {
         let workspace = self.admission.workspace;
         let access = &self.admission.stamp.access;
         let (task_id, project, action) = match self.target {
+            Target::Page {
+                ref query,
+                projection,
+            } => {
+                // Recompute the authorized page (including links and the seek
+                // boundary) under this poll's fence, not just its project IDs.
+                let current = query.project(tx, access, deadline).await?;
+                if !super::same_bytes(&projection, &super::Sha256::digest(current.as_bytes())) {
+                    return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
+                }
+                return Ok(());
+            }
             Target::Mcp(McpTarget::Workspace) => return Ok(()),
             Target::Mcp(McpTarget::Error(prepared)) => {
                 let current = self
@@ -719,16 +767,37 @@ async fn gate_task(
     at: OffsetDateTime,
     deadline: &mut OffsetDateTime,
 ) -> Result<(), TaskFailure> {
+    gate_project(
+        tx,
+        actor,
+        workspace,
+        target.project_id,
+        target.action,
+        at,
+        deadline,
+    )
+    .await
+}
+
+pub(super) async fn gate_project(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    workspace: Uuid,
+    project: Uuid,
+    action: Action,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<(), TaskFailure> {
     let allowed: Option<String> = sqlx::query_scalar(
         "SELECT visibility FROM aw.projects
          WHERE workspace_id = $1 AND project_id = $2 AND archived_at IS NULL",
     )
     .bind(workspace)
-    .bind(target.project_id)
+    .bind(project)
     .fetch_optional(&mut **tx)
     .await
     .map_err(unavailable)?;
-    if !actor.allows(Action::TasksRead) || !actor.allows(target.action) {
+    if !actor.allows(Action::TasksRead) || !actor.allows(action) {
         return Err(TaskFailure::PermissionDenied);
     }
     match allowed.as_deref() {
@@ -745,13 +814,13 @@ async fn gate_task(
            AND (expires_at IS NULL OR expires_at > $4)",
     )
     .bind(workspace)
-    .bind(target.project_id)
+    .bind(project)
     .bind(principal)
     .bind(at)
     .fetch_all(&mut **tx)
     .await
     .map_err(unavailable)?;
-    for action in [Action::TasksRead, target.action] {
+    for action in [Action::TasksRead, action] {
         // Cover this action by a proved direct grant with the longest
         // remaining term. NULL expires_at means it is valid indefinitely.
         let expiry = grants

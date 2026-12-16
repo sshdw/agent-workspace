@@ -1,6 +1,5 @@
 mod artifact;
 mod config;
-#[cfg(all(feature = "mcp-http-test", debug_assertions))]
 pub mod disclosure;
 mod git;
 mod health;

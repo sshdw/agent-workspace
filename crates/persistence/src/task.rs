@@ -1,6 +1,7 @@
 //! Task, lease and result adapter. Global session authority precedes the workspace clock.
 
 pub mod disclosure;
+mod pages;
 
 use aw_application::{
     access::{self, Decision},
@@ -1306,6 +1307,15 @@ pub(crate) async fn begin(
 }
 
 impl TaskStore for TaskAdapter {
+    type PageDisclosure = disclosure::Disclosure;
+
+    async fn list_task_page(
+        &self,
+        command: aw_application::task::ListTaskPage,
+    ) -> Result<(String, Self::PageDisclosure), TaskFailure> {
+        self.prepare_task_page(command).await
+    }
+
     async fn negotiate(
         &self,
         command: Negotiate,

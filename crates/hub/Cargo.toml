@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 # A disposable localhost fixture only. Production activation is separately gated.
-mcp-http-test = ["dep:http-body", "dep:rmcp"]
+mcp-http-test = ["dep:rmcp"]
 
 [dependencies]
 aw-application.workspace = true
@@ -20,7 +20,7 @@ aw-persistence.workspace = true
 axum.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
-http-body = { workspace = true, optional = true }
+http-body.workspace = true
 rmcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -30,7 +30,6 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-http-body.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
