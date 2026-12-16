@@ -33,6 +33,29 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test the workspace
         run: cargo test --workspace --locked
+      - name: Set up Node 24.16.0 for Human UI
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.16.0
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install Human UI dependencies
+        if: runner.os == 'Linux'
+        working-directory: apps/web
+        run: npm ci --engine-strict
+      - name: Typecheck Human UI
+        if: runner.os == 'Linux'
+        working-directory: apps/web
+        run: npm run typecheck
+      - name: Test Human UI
+        if: runner.os == 'Linux'
+        working-directory: apps/web
+        run: npm test
+      - name: Build Human UI
+        if: runner.os == 'Linux'
+        working-directory: apps/web
+        run: npm run build
 
   postgres-foundation:
     name: PostgreSQL foundation
