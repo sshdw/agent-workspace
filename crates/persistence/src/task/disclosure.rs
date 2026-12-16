@@ -33,6 +33,7 @@ pub enum McpTarget {
         operation_id: Uuid,
         task_id: Uuid,
         project_id: Uuid,
+        kind: OperationKind,
     },
     Mutation {
         operation_id: Uuid,
@@ -40,6 +41,13 @@ pub enum McpTarget {
         kind: OperationKind,
     },
     Error(BoundMcpError),
+}
+
+/// A checked disposition before MCP serializes either output. Handoff must
+/// still reauthorize it; a prepared live result is never converted there.
+pub enum McpReceiptLookup {
+    Live(McpTarget),
+    Expired(McpTarget),
 }
 
 /// Inputs identify operations to look up; they are never proof of a target.
@@ -73,6 +81,32 @@ struct TaskScope {
 struct ReceiptScope {
     task: TaskScope,
     operation_kind: OperationKind,
+}
+
+struct StoredTaskReceipt {
+    task_id: Uuid,
+    project_id: Uuid,
+    operation_kind: OperationKind,
+    expires: OffsetDateTime,
+    compacted: bool,
+    rejection_code: Option<String>,
+}
+
+impl StoredTaskReceipt {
+    fn expired(&self, at: OffsetDateTime) -> bool {
+        self.compacted || self.expires <= at
+    }
+
+    fn scope(&self, action: Action) -> ReceiptScope {
+        ReceiptScope {
+            task: TaskScope {
+                task_id: self.task_id,
+                project_id: self.project_id,
+                action,
+            },
+            operation_kind: self.operation_kind,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -199,8 +233,78 @@ impl Admission {
     /// An unresolved resource is concealed by the adapter, not downgraded to
     /// an unscoped copy of the original code.
     pub async fn bind_mcp_error(&self, request: McpErrorScope) -> Result<McpTarget, TaskFailure> {
+        let (mut tx, mut deadline) = self.begin_mcp_binding().await?;
+        let binding = self.resolve_error(&mut tx, request, &mut deadline).await?;
+        if deadline <= decision_time(&mut tx).await? {
+            return Err(TaskFailure::InvalidCredential);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(McpTarget::Error(binding))
+    }
+
+    /// Resolve the receipt behind an apparent success before projecting it.
+    /// The shared REST handler may still have the body of an overdue receipt.
+    pub async fn bind_mcp_lookup(
+        &self,
+        operation_id: Uuid,
+        task_id: Uuid,
+        project_id: Uuid,
+        operation_kind: &str,
+    ) -> Result<McpReceiptLookup, TaskFailure> {
+        let (mut tx, mut deadline) = self.begin_mcp_binding().await?;
+        let access = &self.stamp.access;
+        if !access.allows(Action::OperationsRead) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        let stored = self.stored_task_receipt(&mut tx, operation_id).await?;
+        if stored.task_id != task_id
+            || stored.project_id != project_id
+            || stored.operation_kind.as_str() != operation_kind
+        {
+            return Err(TaskFailure::NotFound);
+        }
+        let receipt = stored.scope(Action::TasksRead);
+        let at = decision_time(&mut tx).await?;
+        gate_task(
+            &mut tx,
+            access,
+            self.workspace,
+            receipt.task,
+            at,
+            &mut deadline,
+        )
+        .await?;
+
+        let observed = decision_time(&mut tx).await?;
+        if deadline <= observed {
+            return Err(TaskFailure::InvalidCredential);
+        }
+        let output = if stored.expired(observed) {
+            McpReceiptLookup::Expired(McpTarget::Error(BoundMcpError {
+                request: McpErrorScope::ReceiptExpired {
+                    operation_id,
+                    mutation: None,
+                },
+                requested: None,
+                receipt,
+            }))
+        } else {
+            McpReceiptLookup::Live(McpTarget::Receipt {
+                operation_id,
+                task_id,
+                project_id,
+                kind: stored.operation_kind,
+            })
+        };
+        tx.commit().await.map_err(unavailable)?;
+        Ok(output)
+    }
+
+    async fn begin_mcp_binding(
+        &self,
+    ) -> Result<(Transaction<'_, Postgres>, OffsetDateTime), TaskFailure> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let (current, mut deadline) = authority(
+        let (current, deadline) = authority(
             &mut tx,
             self.workspace,
             self.stamp.access.class,
@@ -210,12 +314,7 @@ impl Admission {
         if current != self.stamp {
             return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
         }
-        let binding = self.resolve_error(&mut tx, request, &mut deadline).await?;
-        if deadline <= decision_time(&mut tx).await? {
-            return Err(TaskFailure::InvalidCredential);
-        }
-        tx.commit().await.map_err(unavailable)?;
-        Ok(McpTarget::Error(binding))
+        Ok((tx, deadline))
     }
 
     async fn resolve_error(
@@ -255,6 +354,46 @@ impl Admission {
             None
         };
 
+        let stored = self.stored_task_receipt(tx, operation_id).await?;
+        match request {
+            McpErrorScope::StoredRejection { rejection, .. } => {
+                // First delivery and replay both disclose stored outcome
+                // state, not merely a visible task. Re-prove the exact key,
+                // kind, target and rejection, and bound acceptance by expiry.
+                if mutation != Some((stored.task_id, stored.operation_kind))
+                    || stored.expired(at)
+                    || stored.rejection_code.as_deref() != Some(rejection.code())
+                {
+                    return Err(TaskFailure::NotFound);
+                }
+                *deadline = (*deadline).min(stored.expires);
+            }
+            McpErrorScope::ReceiptExpired { .. } if !stored.expired(at) => {
+                return Err(TaskFailure::NotFound);
+            }
+            // Mismatch reveals a currently authorized retained descriptor,
+            // not outcome bytes. Compaction must not erase that distinction.
+            _ => {}
+        }
+        let action = if mutation.is_some() {
+            mutation_action(stored.operation_kind)?
+        } else {
+            Action::TasksRead
+        };
+        let receipt = stored.scope(action);
+        gate_task(tx, access, workspace, receipt.task, at, deadline).await?;
+        Ok(BoundMcpError {
+            request,
+            requested,
+            receipt,
+        })
+    }
+
+    async fn stored_task_receipt(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        operation_id: Uuid,
+    ) -> Result<StoredTaskReceipt, TaskFailure> {
         let (task_id, project_id, kind, expires, compacted, rejection_code): (
             Uuid,
             Uuid,
@@ -272,8 +411,8 @@ impl Admission {
              WHERE o.workspace_id = $1 AND o.actor_principal_id = $2
                AND o.operation_id = $3 AND o.target_type = 'task'",
         )
-        .bind(workspace)
-        .bind(access.principal_id)
+        .bind(self.workspace)
+        .bind(self.stamp.access.principal_id)
         .bind(operation_id)
         .fetch_optional(&mut **tx)
         .await
@@ -288,46 +427,13 @@ impl Admission {
         .into_iter()
         .find(|candidate| candidate.as_str() == kind)
         .ok_or(TaskFailure::NotFound)?;
-        match request {
-            McpErrorScope::StoredRejection { rejection, .. } => {
-                // First delivery and replay both disclose stored outcome
-                // state, not merely a visible task. Re-prove the exact key,
-                // kind, target and rejection, and bound acceptance by expiry.
-                if mutation != Some((task_id, operation_kind))
-                    || compacted
-                    || expires <= at
-                    || rejection_code.as_deref() != Some(rejection.code())
-                {
-                    return Err(TaskFailure::NotFound);
-                }
-                *deadline = (*deadline).min(expires);
-            }
-            McpErrorScope::ReceiptExpired { .. } if !compacted && expires > at => {
-                return Err(TaskFailure::NotFound);
-            }
-            // Mismatch reveals a currently authorized retained descriptor,
-            // not outcome bytes. Compaction must not erase that distinction.
-            _ => {}
-        }
-        let action = if mutation.is_some() {
-            mutation_action(operation_kind)?
-        } else {
-            Action::TasksRead
-        };
-        let task = TaskScope {
+        Ok(StoredTaskReceipt {
             task_id,
             project_id,
-            action,
-        };
-        gate_task(tx, access, workspace, task, at, deadline).await?;
-        let receipt = ReceiptScope {
-            task,
             operation_kind,
-        };
-        Ok(BoundMcpError {
-            request,
-            requested,
-            receipt,
+            expires,
+            compacted,
+            rejection_code,
         })
     }
 
@@ -488,6 +594,7 @@ impl Disclosure {
                 operation_id,
                 task_id,
                 project_id,
+                kind,
             }) => {
                 if !access.allows(Action::OperationsRead) {
                     return Err(TaskFailure::PermissionDenied);
@@ -495,13 +602,14 @@ impl Disclosure {
                 let expires: OffsetDateTime = sqlx::query_scalar(
                     "SELECT result_expires_at FROM aw.operations
                      WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3
-                       AND target_type = 'task' AND target_id = $4
+                       AND target_type = 'task' AND target_id = $4 AND operation_kind = $5
                        AND response_body IS NOT NULL AND compacted_at IS NULL",
                 )
                 .bind(workspace)
                 .bind(access.principal_id)
                 .bind(operation_id)
                 .bind(task_id)
+                .bind(kind.as_str())
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(unavailable)?

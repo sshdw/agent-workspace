@@ -21,7 +21,7 @@ use aw_application::{
     operation::OperationKind,
     task::{Negotiate, Proof, ProofClass, TaskConflict, TaskFailure, TaskStore},
 };
-use aw_persistence::task::disclosure::{Admission, McpErrorScope, McpTarget};
+use aw_persistence::task::disclosure::{Admission, McpErrorScope, McpReceiptLookup, McpTarget};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -750,51 +750,54 @@ impl ServerHandler for Mcp {
                 }
             }
         }
-        let target = if succeeded {
-            binding.operation.target(&args, &body)?
-        } else {
-            None
-        };
-        let (payload, target, succeeded) = if let Some(target) = target {
-            if matches!(binding.operation, Operation::ReadReceipt) {
-                // operations.read plus task visibility does not prove access
-                // to the rejected operation's underlying outcome code.
-                body.as_object_mut()
-                    .ok_or_else(|| bad_result(()))?
-                    .remove("outcome_code");
-            }
-            (json!({"data": body}), target, true)
-        } else if succeeded {
-            // A receipt with no resolvable task projection is indistinguishable
-            // from a missing or hidden receipt before SDK serialization.
-            (
-                tool_error_payload("not_found", &admitted.request_id),
-                McpTarget::Workspace,
-                false,
-            )
-        } else {
-            let code = body
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad_result(()))?;
-            let (code, target) = if public_error || code == "not_found" {
-                (code, McpTarget::Workspace)
-            } else if let Some(scope) = binding.operation.error_scope(&args, code)? {
-                match admitted.disclosure_admission.bind_mcp_error(scope).await {
-                    Ok(target) => (code, target),
-                    Err(_) => ("not_found", McpTarget::Workspace),
+        let (payload, target, succeeded) =
+            if succeeded && matches!(binding.operation, Operation::ReadReceipt) {
+                match bind_receipt_lookup(&admitted.disclosure_admission, &args, &body).await {
+                    Some(McpReceiptLookup::Live(target)) => {
+                        // operations.read plus task visibility does not prove
+                        // access to the underlying rejection code.
+                        body.as_object_mut()
+                            .ok_or_else(|| bad_result(()))?
+                            .remove("outcome_code");
+                        (json!({"data": body}), target, true)
+                    }
+                    Some(McpReceiptLookup::Expired(target)) => (
+                        tool_error_payload("idempotency_expired", &admitted.request_id),
+                        target,
+                        false,
+                    ),
+                    None => (
+                        tool_error_payload("not_found", &admitted.request_id),
+                        McpTarget::Workspace,
+                        false,
+                    ),
                 }
+            } else if succeeded {
+                let target = binding.operation.target(&args, &body)?;
+                (json!({"data": body}), target, true)
             } else {
-                // Unknown or cross-resource error metadata has no supported
-                // proof. Conceal it exactly like a missing target.
-                ("not_found", McpTarget::Workspace)
+                let code = body
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad_result(()))?;
+                let (code, target) = if public_error || code == "not_found" {
+                    (code, McpTarget::Workspace)
+                } else if let Some(scope) = binding.operation.error_scope(&args, code)? {
+                    match admitted.disclosure_admission.bind_mcp_error(scope).await {
+                        Ok(target) => (code, target),
+                        Err(_) => ("not_found", McpTarget::Workspace),
+                    }
+                } else {
+                    // Unknown or cross-resource error metadata has no supported
+                    // proof. Conceal it exactly like a missing target.
+                    ("not_found", McpTarget::Workspace)
+                };
+                (
+                    tool_error_payload(code, &admitted.request_id),
+                    target,
+                    false,
+                )
             };
-            (
-                tool_error_payload(code, &admitted.request_id),
-                target,
-                false,
-            )
-        };
         admitted.target.set(target).map_err(bad_result)?;
         let output = binding
             .tool
@@ -817,6 +820,25 @@ impl ServerHandler for Mcp {
         }
         Ok(result.into())
     }
+}
+
+async fn bind_receipt_lookup(
+    admission: &Admission,
+    args: &Value,
+    body: &Value,
+) -> Option<McpReceiptLookup> {
+    let target = &body["target"];
+    if target["kind"] != "task" {
+        return None;
+    }
+    let operation_id = argument_id(args, "operation_id").ok()?;
+    let task_id = argument_id(target, "id").ok()?;
+    let project_id = argument_id(target, "project_id").ok()?;
+    let kind = body["operation_type"].as_str()?;
+    admission
+        .bind_mcp_lookup(operation_id, task_id, project_id, kind)
+        .await
+        .ok()
 }
 
 fn tool_error_payload(code: &str, request_id: &str) -> Value {
@@ -931,25 +953,11 @@ impl Operation {
         Ok(Some(request))
     }
 
-    fn target(self, args: &Value, body: &Value) -> Result<Option<McpTarget>, ErrorData> {
-        Ok(Some(match self {
+    fn target(self, args: &Value, body: &Value) -> Result<McpTarget, ErrorData> {
+        Ok(match self {
             Self::Negotiate => McpTarget::Workspace,
-            Self::ReadReceipt => {
-                let target = &body["target"];
-                let (Ok(task_id), Ok(project_id)) =
-                    (argument_id(target, "id"), argument_id(target, "project_id"))
-                else {
-                    return Ok(None);
-                };
-                if target["kind"] != "task" {
-                    return Ok(None);
-                }
-                McpTarget::Receipt {
-                    operation_id: argument_id(args, "operation_id")?,
-                    task_id,
-                    project_id,
-                }
-            }
+            // Lookup output must choose its disposition under current receipt proof.
+            Self::ReadReceipt => return Err(bad_result(())),
             Self::GetTask => McpTarget::Task {
                 task_id: argument_id(args, "task_id")?,
                 project_id: argument_id(body, "project_id").map_err(bad_result)?,
@@ -959,7 +967,7 @@ impl Operation {
                 task_id: argument_id(args, "task_id")?,
                 kind: self.mutation_kind().ok_or_else(|| bad_result(()))?,
             },
-        }))
+        })
     }
 
     async fn dispatch(

@@ -24,7 +24,7 @@ use aw_persistence::{
     identity::IdentityAdapter,
     task::{
         TaskAdapter,
-        disclosure::{Disclosure, McpErrorScope, McpTarget},
+        disclosure::{Disclosure, McpErrorScope, McpReceiptLookup, McpTarget},
     },
 };
 use axum::body::{Body, Bytes, HttpBody};
@@ -821,7 +821,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         .header("X-AW-CSRF", &csrf)
         .json(&json!({
             "principal_id": agent_id,
-            "authority": { "scopes": ["workspace.read", "tasks.read", "tasks.claim"] },
+            "authority": { "scopes": ["workspace.read", "tasks.read", "tasks.claim", "operations.read"] },
             "expires_at": expires
         }))
         .send()
@@ -1200,6 +1200,23 @@ impl Transport<'_> {
         let mut live = response();
         assert_eq!(next(&mut live).await.unwrap().unwrap(), bytes);
         let pending = response();
+        let lookup = || {
+            admission.bind_mcp_lookup(
+                operation,
+                self.task,
+                self.project,
+                OperationKind::ClaimTask.as_str(),
+            )
+        };
+        let McpReceiptLookup::Live(receipt) = lookup().await.unwrap() else {
+            panic!("unexpired lookup must prepare a live receipt");
+        };
+        let lookup_body = disclosure::json(
+            admission.clone().for_mcp(receipt),
+            Bytes::from_static(br#"{"data":{"status":"rejected"}}"#),
+        )
+        .unwrap()
+        .into_body();
         // Expire only the stored outcome between preparation and transport.
         // No compaction, permission change, credential revoke or epoch shift.
         let updated = sqlx::query(
@@ -1215,6 +1232,12 @@ impl Transport<'_> {
         .unwrap();
         assert_eq!(updated.rows_affected(), 1);
         rejected(pending).await;
+        // A prepared success is discarded, not converted after serialization.
+        rejected(lookup_body).await;
+        assert!(matches!(
+            lookup().await.unwrap(),
+            McpReceiptLookup::Expired(_)
+        ));
         assert!(matches!(
             admission.bind_mcp_error(scope).await,
             Err(TaskFailure::NotFound)

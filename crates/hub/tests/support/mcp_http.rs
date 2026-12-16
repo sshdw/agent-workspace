@@ -778,9 +778,9 @@ async fn protected_error_scopes(fixture: &Fixture<'_>, original: &Value) {
 
     let changed_rows = sqlx::query(
         "UPDATE aw.operations SET completed_at = clock_timestamp() - interval '2 minutes',
-           result_expires_at = clock_timestamp() - interval '1 minute',
-           compacted_at = clock_timestamp(), response_status = NULL, response_body = NULL
-         WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3",
+           result_expires_at = clock_timestamp() - interval '1 minute'
+         WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3
+           AND compacted_at IS NULL AND response_body IS NOT NULL",
     )
     .bind(workspace)
     .bind(Uuid::parse_str(fixture.agent).unwrap())
@@ -791,6 +791,31 @@ async fn protected_error_scopes(fixture: &Fixture<'_>, original: &Value) {
     .rows_affected();
     assert_eq!(changed_rows, 1);
     let read = json!({"workspace_id": fixture.workspace, "operation_id": operation});
+    // The shared REST lookup may still find the overdue retained body. The
+    // fixture selects the authorized expiry disposition before serializing.
+    assert_eq!(
+        reported_error(fixture, 34, "aw.operations.get", &read).await,
+        "idempotency_expired"
+    );
+    set_hidden(true).await.unwrap();
+    assert_eq!(
+        reported_error(fixture, 35, "aw.operations.get", &read).await,
+        "not_found"
+    );
+    set_hidden(false).await.unwrap();
+
+    let compacted = sqlx::query(
+        "UPDATE aw.operations SET
+           compacted_at = clock_timestamp(), response_status = NULL, response_body = NULL
+         WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3",
+    )
+    .bind(workspace)
+    .bind(Uuid::parse_str(fixture.agent).unwrap())
+    .bind(operation)
+    .execute(fixture.admin)
+    .await
+    .unwrap();
+    assert_eq!(compacted.rows_affected(), 1);
     assert_eq!(
         reported_error(fixture, 24, "aw.operations.get", &read).await,
         "idempotency_expired"
@@ -850,25 +875,61 @@ async fn receipt_projection(fixture: &Fixture<'_>, rejected_key: &Value, task_id
     assert_eq!(rest["outcome_code"], "revision_conflict");
 
     let non_task = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO aw.operations
-            (workspace_id, actor_principal_id, operation_id, operation_kind, request_fingerprint,
-             target_type, target_id, outcome, response_status, response_body,
-             completed_at, result_expires_at)
-         VALUES ($1, $2, $3, 'createKnowledge', $4, 'knowledge', $5, 'succeeded', 201, $6,
-                 clock_timestamp(), clock_timestamp() + interval '1 minute')",
+    let unsupported_task = Uuid::new_v4();
+    let workspace = Uuid::parse_str(fixture.workspace).unwrap();
+    let actor = Uuid::parse_str(fixture.agent).unwrap();
+    for (operation, kind, target_type, target) in [
+        (non_task, "createKnowledge", "knowledge", Uuid::new_v4()),
+        (
+            unsupported_task,
+            "createTask",
+            "task",
+            Uuid::parse_str(task_id).unwrap(),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.operations
+                (workspace_id, actor_principal_id, operation_id, operation_kind, request_fingerprint,
+                 target_type, target_id, outcome, response_status, response_body,
+                 completed_at, result_expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'succeeded', 201, $8,
+                     clock_timestamp(), clock_timestamp() + interval '1 minute')",
+        )
+        .bind(workspace)
+        .bind(actor)
+        .bind(operation)
+        .bind(kind)
+        .bind([0_u8; 32].as_slice())
+        .bind(target_type)
+        .bind(target)
+        .bind(json!({}))
+        .execute(fixture.admin)
+        .await
+        .unwrap();
+    }
+
+    for (id, operation) in [(32, Uuid::new_v4()), (33, non_task), (36, unsupported_task)] {
+        let read = json!({"workspace_id": fixture.workspace, "operation_id": operation});
+        assert_eq!(
+            reported_error(fixture, id, "aw.operations.get", &read).await,
+            "not_found"
+        );
+    }
+    let compacted = sqlx::query(
+        "UPDATE aw.operations SET completed_at = clock_timestamp() - interval '2 minutes',
+           result_expires_at = clock_timestamp() - interval '1 minute',
+           compacted_at = clock_timestamp(), response_status = NULL, response_body = NULL
+         WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id IN ($3, $4)",
     )
-    .bind(Uuid::parse_str(fixture.workspace).unwrap())
-    .bind(Uuid::parse_str(fixture.agent).unwrap())
+    .bind(workspace)
+    .bind(actor)
     .bind(non_task)
-    .bind([0_u8; 32].as_slice())
-    .bind(Uuid::new_v4())
-    .bind(json!({}))
+    .bind(unsupported_task)
     .execute(fixture.admin)
     .await
     .unwrap();
-
-    for (id, operation) in [(32, Uuid::new_v4()), (33, non_task)] {
+    assert_eq!(compacted.rows_affected(), 2);
+    for (id, operation) in [(37, non_task), (38, unsupported_task)] {
         let read = json!({"workspace_id": fixture.workspace, "operation_id": operation});
         assert_eq!(
             reported_error(fixture, id, "aw.operations.get", &read).await,
