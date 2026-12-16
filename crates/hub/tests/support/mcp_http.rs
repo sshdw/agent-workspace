@@ -795,6 +795,13 @@ async fn protected_error_scopes(fixture: &Fixture<'_>, original: &Value) {
         "idempotency_expired"
     );
 
+    // A retained tombstone still binds the key to its original descriptor.
+    // An authorized mismatch has the same outcome before and after compaction.
+    assert_eq!(
+        reported_error(fixture, 29, "aw.tasks.claim", &changed).await,
+        "idempotency_conflict"
+    );
+
     set_hidden(true).await.unwrap();
     assert_eq!(
         reported_error(fixture, 26, "aw.operations.get", &read).await,

@@ -270,11 +270,11 @@ impl Admission {
             .into_iter()
             .find(|candidate| candidate.as_str() == kind)
             .ok_or(TaskFailure::NotFound)?;
-            if expired != (compacted || expires <= at) {
+            // A mismatch reveals the retained descriptor, not an outcome
+            // whose bytes expire. Only the matching-expired error depends on
+            // whether the outcome has already expired or been compacted.
+            if expired && !compacted && expires > at {
                 return Err(TaskFailure::NotFound);
-            }
-            if !expired {
-                *deadline = (*deadline).min(expires);
             }
             let action = if mutation.is_some() {
                 mutation_action(operation_kind)?
