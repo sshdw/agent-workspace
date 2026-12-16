@@ -19,7 +19,7 @@ use std::{
 use aw_application::{
     identity::IdentityError,
     operation::OperationKind,
-    task::{Negotiate, Proof, ProofClass, TaskFailure, TaskStore},
+    task::{Negotiate, Proof, ProofClass, TaskConflict, TaskFailure, TaskStore},
 };
 use aw_persistence::task::disclosure::{Admission, McpErrorScope, McpTarget};
 use axum::{
@@ -750,10 +750,28 @@ impl ServerHandler for Mcp {
                 }
             }
         }
-        let payload = if succeeded {
-            let target = binding.operation.target(&args, &body)?;
-            admitted.target.set(target).map_err(bad_result)?;
-            json!({"data": body})
+        let target = if succeeded {
+            binding.operation.target(&args, &body)?
+        } else {
+            None
+        };
+        let (payload, target, succeeded) = if let Some(target) = target {
+            if matches!(binding.operation, Operation::ReadReceipt) {
+                // operations.read plus task visibility does not prove access
+                // to the rejected operation's underlying outcome code.
+                body.as_object_mut()
+                    .ok_or_else(|| bad_result(()))?
+                    .remove("outcome_code");
+            }
+            (json!({"data": body}), target, true)
+        } else if succeeded {
+            // A receipt with no resolvable task projection is indistinguishable
+            // from a missing or hidden receipt before SDK serialization.
+            (
+                tool_error_payload("not_found", &admitted.request_id),
+                McpTarget::Workspace,
+                false,
+            )
         } else {
             let code = body
                 .pointer("/error/code")
@@ -771,9 +789,13 @@ impl ServerHandler for Mcp {
                 // proof. Conceal it exactly like a missing target.
                 ("not_found", McpTarget::Workspace)
             };
-            admitted.target.set(target).map_err(bad_result)?;
-            tool_error_payload(code, &admitted.request_id)
+            (
+                tool_error_payload(code, &admitted.request_id),
+                target,
+                false,
+            )
         };
+        admitted.target.set(target).map_err(bad_result)?;
         let output = binding
             .tool
             .output_schema
@@ -863,55 +885,71 @@ impl Operation {
 
     fn error_scope(self, args: &Value, code: &str) -> Result<Option<McpErrorScope>, ErrorData> {
         let mutation_kind = self.mutation_kind();
-        if matches!(code, "idempotency_conflict" | "idempotency_expired") {
-            let expired = code == "idempotency_expired";
-            let (operation_id, mutation) = if matches!(self, Self::ReadReceipt) && expired {
-                (argument_id(args, "operation_id")?, None)
-            } else if let Some(kind) = mutation_kind {
-                (
-                    argument_id(args, "idempotency_key")?,
-                    Some((argument_id(args, "task_id")?, kind)),
-                )
-            } else {
-                return Ok(None);
-            };
-            return Ok(Some(McpErrorScope::Receipt {
+        if matches!(self, Self::ReadReceipt) && code == "idempotency_expired" {
+            return Ok(Some(McpErrorScope::ReceiptExpired {
+                operation_id: argument_id(args, "operation_id")?,
+                mutation: None,
+            }));
+        }
+        let Some(kind) = mutation_kind else {
+            return Ok(None);
+        };
+        let task_id = argument_id(args, "task_id")?;
+        let operation_id = argument_id(args, "idempotency_key")?;
+        let request = match code {
+            "idempotency_conflict" => McpErrorScope::ReceiptMismatch {
                 operation_id,
-                mutation,
-                expired,
-            }));
-        }
-        // These codes describe the one requested task. Quota, recovery,
-        // resource and other codes may imply additional, unproved scope.
-        if let Some(kind) = mutation_kind
-            && matches!(
-                code,
-                "revision_conflict"
-                    | "context_stale"
-                    | "claim_conflict"
-                    | "stale_fence"
-                    | "scheduling_held"
-                    | "dependency_incomplete"
-                    | "invalid_transition"
-                    | "review_required"
-            )
-        {
-            return Ok(Some(McpErrorScope::Task {
-                task_id: argument_id(args, "task_id")?,
+                task_id,
                 kind,
-            }));
-        }
-        Ok(None)
+            },
+            "idempotency_expired" => McpErrorScope::ReceiptExpired {
+                operation_id,
+                mutation: Some((task_id, kind)),
+            },
+            code => {
+                // The fixture mutation handlers persist these task-state
+                // rejections. Neither transient errors nor codes with extra
+                // resource scope are eligible for this receipt projection.
+                let rejection = match code {
+                    "revision_conflict" => TaskConflict::Revision,
+                    "context_stale" => TaskConflict::ContextStale,
+                    "claim_conflict" => TaskConflict::Claim,
+                    "stale_fence" => TaskConflict::StaleFence,
+                    "scheduling_held" => TaskConflict::SchedulingHeld,
+                    "dependency_incomplete" => TaskConflict::DependencyIncomplete,
+                    "invalid_transition" => TaskConflict::InvalidTransition,
+                    _ => return Ok(None),
+                };
+                McpErrorScope::StoredRejection {
+                    operation_id,
+                    task_id,
+                    kind,
+                    rejection,
+                }
+            }
+        };
+        Ok(Some(request))
     }
 
-    fn target(self, args: &Value, body: &Value) -> Result<McpTarget, ErrorData> {
-        Ok(match self {
+    fn target(self, args: &Value, body: &Value) -> Result<Option<McpTarget>, ErrorData> {
+        Ok(Some(match self {
             Self::Negotiate => McpTarget::Workspace,
-            Self::ReadReceipt => McpTarget::Receipt {
-                operation_id: argument_id(args, "operation_id")?,
-                task_id: argument_id(&body["target"], "id").map_err(bad_result)?,
-                project_id: argument_id(&body["target"], "project_id").map_err(bad_result)?,
-            },
+            Self::ReadReceipt => {
+                let target = &body["target"];
+                let (Ok(task_id), Ok(project_id)) =
+                    (argument_id(target, "id"), argument_id(target, "project_id"))
+                else {
+                    return Ok(None);
+                };
+                if target["kind"] != "task" {
+                    return Ok(None);
+                }
+                McpTarget::Receipt {
+                    operation_id: argument_id(args, "operation_id")?,
+                    task_id,
+                    project_id,
+                }
+            }
             Self::GetTask => McpTarget::Task {
                 task_id: argument_id(args, "task_id")?,
                 project_id: argument_id(body, "project_id").map_err(bad_result)?,
@@ -921,7 +959,7 @@ impl Operation {
                 task_id: argument_id(args, "task_id")?,
                 kind: self.mutation_kind().ok_or_else(|| bad_result(()))?,
             },
-        })
+        }))
     }
 
     async fn dispatch(
@@ -998,13 +1036,16 @@ mod tests {
             Operation::Claim
                 .error_scope(&args, "claim_conflict")
                 .unwrap(),
-            Some(McpErrorScope::Task { .. })
+            Some(McpErrorScope::StoredRejection {
+                rejection: TaskConflict::Claim,
+                ..
+            })
         ));
         assert!(matches!(
             Operation::Claim
                 .error_scope(&args, "idempotency_conflict")
                 .unwrap(),
-            Some(McpErrorScope::Receipt { expired: false, .. })
+            Some(McpErrorScope::ReceiptMismatch { .. })
         ));
         assert!(
             Operation::Claim

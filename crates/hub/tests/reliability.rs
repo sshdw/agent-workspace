@@ -14,7 +14,10 @@ use std::{
 use aw_application::{
     identity::IdentityStore,
     operation::OperationKind,
-    task::{ClaimTask, EventPoll, EventSnapshot, Proof, ProofClass, TaskStore},
+    task::{
+        ClaimTask, EventPoll, EventSnapshot, Proof, ProofClass, TaskConflict, TaskFailure,
+        TaskStore,
+    },
     workspace::WorkspaceStore,
 };
 use aw_persistence::{
@@ -873,9 +876,9 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     fixture.browser_lock_order(proof).await;
     fixture.events(&db, proof, cursor).await;
     fixture.finite_responses().await;
-    fixture
-        .owner_grant_expiry(Uuid::parse_str(&agent_id).unwrap())
-        .await;
+    let agent = Uuid::parse_str(&agent_id).unwrap();
+    fixture.rejected_receipt_expiry(agent).await;
+    fixture.owner_grant_expiry(agent).await;
     let unavailable_db = PgPool::connect(runtime_url.as_str()).await.unwrap();
     let pending = fixture
         .json_from(&TaskAdapter::new(unavailable_db.clone()))
@@ -1142,6 +1145,82 @@ impl Transport<'_> {
         response.into_body()
     }
 
+    async fn rejected_receipt(&self, agent: Uuid) -> Uuid {
+        let operation = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.operations
+                (workspace_id, actor_principal_id, operation_id, operation_kind, request_fingerprint,
+                 target_type, target_id, outcome, response_status, response_body,
+                 completed_at, result_expires_at)
+             VALUES ($1, $2, $3, $4, $5, 'task', $6, 'rejected', 409, $7,
+                     clock_timestamp() - interval '2 minutes', clock_timestamp() + interval '1 minute')",
+        )
+        .bind(self.workspace)
+        .bind(agent)
+        .bind(operation)
+        .bind(OperationKind::ClaimTask.as_str())
+        .bind([0_u8; 32].as_slice())
+        .bind(self.task)
+        .bind(json!({"error": {"code": "revision_conflict"}}))
+        .execute(self.admin)
+        .await
+        .unwrap();
+        operation
+    }
+
+    fn rejected_receipt_scope(&self, operation_id: Uuid, rejection: TaskConflict) -> McpErrorScope {
+        McpErrorScope::StoredRejection {
+            operation_id,
+            task_id: self.task,
+            kind: OperationKind::ClaimTask,
+            rejection,
+        }
+    }
+
+    async fn rejected_receipt_expiry(&self, agent: Uuid) {
+        let operation = self.rejected_receipt(agent).await;
+        let admission = self
+            .tasks
+            .admit_mcp(self.workspace, &self.token)
+            .await
+            .unwrap();
+        let scope = self.rejected_receipt_scope(operation, TaskConflict::Revision);
+        let different_code = self.rejected_receipt_scope(operation, TaskConflict::Claim);
+        assert!(matches!(
+            admission.bind_mcp_error(different_code).await,
+            Err(TaskFailure::NotFound)
+        ));
+        let target = admission.bind_mcp_error(scope).await.unwrap();
+        let bytes = Bytes::from_static(br#"{"error":{"code":"revision_conflict"}}"#);
+        let response = || {
+            disclosure::json(admission.clone().for_mcp(target), bytes.clone())
+                .unwrap()
+                .into_body()
+        };
+        let mut live = response();
+        assert_eq!(next(&mut live).await.unwrap().unwrap(), bytes);
+        let pending = response();
+        // Expire only the stored outcome between preparation and transport.
+        // No compaction, permission change, credential revoke or epoch shift.
+        let updated = sqlx::query(
+            "UPDATE aw.operations SET result_expires_at = clock_timestamp() - interval '1 second'
+             WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3
+               AND compacted_at IS NULL AND response_body IS NOT NULL",
+        )
+        .bind(self.workspace)
+        .bind(agent)
+        .bind(operation)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+        rejected(pending).await;
+        assert!(matches!(
+            admission.bind_mcp_error(scope).await,
+            Err(TaskFailure::NotFound)
+        ));
+    }
+
     async fn owner_grant_expiry(&self, agent: Uuid) {
         let owner: Uuid = sqlx::query_scalar(
             "SELECT owner_principal_id FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
@@ -1186,10 +1265,8 @@ impl Transport<'_> {
             .admit_mcp(self.workspace, &self.token)
             .await
             .unwrap();
-        let scope = McpErrorScope::Task {
-            task_id: self.task,
-            kind: OperationKind::ClaimTask,
-        };
+        let operation = self.rejected_receipt(agent).await;
+        let scope = self.rejected_receipt_scope(operation, TaskConflict::Revision);
         let bytes = Bytes::from_static(br#"{"error":{"code":"revision_conflict"}}"#);
         let target = admission.bind_mcp_error(scope).await.unwrap();
         let response = || {

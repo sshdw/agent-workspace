@@ -748,6 +748,11 @@ async fn protected_error_scopes(fixture: &Fixture<'_>, original: &Value) {
         "revision_conflict"
     );
     assert_eq!(
+        reported_error(fixture, 30, "aw.tasks.claim", &visible_state).await,
+        "revision_conflict"
+    );
+    receipt_projection(fixture, &visible_state["idempotency_key"], &other_task).await;
+    assert_eq!(
         reported_error(fixture, 22, "aw.tasks.claim", &changed).await,
         "idempotency_conflict"
     );
@@ -816,4 +821,58 @@ async fn protected_error_scopes(fixture: &Fixture<'_>, original: &Value) {
         "not_found"
     );
     set_hidden(false).await.unwrap();
+}
+
+async fn receipt_projection(fixture: &Fixture<'_>, rejected_key: &Value, task_id: &str) {
+    let read = json!({"workspace_id": fixture.workspace, "operation_id": rejected_key});
+    let receipt = fixture.tool(31, "aw.operations.get", read).await;
+    assert_eq!(receipt["status"], "rejected");
+    assert_eq!(receipt["target"]["id"], task_id);
+    // Fixture::tool compares SDK text with structuredContent before returning.
+    assert!(receipt.get("outcome_code").is_none());
+
+    let rest = fixture
+        .hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{}/operations/{}",
+            fixture.hub.base,
+            fixture.workspace,
+            rejected_key.as_str().unwrap(),
+        ))
+        .bearer_auth(fixture.token)
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    let rest = json_at(rest, StatusCode::OK).await;
+    assert_eq!(rest["status"], "rejected");
+    assert_eq!(rest["outcome_code"], "revision_conflict");
+
+    let non_task = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.operations
+            (workspace_id, actor_principal_id, operation_id, operation_kind, request_fingerprint,
+             target_type, target_id, outcome, response_status, response_body,
+             completed_at, result_expires_at)
+         VALUES ($1, $2, $3, 'createKnowledge', $4, 'knowledge', $5, 'succeeded', 201, $6,
+                 clock_timestamp(), clock_timestamp() + interval '1 minute')",
+    )
+    .bind(Uuid::parse_str(fixture.workspace).unwrap())
+    .bind(Uuid::parse_str(fixture.agent).unwrap())
+    .bind(non_task)
+    .bind([0_u8; 32].as_slice())
+    .bind(Uuid::new_v4())
+    .bind(json!({}))
+    .execute(fixture.admin)
+    .await
+    .unwrap();
+
+    for (id, operation) in [(32, Uuid::new_v4()), (33, non_task)] {
+        let read = json!({"workspace_id": fixture.workspace, "operation_id": operation});
+        assert_eq!(
+            reported_error(fixture, id, "aw.operations.get", &read).await,
+            "not_found"
+        );
+    }
 }

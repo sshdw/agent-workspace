@@ -45,14 +45,20 @@ pub enum McpTarget {
 /// Inputs identify operations to look up; they are never proof of a target.
 #[derive(Clone, Copy)]
 pub enum McpErrorScope {
-    Task {
+    ReceiptMismatch {
+        operation_id: Uuid,
         task_id: Uuid,
         kind: OperationKind,
     },
-    Receipt {
+    ReceiptExpired {
         operation_id: Uuid,
         mutation: Option<(Uuid, OperationKind)>,
-        expired: bool,
+    },
+    StoredRejection {
+        operation_id: Uuid,
+        task_id: Uuid,
+        kind: OperationKind,
+        rejection: TaskConflict,
     },
 }
 
@@ -73,7 +79,7 @@ struct ReceiptScope {
 pub struct BoundMcpError {
     request: McpErrorScope,
     requested: Option<TaskScope>,
-    receipt: Option<ReceiptScope>,
+    receipt: ReceiptScope,
 }
 
 enum Target {
@@ -221,78 +227,102 @@ impl Admission {
         let workspace = self.workspace;
         let access = &self.stamp.access;
         let at = decision_time(tx).await?;
-        let (mutation, receipt_request) = match request {
-            McpErrorScope::Task { task_id, kind } => (Some((task_id, kind)), None),
-            McpErrorScope::Receipt {
+        let (operation_id, mutation) = match request {
+            McpErrorScope::ReceiptMismatch {
+                operation_id,
+                task_id,
+                kind,
+            }
+            | McpErrorScope::StoredRejection {
+                operation_id,
+                task_id,
+                kind,
+                ..
+            } => (operation_id, Some((task_id, kind))),
+            McpErrorScope::ReceiptExpired {
                 operation_id,
                 mutation,
-                expired,
-            } => (mutation, Some((operation_id, expired))),
+            } => (operation_id, mutation),
         };
         let requested = if let Some((task_id, kind)) = mutation {
             let target = resolve_task_scope(tx, workspace, task_id, mutation_action(kind)?).await?;
             gate_task(tx, access, workspace, target, at, deadline).await?;
             Some(target)
         } else {
-            None
-        };
-        let receipt = if let Some((operation_id, expired)) = receipt_request {
-            if mutation.is_none() && !access.allows(Action::OperationsRead) {
+            if !access.allows(Action::OperationsRead) {
                 return Err(TaskFailure::PermissionDenied);
             }
-            let (task_id, project_id, kind, expires, compacted): (
-                Uuid,
-                Uuid,
-                String,
-                OffsetDateTime,
-                bool,
-            ) = sqlx::query_as(
-                "SELECT o.target_id, t.project_id, o.operation_kind, o.result_expires_at,
-                        (o.compacted_at IS NOT NULL OR o.response_body IS NULL)
-                 FROM aw.operations o JOIN aw.tasks t
-                   ON t.workspace_id = o.workspace_id AND t.task_id = o.target_id
-                 WHERE o.workspace_id = $1 AND o.actor_principal_id = $2
-                   AND o.operation_id = $3 AND o.target_type = 'task'",
-            )
-            .bind(workspace)
-            .bind(access.principal_id)
-            .bind(operation_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(unavailable)?
-            .ok_or(TaskFailure::NotFound)?;
-            // Only fixture operation families have an approved projection here.
-            let operation_kind = [
-                OperationKind::ClaimTask,
-                OperationKind::StartTask,
-                OperationKind::PublishResult,
-            ]
-            .into_iter()
-            .find(|candidate| candidate.as_str() == kind)
-            .ok_or(TaskFailure::NotFound)?;
-            // A mismatch reveals the retained descriptor, not an outcome
-            // whose bytes expire. Only the matching-expired error depends on
-            // whether the outcome has already expired or been compacted.
-            if expired && !compacted && expires > at {
+            None
+        };
+
+        let (task_id, project_id, kind, expires, compacted, rejection_code): (
+            Uuid,
+            Uuid,
+            String,
+            OffsetDateTime,
+            bool,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT o.target_id, t.project_id, o.operation_kind, o.result_expires_at,
+                    (o.compacted_at IS NOT NULL OR o.response_body IS NULL),
+                    CASE WHEN o.outcome = 'rejected' AND o.response_status >= 400
+                         THEN o.response_body #>> '{error,code}' END
+             FROM aw.operations o JOIN aw.tasks t
+               ON t.workspace_id = o.workspace_id AND t.task_id = o.target_id
+             WHERE o.workspace_id = $1 AND o.actor_principal_id = $2
+               AND o.operation_id = $3 AND o.target_type = 'task'",
+        )
+        .bind(workspace)
+        .bind(access.principal_id)
+        .bind(operation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?
+        .ok_or(TaskFailure::NotFound)?;
+        // Only fixture operation families have an approved projection here.
+        let operation_kind = [
+            OperationKind::ClaimTask,
+            OperationKind::StartTask,
+            OperationKind::PublishResult,
+        ]
+        .into_iter()
+        .find(|candidate| candidate.as_str() == kind)
+        .ok_or(TaskFailure::NotFound)?;
+        match request {
+            McpErrorScope::StoredRejection { rejection, .. } => {
+                // First delivery and replay both disclose stored outcome
+                // state, not merely a visible task. Re-prove the exact key,
+                // kind, target and rejection, and bound acceptance by expiry.
+                if mutation != Some((task_id, operation_kind))
+                    || compacted
+                    || expires <= at
+                    || rejection_code.as_deref() != Some(rejection.code())
+                {
+                    return Err(TaskFailure::NotFound);
+                }
+                *deadline = (*deadline).min(expires);
+            }
+            McpErrorScope::ReceiptExpired { .. } if !compacted && expires > at => {
                 return Err(TaskFailure::NotFound);
             }
-            let action = if mutation.is_some() {
-                mutation_action(operation_kind)?
-            } else {
-                Action::TasksRead
-            };
-            let task = TaskScope {
-                task_id,
-                project_id,
-                action,
-            };
-            gate_task(tx, access, workspace, task, at, deadline).await?;
-            Some(ReceiptScope {
-                task,
-                operation_kind,
-            })
+            // Mismatch reveals a currently authorized retained descriptor,
+            // not outcome bytes. Compaction must not erase that distinction.
+            _ => {}
+        }
+        let action = if mutation.is_some() {
+            mutation_action(operation_kind)?
         } else {
-            None
+            Action::TasksRead
+        };
+        let task = TaskScope {
+            task_id,
+            project_id,
+            action,
+        };
+        gate_task(tx, access, workspace, task, at, deadline).await?;
+        let receipt = ReceiptScope {
+            task,
+            operation_kind,
         };
         Ok(BoundMcpError {
             request,
