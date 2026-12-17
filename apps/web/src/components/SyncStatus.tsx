@@ -12,8 +12,8 @@ export function SyncStatus() {
   );
 }
 
-export function TaskSyncStatus({ taskId }: { taskId: string }) {
-  const stream = useEventStream(taskId);
+export function TaskSyncStatus({ taskId, onUnavailable }: { taskId: string; onUnavailable: () => void }) {
+  const stream = useEventStream(taskId, onUnavailable);
   const label = stream.syncing
     ? "Synchronizing…"
     : stream.live
