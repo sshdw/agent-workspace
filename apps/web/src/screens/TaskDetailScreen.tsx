@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { hubGet, type GetPath } from "../api/client.ts";
 import { isTaskUnavailable } from "../api/errors.ts";
 import { QueryState } from "../components/QueryState.tsx";
+import { TaskRecoveryPanel } from "../components/TaskRecoveryPanel.tsx";
+import { TaskReviewRequest } from "../components/TaskReviewRequest.tsx";
 import { TaskSyncStatus } from "../components/SyncStatus.tsx";
 import { ReviewValidityLabel } from "../components/StatusLabels.tsx";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
@@ -162,6 +164,7 @@ function ScopedTaskDetail({
           <p>State: {task.data.status}</p>
           {task.data.hold ? <p>Scheduling held: {task.data.hold.reason}</p> : null}
           <p className="aw-mono">Revision {task.data.revision}</p>
+          <TaskRecoveryPanel workspaceId={workspaceId} taskId={taskId} />
           <h2>Lease</h2>
           <p className="aw-mono">
             Active lease id: {task.data.active_lease_id ?? "none"}
@@ -179,6 +182,17 @@ function ScopedTaskDetail({
               ))}
             </ul>
           )}
+          {task.data.result_id && !context.error && !reviews.error && context.data && reviews.data ? (
+            <TaskReviewRequest
+              key={JSON.stringify([sessionId, taskId, task.data.revision, task.data.result_id, context.data.context_version])}
+              sessionId={sessionId} workspaceId={workspaceId} taskId={taskId}
+              projectId={task.data.project_id} revision={task.data.revision}
+              resultId={task.data.result_id} contextVersion={context.data.context_version}
+              eligibleState={!task.data.hold && ["working", "review"].includes(task.data.status)}
+              hasCurrent={reviews.data.items?.some((row: any) => row.validity === "current")}
+              refresh={() => { void task.refetch(); void context.refetch(); void reviews.refetch(); }}
+            />
+          ) : null}
           <h2>Context</h2>
           {isTaskUnavailable(context.error) ? (
             <p role="status">Context is unavailable.</p>

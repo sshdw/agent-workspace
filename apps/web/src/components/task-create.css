@@ -1,0 +1,68 @@
+.aw-task-create {
+  margin-block: 12px;
+  min-inline-size: 0;
+  max-inline-size: 42rem;
+  overflow-wrap: anywhere;
+}
+.aw-task-create fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+.aw-task-create label {
+  display: grid;
+  gap: 4px;
+  font-weight: 600;
+}
+.aw-task-create :is(input, textarea) {
+  inline-size: 100%;
+  padding: 8px;
+  font-weight: 400;
+  background: var(--aw-surface);
+  color: var(--aw-text);
+  border: 1px solid var(--aw-muted);
+  border-radius: 4px;
+}
+.aw-task-create textarea {
+  resize: vertical;
+}
+.aw-task-create :is(summary, input, textarea, button) {
+  min-block-size: 44px;
+  min-inline-size: 44px;
+}
+.aw-task-create summary {
+  align-content: center;
+  font-weight: 600;
+  cursor: pointer;
+}
+:is(.aw-task-create, .aw-task-create-discard) button {
+  min-block-size: 44px;
+  min-inline-size: 44px;
+  justify-self: start;
+  max-inline-size: 100%;
+  margin-inline-end: 8px;
+  white-space: normal;
+}
+.aw-task-create :is(summary, input, textarea, button):focus-visible,
+.aw-task-create-discard button:focus-visible {
+  outline: 2px solid var(--aw-accent);
+  outline-offset: 2px;
+}
+
+.aw-task-create-discard {
+  inline-size: min(28rem, calc(100% - 32px));
+  max-block-size: calc(100% - 32px);
+  overflow-wrap: anywhere;
+  color: var(--aw-text);
+}
+.aw-task-create-discard div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.aw-task-create-discard button {
+  margin: 0;
+}

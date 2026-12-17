@@ -78,6 +78,10 @@ pub fn routes() -> Router<health::HubState> {
             post(save_checkpoint),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery",
+            get(list_recoveries),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}",
             get(get_recovery),
         )
@@ -917,6 +921,7 @@ enum CollectionRoute {
     Agents,
     Tasks,
     Reviews(Uuid),
+    Recoveries(Uuid),
     Search,
 }
 
@@ -1033,6 +1038,23 @@ pub(super) async fn list_reviews(
     list_page(&state, &headers, &uri, ids).await
 }
 
+async fn list_recoveries(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace_id, task_id))| {
+                Ok((
+                    page_uuid(&workspace_id)?,
+                    CollectionRoute::Recoveries(page_uuid(&task_id)?),
+                ))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
 pub(super) async fn list_search(
     State(state): State<health::HubState>,
     path: Result<Path<String>, PathRejection>,
@@ -1069,7 +1091,10 @@ async fn list_page(
     }
     let bound_workspace = matches!(
         route,
-        CollectionRoute::Inbox | CollectionRoute::Projects | CollectionRoute::ExternalOperations
+        CollectionRoute::Inbox
+            | CollectionRoute::Projects
+            | CollectionRoute::ExternalOperations
+            | CollectionRoute::Recoveries(_)
     )
     .then_some(workspace_id);
     let (request_id, proof) =
@@ -1143,6 +1168,10 @@ fn page_command(
             query,
             kind,
             project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if let CollectionRoute::Recoveries(id) = route {
+        TaskCollection::Recoveries {
+            task_id: *id.as_bytes(),
         }
     } else if let CollectionRoute::Reviews(id) = route {
         TaskCollection::Reviews {

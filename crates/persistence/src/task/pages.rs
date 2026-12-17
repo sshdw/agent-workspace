@@ -1,6 +1,7 @@
 //! Authorized agent, task, review, and search collections with scoped keyset pagination.
 mod agents;
 mod communication;
+mod recovery;
 mod search;
 
 use super::{disclosure::action_list_only, *};
@@ -100,6 +101,7 @@ impl Page {
                 agent_id,
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
+            TaskCollection::Recoveries { task_id } => json!(["recoveries", task_id]),
             TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
             TaskCollection::Search {
                 query,
@@ -157,6 +159,7 @@ impl Page {
     ) -> Result<String, TaskFailure> {
         let is_search = matches!(&self.target, TaskCollection::Search { .. });
         let read = match &self.target {
+            TaskCollection::Recoveries { .. } => Action::RecoveryRead,
             TaskCollection::Inbox => Action::InboxRead,
             TaskCollection::Projects => Action::ProjectsRead,
             TaskCollection::ExternalOperations { .. } => Action::GitRead,
@@ -227,7 +230,7 @@ impl Page {
             }
             TaskCollection::Tasks { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
-            TaskCollection::Reviews { task_id } => Some(
+            TaskCollection::Reviews { task_id } | TaskCollection::Recoveries { task_id } => Some(
                 sqlx::query_scalar(
                     "SELECT project_id FROM aw.tasks
                  WHERE workspace_id = $1 AND task_id = $2 AND archived_at IS NULL
@@ -264,14 +267,20 @@ impl Page {
             }
             if matches!(
                 self.target,
-                TaskCollection::Projects | TaskCollection::ExternalOperations { .. }
+                TaskCollection::Projects
+                    | TaskCollection::ExternalOperations { .. }
+                    | TaskCollection::Recoveries { .. }
             ) {
                 match disclosure::gate_collection_project_actions(
                     tx,
                     access,
                     self.workspace,
                     id,
-                    &[read],
+                    if matches!(self.target, TaskCollection::Recoveries { .. }) {
+                        &[Action::RecoveryRead, Action::TasksRead]
+                    } else {
+                        std::slice::from_ref(&read)
+                    },
                     at,
                     deadline,
                 )
@@ -402,7 +411,9 @@ impl Page {
             .map(|raw| page.decode(raw))
             .transpose()?;
         match &self.target {
-            TaskCollection::Projects | TaskCollection::ExternalOperations { .. } => {
+            TaskCollection::Projects
+            | TaskCollection::ExternalOperations { .. }
+            | TaskCollection::Recoveries { .. } => {
                 let until = after.as_ref().map_or(self.agent_cursor_until, |k| k.1);
                 if until <= at {
                     return Err(TaskFailure::Gone("cursor_expired"));
@@ -432,6 +443,16 @@ impl Page {
                                 after: after_id,
                                 limit: self.limit + 1,
                             },
+                        )
+                        .await?
+                    }
+                    TaskCollection::Recoveries { task_id } => {
+                        recovery::rows(
+                            tx,
+                            self.workspace,
+                            uuid_of(*task_id),
+                            after_id,
+                            self.limit + 1,
                         )
                         .await?
                     }

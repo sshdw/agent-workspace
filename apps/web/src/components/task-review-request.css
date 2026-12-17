@@ -1,0 +1,2 @@
+.aw-request-review { display: grid; gap: .5rem; justify-items: start; overflow-wrap: anywhere; }
+.aw-request-review button { min-block-size: 44px; min-inline-size: 44px; max-inline-size: 100%; }
