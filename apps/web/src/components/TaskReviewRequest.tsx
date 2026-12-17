@@ -11,6 +11,15 @@ type Props = {
 };
 const TASK = "/v1/workspaces/{workspace_id}/tasks/{task_id}" as const;
 const REVIEWS = "/v1/workspaces/{workspace_id}/tasks/{task_id}/reviews" as const;
+const HUB_REQUEST_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const NO_EFFECT_CODES: Partial<Record<number, readonly string[]>> = {
+  400: ["invalid_request", "version_invalid"],
+  401: ["authentication_required", "invalid_credential"],
+  403: ["permission_denied", "csrf_failed", "origin_rejected"],
+  404: ["not_found"],
+  409: ["revision_conflict", "stale_fence", "scheduling_held", "context_stale", "invalid_transition"],
+  422: ["invalid_reference"],
+};
 type Marker = "pending" | "confirmed" | null;
 
 async function verify(p: Props, signal: AbortSignal) {
@@ -87,13 +96,11 @@ export function TaskReviewRequest(p: Props) {
       if (!c.signal.aborted) { client.setQueryData(key, "confirmed"); p.refresh(); }
     } catch (error) {
       if (c.signal.aborted) return;
-      // A 409 can mean the original write is still in progress. Only known
-      // pre-write conflicts may release the intent; unknown codes stay blocked.
-      if (issued && error instanceof HubRequestError && (
-        [400, 401, 403, 404, 422].includes(error.status) ||
-        (error.status === 409 && ["revision_conflict", "stale_fence", "scheduling_held",
-          "context_stale", "invalid_transition"].some((code) => code === error.code))
-      )) {
+      // An HTTP status alone does not prove that an intermediary response
+      // came from Hub or that the write had no effect.
+      if (issued && error instanceof HubRequestError && error.code
+          && HUB_REQUEST_UUID.test(error.requestId ?? "")
+          && NO_EFFECT_CODES[error.status]?.includes(error.code)) {
         try {
           sessionStorage.removeItem(storageKey);
           client.setQueryData(key, null);

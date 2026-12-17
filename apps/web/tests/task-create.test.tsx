@@ -94,6 +94,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  window.sessionStorage.clear();
   if (!showModal) Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
   if (!closeModal) Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
   onlineManager.setOnline(true);
@@ -280,7 +281,7 @@ it("discards a delayed response after scope change; reconciles the original on r
   handle = async (path, options) => {
     if (path === receiptPath) {
       expect(options.params.path).toEqual({ workspace_id: workspace, operation_id: key });
-      return { operation_id: key, operation_type: "createTask", status: "committed",
+      return { operation_id: key, operation_type: "createTask", status: "committed", created_at: "2026-12-17T17:00:00Z",
         target: { kind: "task", id: taskId, project_id: project } };
     }
     return base(path, options);
@@ -325,4 +326,110 @@ it("discarding an invalidated scope never prompts or preserves protected draft f
   expect(screen.queryByDisplayValue("Protected unsent task")).not.toBeInTheDocument();
   expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
   expect(mocks.post).not.toHaveBeenCalled();
+});
+
+it("persists only a lost write's UUID across a fresh client and requires a verified receipt and task readback", async () => {
+  mocks.post.mockRejectedValueOnce(new TypeError("Synthetic lost response"));
+  const first = mount();
+  await fill("Unsent data must not cross reload");
+  submit();
+  expect(await screen.findByRole("button", { name: "Retry same request" })).toBeVisible();
+  const key = mocks.post.mock.calls[0]?.[1].idempotencyKey;
+  const storageKey = window.sessionStorage.key(0)!;
+  expect(window.sessionStorage.length).toBe(1);
+  expect(window.sessionStorage.getItem(storageKey)).toBe(key);
+  const base = handle;
+  let attempted = 0;
+  let releaseReadback!: (value: typeof task) => void;
+  handle = async (path, options) => {
+    if (path === receiptPath) {
+      expect(options.params.path).toEqual({ workspace_id: workspace, operation_id: key });
+      expect(options.cache).toBe("no-store");
+      attempted++;
+      if (attempted === 1) throw error(404, "not_found");
+      if (attempted === 2) return undefined;
+      if (attempted === 3) return { operation_id: key, operation_type: "createTask", status: "rejected" };
+      return { operation_id: key, operation_type: "createTask", status: "committed",
+        created_at: "2026-12-17T17:00:00Z", target: { kind: "task", id: taskId, project_id: project } };
+    }
+    if (path === recordPath) return new Promise(resolve => { releaseReadback = resolve; });
+    return base(path, options);
+  };
+  // A new QueryClient and remount model the reload; only sessionStorage survives.
+  first.unmount();
+  mount();
+  const check = await screen.findByRole("button", { name: "Check creation outcome" });
+  expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("textbox", { name: "Title" })).not.toBeInTheDocument();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  for (const n of [1, 2, 3]) {
+    fireEvent.click(check);
+    await waitFor(() => {
+      expect(attempted).toBe(n);
+      expect(check).toBeEnabled();
+    });
+    expect(window.sessionStorage.getItem(storageKey)).toBe(key);
+    expect(screen.queryByRole("button", { name: "Create task", exact: true })).not.toBeInTheDocument();
+  }
+  fireEvent.click(check);
+  await waitFor(() => expect(releaseReadback).toBeTypeOf("function"));
+  expect(window.sessionStorage.getItem(storageKey)).toBe(key);
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  await act(async () => releaseReadback(task));
+  expect(await screen.findByText("Task created.")).toBeVisible();
+  expect(window.sessionStorage.getItem(storageKey)).toBeNull();
+});
+
+it.each([
+  ["bare 400", new HubRequestError(400, undefined, "Untyped response")],
+  ["unknown 422 code", error(422, "future_unknown_error")],
+  ["mismatched status and code", error(415, "invalid_request")],
+  ["missing request ID", new HubRequestError(400, { error: { code: "invalid_request" } }, "Untyped response")],
+])("preserves the original key without a resend on %s", async (_case, rejected) => {
+  mocks.post.mockRejectedValueOnce(rejected);
+  const view = mount();
+  await fill();
+  submit();
+  expect(await screen.findByText(/Outcome unknown.*Check the original Hub receipt/)).toBeVisible();
+  const key = mocks.post.mock.calls[0]?.[1].idempotencyKey;
+  const storageKey = window.sessionStorage.key(0)!;
+  expect(window.sessionStorage.getItem(storageKey)).toBe(key);
+  view.unmount();
+  mount();
+  expect(await screen.findByRole("button", { name: "Check creation outcome" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Create task", exact: true })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  expect(window.sessionStorage.getItem(storageKey)).toBe(key);
+});
+
+it("checks a 409 operation_pending by GET only, using the original operation UUID", async () => {
+  mocks.post.mockRejectedValueOnce(error(409, "operation_pending"));
+  const base = handle;
+  let checked = "";
+  handle = async (path, options) => {
+    if (path === receiptPath) {
+      checked = options.params.path.operation_id;
+      return { operation_id: checked, operation_type: "createTask", status: "pending",
+        created_at: "2026-12-17T17:00:00Z" };
+    }
+    return base(path, options);
+  };
+  mount();
+  await fill();
+  submit();
+  expect(await screen.findByText(/HTTP 409 \(operation_pending\)/)).toBeVisible();
+  const key = mocks.post.mock.calls[0]?.[1].idempotencyKey;
+  const storageKey = window.sessionStorage.key(0)!;
+  const check = screen.getByRole("button", { name: "Check creation outcome" });
+  expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument();
+  fireEvent.click(check);
+  await waitFor(() => {
+    expect(checked).toBe(key);
+    expect(check).toBeEnabled();
+  });
+  expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Create task", exact: true })).not.toBeInTheDocument();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  expect(window.sessionStorage.getItem(storageKey)).toBe(key);
 });

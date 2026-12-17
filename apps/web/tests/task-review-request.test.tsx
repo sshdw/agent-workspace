@@ -48,7 +48,12 @@ describe("ordinary review request", () => {
   it.each([
     ["lost reply", new TypeError("Connection lost")],
     ["pending conflict", new HubRequestError(409, {error: {code: "operation_pending"}}, "Pending")],
-    ["untyped conflict", new HubRequestError(409, undefined, "Conflict")],
+    ...[400, 401, 403, 404, 409, 422].map((status) => [
+      `untyped ${status}`, new HubRequestError(status, undefined, "Intermediary response"),
+    ] as const),
+    ["missing request UUID", new HubRequestError(403, {error: {code: "permission_denied"}}, "Missing UUID")],
+    ["malformed request UUID", new HubRequestError(403, {error: {code: "permission_denied", request_id: "invalid"}}, "Malformed UUID")],
+    ["unknown typed 403", new HubRequestError(403, {error: {code: "unrecognized"}}, "Unrecognized")],
   ])("keeps the original intent after %s, reload and empty canonical read", async (_label, error) => {
     const mounted = setup();
     mocks.post.mockRejectedValue(error);
@@ -66,9 +71,12 @@ describe("ordinary review request", () => {
     expect(mocks.post).toHaveBeenCalledTimes(1);
     expect(sessionStorage.getItem(sessionStorage.key(0)!)).toBe(original);
   });
-  it("releases a definite pre-write revision conflict", async () => {
+  it.each([
+    [400, "invalid_request"], [401, "invalid_credential"], [403, "permission_denied"],
+    [404, "not_found"], [409, "revision_conflict"], [422, "invalid_reference"],
+  ])("releases a definitive typed %s / %s", async (status, code) => {
     const { button } = setup();
-    mocks.post.mockRejectedValue(new HubRequestError(409, {error: {code: "revision_conflict"}}, "Revision changed"));
+    mocks.post.mockRejectedValue(new HubRequestError(status, {error: {code, request_id: "f772834a-b817-4cc4-b0e4-13a184e28eed"}}, "Hub declined"));
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     await screen.findByText(/Hub declined the request/);

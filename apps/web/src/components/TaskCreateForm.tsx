@@ -30,6 +30,44 @@ const subscribeOnline = (listener: () => void) => {
 };
 
 class CreateUnavailable extends Error {}
+class OperationStorageUnavailable extends Error {}
+
+const unavailable = "unavailable" as const;
+function storedOperation(storageKey: string): string | null {
+  try {
+    const key = window.sessionStorage.getItem(storageKey);
+    return key === null || validId(key) ? key : unavailable;
+  } catch {
+    return unavailable;
+  }
+}
+
+function protectOperation(storageKey: string, key: string, first: boolean) {
+  try {
+    if (first) {
+      // Recheck after preflight. Never overwrite a marker already in this tab.
+      if (window.sessionStorage.getItem(storageKey) !== null) throw new OperationStorageUnavailable();
+      window.sessionStorage.setItem(storageKey, key);
+    }
+    if (storedOperation(storageKey) !== key) throw new OperationStorageUnavailable();
+  } catch {
+    throw new OperationStorageUnavailable();
+  }
+}
+
+// Only these typed, documented create rejections prove that a first attempt
+// did not create a task. A status alone (or a later retry rejection) cannot.
+const noCreateEffect: Readonly<Record<number, readonly string[]>> = {
+  400: ["invalid_request", "version_invalid"],
+  406: ["version_unsupported"],
+  412: ["precondition_required"],
+  413: ["payload_too_large"],
+  415: ["media_type_unsupported"],
+  422: ["invalid_reference"],
+};
+function isDefiniteRejection(error: HubRequestError) {
+  return validId(error.requestId) && !!error.code && noCreateEffect[error.status]?.includes(error.code);
+}
 
 function authorityLost(error: unknown) {
   return error instanceof CreateUnavailable || (error instanceof HubRequestError &&
@@ -96,10 +134,10 @@ function validate(fields: Fields): { field: keyof Fields; message: string } | { 
   return { criteria, priority };
 }
 
-// A route remount must not forget a possibly committed write. Keep only its
-// opaque key and retry deadline in memory, never the submitted task content.
-// Exclude incarnation from this index so a changed Hub still requires a
-// read-only reconciliation; the editable form and retry payload do not follow.
+// Preserve only the opaque operation UUID in this tab across reload. Retry
+// timing and the frozen payload stay in memory; a remount can only read the
+// receipt. Excluding incarnation from the storage scope keeps an older
+// deployment's unresolved operation blocked until authorized reconciliation.
 const pendingByClient = new WeakMap<QueryClient, Map<string, Pending>>();
 function pendingFor(client: QueryClient) {
   let journal = pendingByClient.get(client);
@@ -126,13 +164,31 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
   const client = useQueryClient();
   const journal = pendingFor(client);
   const index = JSON.stringify([scope.workspace, scope.project, scope.principal, scope.session]);
-  const original = journal.get(index);
-  const [openAtMount] = useState(initiallyOpen || !!original);
+  const storageKey = `aw.task-create.pending:${index}`;
+  function readPending(): Pending | typeof unavailable | null {
+    const key = storedOperation(storageKey);
+    const cached = journal.get(index);
+    if (key === unavailable || (cached && cached.key !== key)) return unavailable;
+    return cached ?? (key ? { key, notBefore: 0 } : null);
+  }
+  function releasePending(key: string) {
+    try {
+      if (storedOperation(storageKey) !== key) return false;
+      window.sessionStorage.removeItem(storageKey);
+      if (storedOperation(storageKey) !== null) return false;
+      journal.delete(index);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const currentPending = readPending();
+  const [openAtMount] = useState(initiallyOpen || !!currentPending);
   const [fields, setFields] = useState(blank);
   const [invalid, setInvalid] = useState<Extract<ReturnType<typeof validate>, { field: keyof Fields }> | null>(null);
   const [frozen, setFrozen] = useState<Intent | null>(null);
   const [working, setWorking] = useState(false);
-  const [delay, setDelay] = useState(original?.notBefore ?? 0);
+  const [delay, setDelay] = useState(currentPending && currentPending !== unavailable ? currentPending.notBefore : 0);
   const [notice, setNotice] = useState("");
   const [rejected, setRejected] = useState<unknown>(null);
   const [created, setCreated] = useState<string | null>(null);
@@ -199,12 +255,17 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
 
   async function actOnIntent(action: "create" | "retry" | "check", payload?: Payload) {
     if (!ready || !isOnline() || active.current) return;
-    const pending = journal.get(index);
+    const pending = readPending();
+    if (pending === unavailable) {
+      setNotice("Task creation is blocked because this tab cannot verify its pending operations.");
+      return;
+    }
     if (pending && pending.notBefore > performance.now()) return;
     if (action === "create" ? (!!pending || !payload) : !pending) return;
     const intent = action === "create" && payload ? { key: crypto.randomUUID(), payload }
       : action === "retry" && frozen && frozen.key === pending?.key ? frozen : null;
-    if (action !== "check" && !intent) return;
+    const operationKey = intent?.key ?? pending?.key;
+    if (!operationKey || (action !== "check" && !intent)) return;
 
     const controller = new AbortController();
     const { signal } = controller;
@@ -224,6 +285,7 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
       assertActive();
       let taskId: unknown;
       if (intent) {
+        protectOperation(storageKey, intent.key, action === "create");
         journal.set(index, { key: intent.key, notBefore: 0 });
         if (action === "retry") setFrozen(null);
         sent = true;
@@ -240,14 +302,18 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
         });
         readingReceipt = false;
         assertActive();
-        if (receipt?.operation_id !== pending.key || receipt.operation_type !== "createTask") {
+        if (receipt?.operation_id !== pending.key || receipt.operation_type !== "createTask" ||
+            typeof receipt.created_at !== "string" || !Number.isFinite(Date.parse(receipt.created_at))) {
           throw new Error("Unexpected creation receipt");
         }
         if (receipt.status === "rejected") {
           await currentSession(scope, signal);
           assertActive();
-          journal.delete(index);
           setFrozen(null);
+          if (!releasePending(pending.key)) {
+            setNotice("The Hub rejected this request, but the stored receipt could not be cleared.");
+            return;
+          }
           const code = receipt.outcome_code;
           setNotice(`The Hub receipt confirms the request was rejected${code && /^[a-z0-9_.-]{1,100}$/.test(code) ? ` (${code})` : ""}.`);
           return;
@@ -263,20 +329,28 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
       if (task?.task_id !== taskId || task.project_id !== scope.project) throw new Error("Unconfirmed task readback");
       await currentSession(scope, signal);
       assertActive();
-      journal.delete(index);
       setFrozen(null);
       setFields(blank);
+      if (!releasePending(operationKey)) {
+        setNotice("Task created, but the stored receipt could not be cleared. Creating another task is blocked.");
+        return;
+      }
       setCreated(taskId);
       void client.invalidateQueries({ queryKey: ["tasks", scope.workspace] });
     } catch (error) {
       if (!mounted.current || (signal.aborted && signal.reason instanceof CreateUnavailable)) return;
       const response = error instanceof HubRequestError ? error : null;
-      const transportAmbiguous = !response || response.status >= 500 || response.status === 429 ||
-        response.code === "operation_pending";
-      if (action === "create" && sent && !replied && response &&
-          [400, 406, 412, 413, 415, 422].includes(response.status)) journal.delete(index);
-      const uncertain = journal.get(index);
-      if (uncertain && response?.retryAfterSeconds) {
+      if (error instanceof OperationStorageUnavailable) {
+        setFrozen(null);
+        setNotice("No task request was sent. This tab could not protect the operation key.");
+        return;
+      }
+      const transportAmbiguous = !response || response.status >= 500 || response.status === 429;
+      if (action === "create" && sent && !replied && intent && response && isDefiniteRejection(response)) {
+        releasePending(intent.key);
+      }
+      const uncertain = readPending();
+      if (uncertain && uncertain !== unavailable && response?.retryAfterSeconds) {
         const notBefore = performance.now() + response.retryAfterSeconds * 1000;
         journal.set(index, { ...uncertain, notBefore });
         setDelay(notBefore);
@@ -285,8 +359,10 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
         setRejected(error);
         setNotice(uncertain ? "Access changed. The original outcome is unknown." : "");
       } else if (uncertain) {
-        if (action === "create" && sent && !replied && transportAmbiguous) setFrozen(intent);
-        if (replied || response?.code === "idempotency_expired" || response?.code === "idempotency_conflict") setFrozen(null);
+        if (replied || response?.code === "operation_pending" ||
+            response?.code === "idempotency_expired" || response?.code === "idempotency_conflict") {
+          setFrozen(null);
+        } else if (action === "create" && sent && transportAmbiguous) setFrozen(intent);
         setNotice(`Outcome unknown. Check the original Hub receipt before creating another task.${errorReference(error)}`);
       } else {
         if (!sent && !signal.aborted) setRejected(error);
@@ -313,7 +389,6 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
   }
 
   const authorityError = rejected ?? access.error;
-  const currentPending = journal.get(index);
   const inputProps = (field: keyof Fields) => ({
     name: field, value: fields[field], required: true,
     "aria-invalid": invalid?.field === field ? true : undefined,
@@ -348,7 +423,8 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
         : !ready ? <p role="status">Checking project and task creation access…</p>
         : <>
           <p>Project: <strong>{access.data}</strong></p>
-          {created ? <div>
+          {currentPending === unavailable ? <p role="status">Task creation is blocked because this tab cannot verify its pending operations.</p>
+          : created ? <div>
             <p role="status">Task created.</p>
             <Link className="aw-task-link" to={`/tasks/${created}`}>Open created task</Link>
             <button type="button" onClick={() => setCreated(null)}>Create another task</button>
