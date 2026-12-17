@@ -1,0 +1,57 @@
+.aw-reviews-retry {
+  min-inline-size: 44px;
+  min-block-size: 44px;
+}
+
+.aw-reviews-retry:focus-visible {
+  outline: 2px solid var(--aw-accent);
+  outline-offset: 2px;
+}
+
+.aw-usage {
+  container: usage / inline-size;
+  overflow-wrap: anywhere;
+}
+
+.aw-usage-field {
+  display: none;
+}
+
+/* Reflow one quota table visually without duplicating accessible header names. */
+@container usage (max-width: 36rem) {
+  .aw-usage-table,
+  .aw-usage-table tbody {
+    display: block;
+  }
+
+  .aw-usage-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .aw-usage-table tbody tr {
+    display: grid;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--aw-rule);
+  }
+
+  .aw-usage .aw-usage-table td {
+    display: grid;
+    grid-template-columns: minmax(0, min(36%, 8rem)) minmax(0, 1fr);
+    align-items: baseline;
+    justify-items: start;
+    gap: 8px;
+    padding: 4px 0;
+    border: 0;
+  }
+
+  .aw-usage-field {
+    display: block;
+    color: var(--aw-muted);
+    font-weight: 600;
+  }
+}

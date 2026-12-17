@@ -141,7 +141,7 @@ function TasksGraphView() {
       onRetry={() => void query.refetch()}
     >
       <p>
-        <Link to="/tasks">List view</Link> — solid borders: tasks; dashed nodes: decomposition children; dashed edges: predecessors.
+        <Link className="aw-task-link" to="/tasks">List view</Link> — solid borders: tasks; dashed nodes: decomposition children; dashed edges: predecessors.
       </p>
       <div style={{ height: 480 }} className="aw-surface" aria-label="Task dependency graph">
         <ReactFlow nodes={nodes} edges={edges} fitView nodesDraggable={false} />
