@@ -1,5 +1,5 @@
 import { Link } from "react-router";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { hubGet } from "../api/client.ts";
 import { HubRequestError } from "../api/errors.ts";
 import { QueryState } from "../components/QueryState.tsx";
@@ -54,12 +54,16 @@ export function ConflictsScreen() {
 }
 
 export function ReviewsGitScreen() {
-  const { workspaceId, identity, identityLoading, identityError } = useWorkspace();
+  const { workspaceId, projectId, identity, identityLoading, identityError } = useWorkspace();
   const { can } = usePermissions();
   const scope = workspaceId && !identityLoading && !identityError &&
     identity?.principal_id && identity.web_session_id && identity.deployment_incarnation
-    ? [workspaceId, identity.principal_id, identity.web_session_id, identity.deployment_incarnation] as const
+    ? [workspaceId, projectId, identity.principal_id, identity.web_session_id, identity.deployment_incarnation] as const
     : null;
+  const params = scope ? {
+    path: { workspace_id: scope[0] },
+    ...(scope[1] ? { query: { project_id: scope[1] } } : {}),
+  } : null;
   const readOptions = {
     gcTime: 0, staleTime: 0, retry: false,
     refetchOnMount: "always", refetchOnWindowFocus: "always", refetchOnReconnect: "always",
@@ -67,19 +71,17 @@ export function ReviewsGitScreen() {
   const git = useQuery({
     ...readOptions,
     queryKey: ["git-links", scope],
-    queryFn: scope ? ({ signal }) =>
+    queryFn: params ? ({ signal }) =>
       hubGet("/v1/workspaces/{workspace_id}/git/links", {
-        signal, cache: "no-store",
-        params: { path: { workspace_id: scope[0] } },
+        params, signal, cache: "no-store",
       }) : skipToken,
   });
   const externals = useQuery({
     ...readOptions,
     queryKey: ["external-ops", scope],
-    queryFn: scope ? ({ signal }) =>
+    queryFn: params ? ({ signal }) =>
       hubGet("/v1/workspaces/{workspace_id}/git/operations", {
-        signal, cache: "no-store",
-        params: { path: { workspace_id: scope[0] } },
+        params, signal, cache: "no-store",
       }) : skipToken,
   });
   const ready = !!scope && git.isSuccess && externals.isSuccess &&
@@ -134,6 +136,31 @@ export function ReviewsGitScreen() {
 
 export { AgentsScreen } from "./AgentsScreen.tsx";
 
+type CollectionRead<T> =
+  | { state: "loading" | "offline" | "unconfirmed" }
+  | { state: "error"; error: Error }
+  | { state: "confirmed"; items: readonly T[] };
+
+// A paused, absent, or stale cached projection is not an authorized empty
+// response. Keep the distinction local to the independent read surfaces.
+function collectionRead<T>(query: UseQueryResult<{ items: readonly T[] }>): CollectionRead<T> {
+  if (query.fetchStatus === "fetching") return { state: "loading" };
+  if (query.isError) return { state: "error", error: query.error };
+  if (query.fetchStatus === "paused") return { state: "offline" };
+  if (query.isSuccess && !query.isPlaceholderData && Array.isArray(query.data?.items)) {
+    return { state: "confirmed", items: query.data.items };
+  }
+  return { state: "unconfirmed" };
+}
+
+type InboxRow = {
+  inbox_item_id: string;
+  kind: string;
+  delivery_status: string;
+  read_status: string;
+  processing_status: string;
+};
+
 export function InboxScreen() {
   const { workspaceId, identity, identityError } = useWorkspace();
   const enabled = Boolean(workspaceId && identity && !identityError);
@@ -146,23 +173,28 @@ export function InboxScreen() {
         params: { path: { workspace_id: workspaceId! } },
       }),
   });
+  const read = collectionRead<InboxRow>(inbox);
   return (
     <QueryState
       heading="Inbox"
-      isLoading={enabled && inbox.isFetching}
-      error={enabled ? inbox.error : new Error("Select an authenticated workspace.")}
-      isEmpty={Boolean(inbox.data && !inbox.data.items.length)}
+      isLoading={enabled && read.state === "loading"}
+      error={enabled ? (read.state === "error" ? read.error : null) : new Error("Select an authenticated workspace.")}
+      isEmpty={read.state === "confirmed" && !read.items.length}
       emptyMessage="Inbox is empty."
       retryButtonClassName="aw-reviews-retry"
-      onRetry={() => void inbox.refetch()}
+      onRetry={enabled ? () => void inbox.refetch() : undefined}
     >
-      <ul>
-        {(inbox.data?.items ?? []).map((item: any) => (
-          <li key={item.inbox_item_id}>
-            {item.kind} — delivery {item.delivery_status}, read {item.read_status}, processing {item.processing_status}
-          </li>
-        ))}
-      </ul>
+      {read.state === "confirmed" ? (
+        <ul>
+          {read.items.map(item => (
+            <li key={item.inbox_item_id}>
+              {item.kind} — delivery {item.delivery_status}, read {item.read_status}, processing {item.processing_status}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p role="status">{read.state === "offline" ? "Offline. Waiting to verify Inbox." : "No verified Inbox response."}</p>
+      )}
     </QueryState>
   );
 }
@@ -331,22 +363,34 @@ export function UsageScreen() {
 }
 
 type ActivityRow = { audit_id: string; action: string; at: string };
-function ActivityPanel({ title, loading, error, items, retry }: {
-  title: "Timeline" | "Audit"; loading: boolean; error: unknown;
-  items: readonly ActivityRow[]; retry: () => void;
+function ActivityPanel({ title, read, retry }: {
+  title: "Timeline" | "Audit";
+  read: CollectionRead<ActivityRow>;
+  retry: () => void;
 }) {
+  const label = title.toLowerCase();
+  const retryButton = <button className="aw-reviews-retry" type="button" onClick={retry}>Retry {label}</button>;
   return (
     <section aria-label={title}>
       <h2>{title}</h2>
-      {loading ? <p role="status" aria-busy="true">Loading…</p> : error ? (
+      {read.state === "loading" ? <p role="status" aria-busy="true">Loading…</p> : read.state === "error" ? (
         <div role="alert">
-          <p>{title} unavailable: {error instanceof Error ? error.message : "request failed"}.</p>
-          {error instanceof HubRequestError && error.requestId ? <p>Request ID: {error.requestId}</p> : null}
-          <button className="aw-reviews-retry" type="button" onClick={retry}>Retry {title.toLowerCase()}</button>
+          <p>{title} unavailable: {read.error instanceof Error ? read.error.message : "request failed"}.</p>
+          {read.error instanceof HubRequestError && read.error.requestId ? <p>Request ID: {read.error.requestId}</p> : null}
+          {retryButton}
         </div>
-      ) : items.length ? (
-        <ul>{items.map(row => <li key={row.audit_id}>{row.action} — {row.at}</li>)}</ul>
-      ) : <p>No {title.toLowerCase()} records in scope.</p>}
+      ) : read.state === "confirmed" ? (
+        read.items.length ? (
+          <ul>{read.items.map(row => <li key={row.audit_id}>{row.action} — {row.at}</li>)}</ul>
+        ) : <p role="status">No {label} records in scope.</p>
+      ) : (
+        <div>
+          <p role="status">
+            {read.state === "offline" ? `Offline. Waiting to verify ${label}.` : `No verified ${label} response.`}
+          </p>
+          {retryButton}
+        </div>
+      )}
     </section>
   );
 }
@@ -373,10 +417,8 @@ export function ActivityScreen() {
     <section aria-labelledby="page-heading">
       <h1 id="page-heading">Activity and audit</h1>
       {!enabled ? <p role="alert">Select an authenticated workspace.</p> : <>
-        <ActivityPanel title="Timeline" loading={timeline.isFetching} error={timeline.error}
-          items={timeline.data?.items ?? []} retry={() => void timeline.refetch()} />
-        <ActivityPanel title="Audit" loading={audit.isFetching} error={audit.error}
-          items={audit.data?.items ?? []} retry={() => void audit.refetch()} />
+        <ActivityPanel title="Timeline" read={collectionRead<ActivityRow>(timeline)} retry={() => void timeline.refetch()} />
+        <ActivityPanel title="Audit" read={collectionRead<ActivityRow>(audit)} retry={() => void audit.refetch()} />
       </>}
     </section>
   );
