@@ -92,6 +92,7 @@ impl Page {
         epoch: i64,
         history: Uuid,
         digest: &CredentialDigest,
+        prepared_at: OffsetDateTime,
     ) -> Result<Self, TaskFailure> {
         if !(1..=200).contains(&command.limit) {
             return Err(TaskFailure::InvalidRequest);
@@ -140,7 +141,9 @@ impl Page {
             ]),
         )?);
         Ok(Self {
-            agent_cursor_until: OffsetDateTime::now_utc() + Duration::minutes(15),
+            // Mint once from PostgreSQL time. Reprojection at the transport
+            // fence uses this same bound, but rechecks it and current authority.
+            agent_cursor_until: prepared_at + Duration::minutes(15),
             workspace: uuid_of(command.workspace_id),
             target: command.target,
             cursor: command.cursor,
@@ -154,6 +157,7 @@ impl Page {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         access: &Access,
+        at: OffsetDateTime,
         deadline: &mut OffsetDateTime,
     ) -> Result<String, TaskFailure> {
         let is_search = matches!(&self.target, TaskCollection::Search { .. });
@@ -165,7 +169,6 @@ impl Page {
         if !access.allows(read) {
             return Err(TaskFailure::PermissionDenied);
         }
-        let at = decision_time(tx).await?;
         let mut authority = self.authority.clone();
         if let Some(token) = access.token_id {
             let (ceiling, expiry): (Value, OffsetDateTime) = sqlx::query_as(

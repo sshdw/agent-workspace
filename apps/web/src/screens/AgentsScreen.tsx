@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router";
 import { hubGet, hubPost } from "../api/client.ts";
 import { HubRequestError } from "../api/errors.ts";
 import { QueryState } from "../components/QueryState.tsx";
@@ -16,14 +17,28 @@ type Task = {
 };
 type Page<T> = { items: T[]; next_cursor: string | null };
 type Capability = { status: string; permitted: boolean };
+type Negotiation = { capabilities: Record<string, Capability>; deployment_incarnation: string };
 type Draft = { taskId: string; revision: string; reason: string; key: string };
 type Scope = { workspace: string; project: string | null; session: string; incarnation: string };
 const processActions = ["lifecycle.pause", "lifecycle.stop", "lifecycle.kill"] as const;
 const eligible = (t: Task) => !t.hold && !["done", "failed", "cancelled"].includes(t.status);
+const subscribeOnline = (onChange: () => void) => onlineManager.subscribe(onChange);
+const isOnline = () => onlineManager.isOnline() && navigator.onLine;
+const canHold = (caps: Negotiation["capabilities"] | undefined) =>
+  caps?.["tasks.pause"]?.status === "available" && caps["tasks.pause"].permitted === true;
+
+function negotiateControls(scope: Scope, signal?: AbortSignal): Promise<Negotiation> {
+  return hubPost("/v1/workspaces/{workspace_id}/negotiate", {
+    params: { path: { workspace_id: scope.workspace } },
+    body: { client_kind: "api", client_version: "0.1.0", versions: ["1.0"],
+      capabilities: [...processActions, "tasks.pause"] },
+    signal,
+  });
+}
 
 export function AgentsScreen() {
-  const { workspaceId, projectId, identity } = useWorkspace();
-  if (!workspaceId || !identity) {
+  const { workspaceId, projectId, identity, identityError } = useWorkspace();
+  if (!workspaceId || !identity || identityError) {
     return <section><h1>Agents and lineage</h1><p role="status">Select a workspace.</p></section>;
   }
   const scope = { workspace: workspaceId, project: projectId, session: identity.web_session_id,
@@ -72,19 +87,13 @@ function Directory({ scope }: { scope: Scope }) {
 function ProcessOptions({ scope }: { scope: Scope }) {
   const negotiation = useQuery({
     queryKey: ["agent-workspace-controls", scope], gcTime: 0, staleTime: 0, retry: false,
-    refetchInterval: 15000,
-    queryFn: async (): Promise<Record<string, Capability>> => {
-      const reply = await hubPost("/v1/workspaces/{workspace_id}/negotiate", {
-        params: { path: { workspace_id: scope.workspace } },
-        body: { client_kind: "api", client_version: "0.1.0", versions: ["1.0"],
-          capabilities: [...processActions, "tasks.pause"] },
-      });
-      return reply.capabilities;
-    },
+    refetchInterval: 15000, refetchOnReconnect: "always",
+    queryFn: ({ signal }) => negotiateControls(scope, signal),
   });
-  const caps = negotiation.isError ? undefined : negotiation.data;
+  const reply = negotiation.data;
+  const caps = negotiation.isError || reply?.deployment_incarnation !== scope.incarnation ? undefined : reply.capabilities;
   const unsupported = processActions.every((action) => caps?.[action]?.status === "unsupported");
-  const canRequest = caps?.["tasks.pause"]?.status === "available" && caps["tasks.pause"].permitted;
+  const canRequest = canHold(caps);
   return <section className="aw-surface" aria-labelledby="aw-process-heading">
     <h2 id="aw-process-heading">{unsupported ? "Process control unavailable" : "Process control"}</h2>
     {unsupported ? <p>Pausing, stopping or killing an external process is unsupported in this API mode.</p>
@@ -124,60 +133,146 @@ function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
   const [reason, setReason] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [pending, setPending] = useState(false);
-  const [unknown, setUnknown] = useState(false);
+  const [followUp, setFollowUp] = useState<"confirm" | "retry" | "reconcile">("confirm");
+  const [retryAt, setRetryAt] = useState(0);
   const [denied, setDenied] = useState(false);
   const [notice, setNotice] = useState("");
   const [confirmedRevision, setConfirmedRevision] = useState("");
   const confirmButton = useRef<HTMLButtonElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const attempt = useRef<AbortController | null>(null);
+  const online = useSyncExternalStore(subscribeOnline, isOnline);
+  useEffect(() => {
+    const unsubscribe = onlineManager.subscribe((connected) => { if (!connected) attempt.current?.abort(); });
+    return () => { unsubscribe(); attempt.current?.abort(); };
+  }, []);
+  const taskLink = useRef<HTMLAnchorElement>(null);
   const restoreTrigger = useRef(false);
   useEffect(() => {
-    if (draft) confirmButton.current?.focus();
+    if (followUp === "reconcile") taskLink.current?.focus();
+    else if (draft && !retryAt && online) confirmButton.current?.focus();
     else if (restoreTrigger.current) { trigger.current?.focus(); restoreTrigger.current = false; }
-  }, [draft]);
+  }, [draft, followUp, retryAt, online]);
+  useEffect(() => {
+    if (!retryAt) return;
+    let timer: number | undefined;
+    const wait = () => {
+      const remaining = retryAt - performance.now();
+      if (remaining <= 0) setRetryAt(0);
+      else timer = window.setTimeout(wait, Math.min(remaining, 2_147_483_647));
+    };
+    wait();
+    return () => window.clearTimeout(timer);
+  }, [retryAt]);
   async function submit(original: Draft) {
-    if (pending) return;
+    if (!isOnline() || attempt.current || pending || retryAt || followUp === "reconcile") return;
+    const controller = new AbortController();
+    attempt.current = controller;
     setPending(true); setNotice("");
+    let sent = false;
     try {
+      // Cached task rows or pre-offline negotiation are not authority for a
+      // mutation. Recheck both on an explicit click, never automatically.
+      const [current, controls]: [Task, Negotiation] = await Promise.all([
+        hubGet("/v1/workspaces/{workspace_id}/tasks/{task_id}", {
+          params: { path: { workspace_id: workspace, task_id: original.taskId } },
+          cache: "no-store", signal: controller.signal,
+        }),
+        negotiateControls(scope, controller.signal),
+      ]);
+      if (controller.signal.aborted || !isOnline()) throw new Error("Preflight interrupted");
+      if (controls.deployment_incarnation !== scope.incarnation) {
+        setFollowUp("reconcile");
+        setNotice("The Hub deployment changed. No hold was sent. Check the current task before considering a new hold.");
+        return;
+      }
+      if (!canHold(controls.capabilities) || current.task_id !== original.taskId) {
+        throw new HubRequestError(403, undefined, "Hold access unavailable");
+      }
+      if (followUp === "confirm" && (current.revision !== original.revision || !eligible(current))) {
+        setDraft(null);
+        setConfirmedRevision(original.revision);
+        setNotice("The task changed. No hold was sent. Review the latest task state before confirming again.");
+        void cache.invalidateQueries({ queryKey: ["agents-directory", "tasks"] });
+        return;
+      }
+      // A retry can see a new revision if the original already committed.
+      // Do not replace its accepted revision or idempotency key.
+      sent = true;
       const reply: Task = await hubPost("/v1/workspaces/{workspace_id}/tasks/{task_id}/hold", {
         params: { path: { workspace_id: workspace, task_id: original.taskId } },
         idempotencyKey: original.key,
         body: { expected_revision: original.revision, reason: original.reason, lease_disposition: "retain" },
       });
       if (reply.task_id !== original.taskId || reply.hold?.lease_disposition !== "retain" ||
-          reply.hold.reason !== original.reason) throw new Error("Unconfirmed result");
-      setConfirmedRevision(original.revision); setNotice("Scheduling hold confirmed."); setReason(""); setDraft(null); setUnknown(false);
+          reply.hold.reason !== original.reason || typeof reply.revision !== "string" ||
+          !/^[1-9][0-9]{0,18}$/.test(reply.revision) || BigInt(reply.revision) <= BigInt(original.revision)) {
+        throw new Error("Unconfirmed result");
+      }
+      setConfirmedRevision(original.revision); setNotice("Scheduling hold confirmed."); setReason("");
+      setDraft(null); setFollowUp("confirm");
       await cache.invalidateQueries({ queryKey: ["agents-directory", "tasks"] });
       void cache.invalidateQueries({ queryKey: ["tasks", workspace] });
       void cache.invalidateQueries({ queryKey: ["task-detail", session, workspace, original.taskId] });
     } catch (error) {
-      if (error instanceof HubRequestError && error.status < 500) {
-        setDraft(null); setUnknown(false);
-        const lost = [401,403,404].includes(error.status);
-        setDenied(lost);
-        if (lost) setReason("");
-        setNotice(lost ? "This action is unavailable." : "The Hub did not accept this request. Check the current task before trying again.");
-        void cache.invalidateQueries({ queryKey: ["agents-directory", "tasks"] });
-      } else {
-        setUnknown(true); setNotice("Outcome unknown. Retry the same request to confirm with the Hub.");
+      const response = error instanceof HubRequestError ? error : undefined;
+      if (!sent && ![401,403,404].includes(response?.status ?? 0)) {
+        setNotice(followUp === "retry"
+          ? "Could not recheck access. No retry was sent; the original outcome is still unconfirmed."
+          : "Could not recheck access. No hold was sent. Reconnect and check again.");
+        return;
       }
-    } finally { setPending(false); }
+      const stillPending = response?.status === 409 && response.code === "operation_pending";
+      if (response?.status === 410 && response.code === "idempotency_expired") {
+        // An expired receipt says nothing about whether the original request
+        // committed. Keep the intent, but do not make it retryable.
+        setFollowUp("reconcile");
+        setNotice("The operation receipt expired. The original outcome is not confirmed. Check the current task before considering a new hold.");
+        void cache.invalidateQueries({ queryKey: ["agents-directory", "tasks"] });
+      } else if (stillPending || !response || response.status >= 500 || response.status === 429) {
+        setFollowUp("retry");
+        if (response?.retryAfterSeconds) setRetryAt(performance.now() + response.retryAfterSeconds * 1000);
+        setNotice(stillPending ? "This hold request is still pending at the Hub. Retry the same request to confirm the outcome."
+          : "Outcome unknown. Retry the same request to confirm with the Hub.");
+      } else {
+        const lost = [401,403,404].includes(response.status);
+        setDenied(lost);
+        if (lost) {
+          setDraft(null); setReason(""); setFollowUp("confirm");
+          setNotice(followUp === "retry" ? "This action is unavailable. The original outcome is not confirmed."
+            : "This action is unavailable.");
+        } else if (followUp === "retry") {
+          setFollowUp("reconcile");
+          setNotice("The Hub could not confirm the original outcome. Check the current task before considering a new hold.");
+        } else {
+          setDraft(null); setNotice("The Hub did not accept this request. Check the current task before trying again.");
+        }
+        void cache.invalidateQueries({ queryKey: ["agents-directory", "tasks"] });
+      }
+    } finally {
+      controller.abort();
+      attempt.current = null;
+      setPending(false);
+    }
   }
   return <div>
     {notice && <p role="status">{notice}</p>}
-    {draft ? <div className="aw-banner aw-banner--caution">
+    {!online && <p role="status">Offline. Reconnect before submitting or retrying a hold.</p>}
+    {draft && followUp === "reconcile" ? <Link className="aw-task-link" ref={taskLink} to={`/tasks/${draft.taskId}`}>Check current task</Link>
+    : draft ? <div className="aw-banner aw-banner--caution">
       <p>Hold scheduling for <strong>{task.title}</strong> at revision {draft.revision}?</p>
       <p>Reason: {draft.reason}. Retain the current lease, if present. No process command will be sent.</p>
-      <button ref={confirmButton} type="button" disabled={pending} onClick={() => void submit(draft)}>
-        {unknown ? "Retry same request" : "Confirm scheduling hold"}</button>
-      {!unknown && <button type="button" disabled={pending} onClick={() => { restoreTrigger.current = true; setDraft(null); }}>Cancel</button>}
+      <button ref={confirmButton} type="button" disabled={!online || pending || !!retryAt} onClick={() => void submit(draft)}>
+        {pending ? "Submitting…" : followUp === "retry" ? "Retry same request" : "Confirm scheduling hold"}</button>
+      {retryAt !== 0 && <p>The Hub asked the client to wait before retrying.</p>}
+      {followUp === "confirm" && <button type="button" disabled={pending} onClick={() => { restoreTrigger.current = true; setDraft(null); }}>Cancel</button>}
     </div> : !denied && task.revision !== confirmedRevision && eligible(task) ? <form onSubmit={(e) => {
-      e.preventDefault(); if (!reason.trim()) return;
+      e.preventDefault(); if (!isOnline() || !reason.trim()) return;
       setNotice(""); setDraft({ taskId: task.task_id, revision: task.revision, reason: reason.trim(), key: crypto.randomUUID() });
     }}>
       <p>Retain the current lease, if present. The Hub checks the selected task's permissions and revision.</p>
       <label>Reason for hold<input required maxLength={1000} value={reason} onChange={(e) => setReason(e.target.value)} /></label>
-      <button ref={trigger} type="submit" disabled={!reason.trim()}>Hold scheduling</button>
+      <button ref={trigger} type="submit" disabled={!online || !reason.trim()}>Hold scheduling</button>
     </form> : task.hold && !denied ? <p>Task scheduling is held. External process state is not confirmed.</p> : null}
   </div>;
 }

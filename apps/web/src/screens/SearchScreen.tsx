@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import { hubGet } from "../api/client.ts";
 import type { components } from "../api/schema.d.ts";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
+import "./search.css";
 
 const searchPath = "/v1/workspaces/{workspace_id}/search";
 const intervalMs = 5000;
@@ -17,7 +18,7 @@ export function SearchScreen() {
   const session = identity && !identityError
     ? [identity.deployment_incarnation, identity.principal_id, identity.web_session_id] : null;
   return (
-    <section aria-labelledby="search-heading">
+    <section aria-labelledby="search-heading" className="aw-search">
       <h1 id="search-heading">Search</h1>
       {workspaceId && session ? (
         <SearchForm key={JSON.stringify([session, workspaceId, projectId])}
@@ -36,7 +37,7 @@ function SearchForm(scope: Scope) {
   const [submission, setSubmission] = useState(0);
   const online = useSyncExternalStore(subscribeOnline, isOnline);
   return <>
-    <form className="aw-surface" onSubmit={(event) => {
+    <form className="aw-surface aw-search-form" onSubmit={(event) => {
       event.preventDefault();
       if (input.trim().length < 2) return;
       setTerm(input.trim());
@@ -83,7 +84,7 @@ function SearchResults({ session, workspaceId, projectId, term, cursor, onPage }
     {query.data.items.length ? <ul>{query.data.items.map(hit => (
       <li key={hit.ref.kind + ":" + hit.ref.id}>
         {hit.ref.kind}: {hit.ref.kind === "task"
-          ? <Link to={`/tasks/${hit.ref.id}`}>{hit.title}</Link> : hit.title}
+          ? <Link className="aw-task-link" to={`/tasks/${hit.ref.id}`}>{hit.title}</Link> : hit.title}
         {hit.snippet ? <p>{hit.snippet}</p> : null}
       </li>
     ))}</ul> : <p role="status">No results in scope.</p>}

@@ -52,6 +52,19 @@ async fn filter_project(
     Ok(())
 }
 
+fn cursor_until(
+    query: &Page,
+    after: Option<&Key>,
+    at: OffsetDateTime,
+) -> Result<OffsetDateTime, TaskFailure> {
+    // Reuse the signed seek key's timestamp for the expiry of the entire walk.
+    let until = after.map_or(query.agent_cursor_until, |key| key.1);
+    if until <= at {
+        return Err(TaskFailure::Gone("cursor_expired"));
+    }
+    Ok(until)
+}
+
 pub(super) async fn project(
     query: &Page,
     tx: &mut Transaction<'_, Postgres>,
@@ -75,11 +88,7 @@ pub(super) async fn project(
         .as_deref()
         .map(|cursor| page.decode(cursor))
         .transpose()?;
-    // Reuse the signed seek key's timestamp for the expiry of the entire walk.
-    let mut until = after.as_ref().map_or(query.agent_cursor_until, |key| key.1);
-    if until <= at {
-        return Err(TaskFailure::Gone("cursor_expired"));
-    }
+    let mut until = cursor_until(query, after.as_ref(), at)?;
     *deadline = (*deadline).min(until);
     // Current direct ownership/self is the same safe relationship used by the
     // existing task assignee filter. Do not expand private owners or descend
@@ -138,4 +147,77 @@ pub(super) async fn project(
         last = Some(Key(0, until, id));
     }
     Ok(page.finish(items, if more { last.as_ref() } else { None }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_cursor_uses_database_sample_and_does_not_extend_on_handoff() {
+        let access = Access {
+            principal_id: Uuid::from_u128(1),
+            kind: PrincipalKind::Human,
+            class: ProofClass::WebSession,
+            role: None,
+            owner_role: None,
+            owner_principal_id: None,
+            scopes: Vec::new(),
+            token_id: None,
+            user_id: None,
+            web_session_id: None,
+        };
+        let page = |prepared_at| {
+            Page::new(
+                ListTaskPage {
+                    proof: Proof {
+                        class: ProofClass::WebSession,
+                        hex: String::new(),
+                    },
+                    workspace_id: [2; 16],
+                    target: TaskCollection::Agents { project_id: None },
+                    limit: 1,
+                    cursor: None,
+                    cursor_key: [3; 32],
+                    incarnation: [4; 16],
+                },
+                &access,
+                0,
+                Uuid::from_u128(5),
+                &CredentialDigest::from_storage([6; 32]),
+                prepared_at,
+            )
+            .expect("prepare page")
+        };
+
+        // A synthetic PostgreSQL clock far from the process wall clock catches
+        // any host-time bound, with no sleeps or operating system clock changes.
+        let prepared = OffsetDateTime::UNIX_EPOCH + Duration::days(1);
+        let initially = page(prepared);
+        let cutoff = prepared + Duration::minutes(15);
+        let later = prepared + Duration::minutes(4);
+        assert_eq!(
+            cursor_until(&initially, None, prepared).expect("initial"),
+            cutoff
+        );
+        assert_eq!(
+            cursor_until(&initially, None, later).expect("handoff"),
+            cutoff
+        );
+        assert!(matches!(
+            cursor_until(&initially, None, cutoff),
+            Err(TaskFailure::Gone("cursor_expired"))
+        ));
+
+        let key = Key(0, cutoff, Uuid::from_u128(7));
+        let continuation = page(later);
+        assert_eq!(
+            cursor_until(&continuation, Some(&key), later).expect("continuation"),
+            cutoff
+        );
+        assert!(matches!(
+            cursor_until(&continuation, Some(&key), cutoff),
+            Err(TaskFailure::Gone("cursor_expired"))
+        ));
+    }
 }

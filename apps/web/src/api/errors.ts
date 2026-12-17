@@ -10,8 +10,9 @@ export class HubRequestError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly requestId?: string;
+  readonly retryAfterSeconds?: number;
 
-  constructor(status: number, body: ApiErrorBody | undefined, fallback: string) {
+  constructor(status: number, body: ApiErrorBody | undefined, fallback: string, retryAfterSeconds?: number) {
     const code = body?.error?.code;
     const message = body?.error?.message ?? fallback;
     super(message);
@@ -19,6 +20,7 @@ export class HubRequestError extends Error {
     this.status = status;
     this.code = code;
     this.requestId = body?.error?.request_id;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 
   get permissionDenied(): boolean {
@@ -37,7 +39,10 @@ export async function readHubError(response: Response): Promise<HubRequestError>
   } catch {
     body = undefined;
   }
-  return new HubRequestError(response.status, body, `HTTP ${response.status}`);
+  const header = response.headers.get("Retry-After");
+  const seconds = header && /^[0-9]+$/.test(header) ? Number(header) : 0;
+  return new HubRequestError(response.status, body, `HTTP ${response.status}`,
+    Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined);
 }
 
 // Apply only to reads scoped to the current task, not general network errors.

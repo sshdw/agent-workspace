@@ -642,6 +642,13 @@ async fn identity_auth_acl_and_revocation() {
         .await
         .unwrap();
     let second = json_ok(second, StatusCode::CREATED).await;
+    // Internal cursor regression: the signed expiry must be 15 minutes
+    // from the disposable database clock, even though Hub serves the bytes.
+    let db_micros = "SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::bigint";
+    let before: i64 = sqlx::query_scalar(db_micros)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
     let first_page = json_ok(
         hub.get(&format!("{agents_url}?limit=1"))
             .header("Cookie", &cookie)
@@ -652,6 +659,23 @@ async fn identity_auth_acl_and_revocation() {
     )
     .await;
     let next = first_page["next_cursor"].as_str().unwrap();
+    let after: i64 = sqlx::query_scalar(db_micros)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    let cutoff: i64 = next.split('.').nth(3).unwrap().parse().unwrap();
+    let ttl = 15 * 60 * 1_000_000;
+    assert!((before + ttl..=after + ttl).contains(&cutoff));
+    json_error(
+        hub.get(&format!("{agents_url}?limit=2&page_cursor={next}"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
     let second_page = json_ok(
         hub.get(&format!("{agents_url}?limit=1&page_cursor={next}"))
             .header("Cookie", &cookie)

@@ -139,6 +139,12 @@ struct Stamp {
     history: Uuid,
 }
 
+struct Authority {
+    stamp: Stamp,
+    at: OffsetDateTime,
+    deadline: OffsetDateTime,
+}
+
 #[derive(Clone)]
 pub struct Admission {
     pool: PgPool,
@@ -159,7 +165,7 @@ pub struct PreparedEvents {
 }
 
 impl TaskAdapter {
-    /// Both REST collections use the same admission and transport fence as
+    /// REST collections use the same admission and transport fence as
     /// other finite disclosures. Retain only the query, digest and stamp.
     pub(super) async fn prepare_task_page(
         &self,
@@ -168,11 +174,22 @@ impl TaskAdapter {
         let workspace = uuid_of(command.workspace_id);
         let digest = proof_digest(&command.proof)?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let (stamp, mut deadline) =
-            authority(&mut tx, workspace, command.proof.class, &digest).await?;
-        let query =
-            super::pages::Page::new(command, &stamp.access, stamp.epoch, stamp.history, &digest)?;
-        let body = query.project(&mut tx, &stamp.access, &mut deadline).await?;
+        let Authority {
+            stamp,
+            at,
+            mut deadline,
+        } = authority(&mut tx, workspace, command.proof.class, &digest).await?;
+        let query = super::pages::Page::new(
+            command,
+            &stamp.access,
+            stamp.epoch,
+            stamp.history,
+            &digest,
+            at,
+        )?;
+        let body = query
+            .project(&mut tx, &stamp.access, at, &mut deadline)
+            .await?;
         if deadline <= decision_time(&mut tx).await? {
             return Err(TaskFailure::InvalidCredential);
         }
@@ -250,7 +267,9 @@ impl TaskAdapter {
     async fn capture(&self, workspace: Uuid, proof: &Proof) -> Result<Admission, TaskFailure> {
         let digest = proof_digest(proof)?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let (stamp, deadline) = authority(&mut tx, workspace, proof.class, &digest).await?;
+        let Authority {
+            stamp, deadline, ..
+        } = authority(&mut tx, workspace, proof.class, &digest).await?;
         if deadline <= decision_time(&mut tx).await? {
             return Err(TaskFailure::InvalidCredential);
         }
@@ -340,7 +359,11 @@ impl Admission {
         &self,
     ) -> Result<(Transaction<'_, Postgres>, OffsetDateTime), TaskFailure> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let (current, deadline) = authority(
+        let Authority {
+            stamp: current,
+            deadline,
+            ..
+        } = authority(
             &mut tx,
             self.workspace,
             self.stamp.access.class,
@@ -489,7 +512,7 @@ async fn authority(
     workspace: Uuid,
     class: ProofClass,
     digest: &CredentialDigest,
-) -> Result<(Stamp, OffsetDateTime), TaskFailure> {
+) -> Result<Authority, TaskFailure> {
     let hash = digest.as_storage_bytes().as_slice();
     let (account, session_deadline) = match class {
         ProofClass::WebSession => {
@@ -551,15 +574,16 @@ async fn authority(
     .fetch_one(&mut **tx)
     .await
     .map_err(unavailable)?;
-    Ok((
-        Stamp {
+    Ok(Authority {
+        stamp: Stamp {
             account,
             access,
             epoch,
             history,
         },
+        at,
         deadline,
-    ))
+    })
 }
 
 impl Disclosure {
@@ -579,12 +603,15 @@ impl Disclosure {
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
-        let (current, mut deadline) =
-            authority(&mut tx, *workspace, stamp.access.class, digest).await?;
+        let Authority {
+            stamp: current,
+            at,
+            mut deadline,
+        } = authority(&mut tx, *workspace, stamp.access.class, digest).await?;
         if current != *stamp {
             return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
         }
-        self.recheck_target(&mut tx, &mut deadline).await?;
+        self.recheck_target(&mut tx, at, &mut deadline).await?;
         // Only the database establishes authority time. Charge all time since
         // sending that final query against the remaining validity, including
         // delays before the next body poll. The earlier local cutoff is also
@@ -606,6 +633,7 @@ impl Disclosure {
     async fn recheck_target(
         &self,
         tx: &mut Transaction<'_, Postgres>,
+        at: OffsetDateTime,
         deadline: &mut OffsetDateTime,
     ) -> Result<(), TaskFailure> {
         let workspace = self.admission.workspace;
@@ -617,7 +645,7 @@ impl Disclosure {
             } => {
                 // Recompute the authorized page (including links and the seek
                 // boundary) under this poll's fence, not just its project IDs.
-                let current = query.project(tx, access, deadline).await?;
+                let current = query.project(tx, access, at, deadline).await?;
                 if !super::same_bytes(&projection, &super::Sha256::digest(current.as_bytes())) {
                     return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
                 }

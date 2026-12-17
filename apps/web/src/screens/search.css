@@ -1,0 +1,25 @@
+.aw-search {
+  overflow-wrap: anywhere;
+}
+.aw-search input,
+.aw-search button {
+  min-block-size: 44px;
+  min-inline-size: 44px;
+  max-inline-size: 100%;
+}
+.aw-search-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .5rem;
+}
+.aw-search-form label {
+  display: grid;
+  flex: 1 1 12rem;
+  gap: .25rem;
+  min-inline-size: 0;
+}
+.aw-search :is(input, button):focus-visible {
+  outline: 2px solid var(--aw-accent);
+  outline-offset: 2px;
+}

@@ -97,6 +97,7 @@ export async function hubPost<Path extends PostPath>(path: Path, init?: HubInit)
   const { data, error, response } = await hubClient.POST(path, {
     params: rest.params,
     body: rest.body,
+    signal: rest.signal,
     headers: { ...unsafeHeaders(idempotencyKey), ...(rest.headers ?? {}) },
   } as never);
   if (!response.ok) {
