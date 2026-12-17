@@ -49,7 +49,7 @@ function TasksListView() {
       onRetry={() => void query.refetch()}
     >
       <p>
-        <Link to="/tasks/graph">Graph view</Link>
+        <Link className="aw-task-link" to="/tasks/graph">Graph view</Link>
         {can("tasks.create") ? (
           <>
             {" "}
@@ -57,28 +57,40 @@ function TasksListView() {
           </>
         ) : null}
       </p>
-      <table className="aw-table">
-        <thead>
-          <tr>
-            <th>Title</th>
-            <th>State</th>
-            <th>Priority</th>
-            <th>Updated</th>
-          </tr>
-        </thead>
-        <tbody>
-          {(query.data?.items ?? []).map((task: any) => (
-            <tr key={task.task_id}>
-              <td>
-                <Link to={`/tasks/${task.task_id}`}>{task.title}</Link>
-              </td>
-              <td>{task.status}</td>
-              <td>{task.priority}</td>
-              <td className="aw-mono">{task.updated_at}</td>
+      <div className="aw-task-list">
+        <table className="aw-table aw-task-table" role="table" aria-label="Tasks">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">Title</th>
+              <th role="columnheader" scope="col">State</th>
+              <th role="columnheader" scope="col">Priority</th>
+              <th role="columnheader" scope="col">Updated</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody role="rowgroup">
+            {(query.data?.items ?? []).map((task: any) => (
+              <tr role="row" key={task.task_id}>
+                <td role="cell">
+                  <span className="aw-task-field" aria-hidden="true">Title</span>
+                  <Link className="aw-task-link" to={`/tasks/${task.task_id}`}>{task.title}</Link>
+                </td>
+                <td role="cell">
+                  <span className="aw-task-field" aria-hidden="true">State</span>
+                  {task.status}
+                </td>
+                <td role="cell">
+                  <span className="aw-task-field" aria-hidden="true">Priority</span>
+                  {task.priority}
+                </td>
+                <td role="cell">
+                  <span className="aw-task-field" aria-hidden="true">Updated</span>
+                  <time className="aw-mono" dateTime={task.updated_at}>{task.updated_at}</time>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </QueryState>
   );
 }

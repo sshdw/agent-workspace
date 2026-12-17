@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { hubGet, type GetPath } from "../api/client.ts";
@@ -111,12 +111,26 @@ function ScopedTaskDetail({
     if (partDenied && !unavailable) void refetchTask({ cancelRefetch: true });
   }, [partDenied, unavailable, refetchTask]);
 
-  if (unavailable || isTaskUnavailable(task.error)) {
+  const denied = Boolean(unavailable) || isTaskUnavailable(task.error);
+  const showingRecord = Boolean(task.data) && !denied && !confirming && !task.error;
+  const previouslyShown = useRef(false);
+  const safeHeading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (showingRecord) previouslyShown.current = true;
+    if (denied && previouslyShown.current) {
+      // A confirmed loss replaced a displayed record. Initial concealed links and
+      // optional event failures must not take focus from the user's navigation.
+      previouslyShown.current = false;
+      safeHeading.current?.focus();
+    }
+  }, [denied, showingRecord]);
+
+  if (denied) {
     return (
       <section aria-labelledby="page-heading">
-        <h1 id="page-heading">Task</h1>
+        <h1 id="page-heading" className="aw-task-safe-heading" ref={safeHeading} tabIndex={-1}>Task</h1>
         <p role="alert" className="aw-banner aw-banner--critical">This task is unavailable.</p>
-        <Link to="/tasks">← Tasks</Link>
+        <Link className="aw-task-link" to="/tasks">← Tasks</Link>
       </section>
     );
   }
@@ -143,7 +157,7 @@ function ScopedTaskDetail({
         <div className="aw-surface aw-task-detail">
           <TaskSyncStatus stream={stream} />
           <p>
-            <Link to="/tasks">← Tasks</Link>
+            <Link className="aw-task-link" to="/tasks">← Tasks</Link>
           </p>
           <p>State: {task.data.status}</p>
           {task.data.hold ? <p>Scheduling held: {task.data.hold.reason}</p> : null}
