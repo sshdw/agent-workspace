@@ -19,7 +19,10 @@ type Page<T> = { items: T[]; next_cursor: string | null };
 type Capability = { status: string; permitted: boolean };
 type Negotiation = { capabilities: Record<string, Capability>; deployment_incarnation: string };
 type Draft = { taskId: string; revision: string; reason: string; key: string };
-type Scope = { workspace: string; project: string | null; session: string; incarnation: string };
+type Scope = { workspace: string; project: string | null; principal: string; session: string; incarnation: string };
+type DirectoryAccess = "ready" | "unverified" | "denied";
+const authorityLost = (error: unknown) =>
+  error instanceof HubRequestError && [401, 403, 404].includes(error.status);
 const processActions = ["lifecycle.pause", "lifecycle.stop", "lifecycle.kill"] as const;
 const eligible = (t: Task) => !t.hold && !["done", "failed", "cancelled"].includes(t.status);
 const subscribeOnline = (onChange: () => void) => onlineManager.subscribe(onChange);
@@ -38,17 +41,17 @@ function negotiateControls(scope: Scope, signal?: AbortSignal): Promise<Negotiat
 
 export function AgentsScreen() {
   const { workspaceId, projectId, identity, identityError } = useWorkspace();
-  if (!workspaceId || !identity || identityError) {
+  if (!workspaceId || !identity || authorityLost(identityError)) {
     return <section><h1>Agents and lineage</h1><p role="status">Select a workspace.</p></section>;
   }
-  const scope = { workspace: workspaceId, project: projectId, session: identity.web_session_id,
-    incarnation: identity.deployment_incarnation };
-  return <Directory key={JSON.stringify(scope)} scope={scope} />;
+  const scope = { workspace: workspaceId, project: projectId, principal: identity.principal_id,
+    session: identity.web_session_id, incarnation: identity.deployment_incarnation };
+  return <Directory key={JSON.stringify(scope)} scope={scope} sessionUnverified={!!identityError} />;
 }
 
-function usePage<T>(scope: Scope, resource: "agents" | "tasks") {
+function usePage<T>(scope: Scope, resource: "agents" | "tasks", enabled: boolean) {
   return useInfiniteQuery({
-    queryKey: ["agents-directory", resource, scope],
+    queryKey: ["agents-directory", resource, scope], enabled,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }): Promise<Page<T>> =>
       hubGet(resource === "agents" ? "/v1/workspaces/{workspace_id}/agents" : "/v1/workspaces/{workspace_id}/tasks", {
@@ -62,12 +65,15 @@ function usePage<T>(scope: Scope, resource: "agents" | "tasks") {
   });
 }
 
-function Directory({ scope }: { scope: Scope }) {
-  const agents = usePage<Agent>(scope, "agents");
+function Directory({ scope, sessionUnverified }: { scope: Scope; sessionUnverified: boolean }) {
+  const agents = usePage<Agent>(scope, "agents", !sessionUnverified);
+  const access: DirectoryAccess = authorityLost(agents.error) ? "denied"
+    : !sessionUnverified && agents.isSuccess ? "ready" : "unverified";
   const rows = agents.data?.pages.flatMap((page) => page.items) ?? [];
-  return (
-    <QueryState heading="Agents and lineage" isLoading={agents.isPending} error={agents.error}
-      isEmpty={false} emptyMessage="" onRetry={() => void agents.refetch()}>
+  return <>
+    <QueryState heading="Agents and lineage" isLoading={!sessionUnverified && agents.isPending}
+      error={sessionUnverified ? new Error("Could not verify the current session.") : agents.error}
+      isEmpty={false} emptyMessage="" onRetry={sessionUnverified ? undefined : () => void agents.refetch()}>
       <div className="aw-agents">
         {rows.length ? <ul aria-label="Registered agents" className="aw-agent-list">
           {rows.map((a) => <li className="aw-surface" key={a.agent_id}>
@@ -78,56 +84,87 @@ function Directory({ scope }: { scope: Scope }) {
         </ul> : <p role="status">No agents visible in this scope.</p>}
         {agents.hasNextPage && <button type="button" disabled={agents.isFetchingNextPage}
           onClick={() => void agents.fetchNextPage()}>Load more agents</button>}
-        <ProcessOptions scope={scope} />
       </div>
     </QueryState>
-  );
+    <ProcessOptions scope={scope} access={access} />
+  </>;
 }
 
-function ProcessOptions({ scope }: { scope: Scope }) {
+function ProcessOptions({ scope, access }: { scope: Scope; access: DirectoryAccess }) {
+  const readable = access === "ready";
   const negotiation = useQuery({
-    queryKey: ["agent-workspace-controls", scope], gcTime: 0, staleTime: 0, retry: false,
+    queryKey: ["agent-workspace-controls", scope], enabled: readable, gcTime: 0, staleTime: 0, retry: false,
     refetchInterval: 15000, refetchOnReconnect: "always",
     queryFn: ({ signal }) => negotiateControls(scope, signal),
   });
-  const reply = negotiation.data;
-  const caps = negotiation.isError || reply?.deployment_incarnation !== scope.incarnation ? undefined : reply.capabilities;
+  const reply = negotiation.isSuccess ? negotiation.data : undefined;
+  const sameIncarnation = reply?.deployment_incarnation === scope.incarnation;
+  const caps = sameIncarnation ? reply?.capabilities : undefined;
   const unsupported = processActions.every((action) => caps?.[action]?.status === "unsupported");
-  const canRequest = canHold(caps);
-  return <section className="aw-surface" aria-labelledby="aw-process-heading">
+  const canRequest = readable && canHold(caps);
+  const denied = access === "denied" || authorityLost(negotiation.error) ||
+    (!!reply && (!sameIncarnation || caps?.["tasks.pause"]?.permitted === false));
+  return <section hidden={!readable} className="aw-surface aw-agents" aria-labelledby="aw-process-heading">
     <h2 id="aw-process-heading">{unsupported ? "Process control unavailable" : "Process control"}</h2>
     {unsupported ? <p>Pausing, stopping or killing an external process is unsupported in this API mode.</p>
       : <p>{negotiation.isPending ? "Checking Hub capabilities…" :
         "No verified process controller or exact process binding is available on this screen."}</p>}
     {negotiation.isError && <button type="button" onClick={() => void negotiation.refetch()}>Retry capability check</button>}
-    {canRequest ? <HoldSelector scope={scope} /> : !negotiation.isPending && <p>No scheduling alternative is confirmed for this session.</p>}
+    {!canRequest && !negotiation.isPending && <p>No scheduling alternative is confirmed for this session.</p>}
+    {!denied && <HoldSelector scope={scope} available={canRequest} />}
   </section>;
 }
 
-function HoldSelector({ scope }: { scope: Scope }) {
-  const tasks = usePage<Task>(scope, "tasks");
+function HoldSelector({ scope, available }: { scope: Scope; available: boolean }) {
+  const tasks = usePage<Task>(scope, "tasks", available);
   const [id, setId] = useState("");
-  if (tasks.isPending) return <p role="status">Checking tasks in scope…</p>;
-  if (tasks.isError) return <p role="status">Could not confirm tasks in scope. <button type="button"
-    onClick={() => void tasks.refetch()}>Refresh tasks</button></p>;
-  const rows = tasks.data.pages.flatMap((page) => page.items);
+  const listReady = available && tasks.isSuccess;
+  const rows = listReady ? tasks.data.pages.flatMap((page) => page.items) : [];
   const selected = rows.find((t) => t.task_id === id);
+  // A successful list can lose a row without denying access (e.g. a change in
+  // pagination). Treat absence as unverified and let a canonical GET decide.
+  const checkMissing = listReady && !!id && !selected;
+  const canonical = useQuery({
+    queryKey: ["hold-intent-target", scope, id], enabled: checkMissing, retry: false, gcTime: 0,
+    refetchInterval: checkMissing ? 4000 : false,
+    queryFn: async ({ signal }): Promise<Task> => {
+      try {
+        return await hubGet("/v1/workspaces/{workspace_id}/tasks/{task_id}", {
+          params: { path: { workspace_id: scope.workspace, task_id: id } }, cache: "no-store", signal,
+        });
+      } catch (error) {
+        // Clear this selection as soon as the live denial arrives. A list
+        // recovery can race with Query's notification of the cached error.
+        if (!signal.aborted && authorityLost(error)) setId((active) => active === id ? "" : active);
+        throw error;
+      }
+    },
+  });
+  const denied = authorityLost(tasks.error) || (checkMissing && authorityLost(canonical.error));
+  useEffect(() => { if (denied) setId(""); }, [denied]);
   const choices = rows.filter((t) => eligible(t) || t.task_id === selected?.task_id);
   return <>
-    <h3>Task scheduling</h3>
-    <p>A scheduling hold blocks new claims. It does not pause or stop an external process.</p>
-    {choices.length ? <label>Task to hold
-      <select value={selected?.task_id ?? ""} onChange={(e) => setId(e.target.value)}>
-        <option value="">Select a task</option>
-        {choices.map((t) => <option key={t.task_id} value={t.task_id}>{t.title}</option>)}
-      </select></label> : <p>No eligible task in the current results.</p>}
-    {tasks.hasNextPage && <button type="button" disabled={tasks.isFetchingNextPage}
-      onClick={() => void tasks.fetchNextPage()}>Load more tasks</button>}
-    {selected && <HoldForm key={selected.task_id} scope={scope} task={selected} />}
+    {available && tasks.isPending && <p role="status">Checking tasks in scope…</p>}
+    {available && tasks.isError && <p role="status">Could not confirm tasks in scope. <button type="button"
+      onClick={() => void tasks.refetch()}>Refresh tasks</button></p>}
+    {listReady && !denied && <>
+      <h3>Task scheduling</h3>
+      <p>A scheduling hold blocks new claims. It does not pause or stop an external process.</p>
+      {choices.length ? <label>Task to hold
+        <select value={selected?.task_id ?? ""} onChange={(e) => setId(e.target.value)}>
+          <option value="">Select a task</option>
+          {choices.map((t) => <option key={t.task_id} value={t.task_id}>{t.title}</option>)}
+        </select></label> : <p>No eligible task in the current results.</p>}
+      {tasks.hasNextPage && <button type="button" disabled={tasks.isFetchingNextPage}
+        onClick={() => void tasks.fetchNextPage()}>Load more tasks</button>}
+    </>}
+    {/* Preserve the original intent in memory through transient projection
+        failures, without mounting authorized data or controls until recovery. */}
+    {!!id && !denied && <HoldForm key={id} scope={scope} task={selected ?? null} />}
   </>;
 }
 
-function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
+function HoldForm({ scope, task }: { scope: Scope; task: Task | null }) {
   const { workspace, session } = scope;
   const cache = useQueryClient();
   const [reason, setReason] = useState("");
@@ -148,11 +185,14 @@ function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
   }, []);
   const taskLink = useRef<HTMLAnchorElement>(null);
   const restoreTrigger = useRef(false);
+  const visible = task !== null;
+  useEffect(() => { if (!visible) attempt.current?.abort(); }, [visible]);
   useEffect(() => {
+    if (!visible) return;
     if (followUp === "reconcile") taskLink.current?.focus();
     else if (draft && !retryAt && online) confirmButton.current?.focus();
     else if (restoreTrigger.current) { trigger.current?.focus(); restoreTrigger.current = false; }
-  }, [draft, followUp, retryAt, online]);
+  }, [draft, followUp, retryAt, online, visible]);
   useEffect(() => {
     if (!retryAt) return;
     let timer: number | undefined;
@@ -165,7 +205,7 @@ function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
     return () => window.clearTimeout(timer);
   }, [retryAt]);
   async function submit(original: Draft) {
-    if (!isOnline() || attempt.current || pending || retryAt || followUp === "reconcile") return;
+    if (!task || !isOnline() || attempt.current || pending || retryAt || followUp === "reconcile") return;
     const controller = new AbortController();
     attempt.current = controller;
     setPending(true); setNotice("");
@@ -182,8 +222,9 @@ function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
       ]);
       if (controller.signal.aborted || !isOnline()) throw new Error("Preflight interrupted");
       if (controls.deployment_incarnation !== scope.incarnation) {
-        setFollowUp("reconcile");
+        setDenied(true); setDraft(null); setReason(""); setFollowUp("confirm");
         setNotice("The Hub deployment changed. No hold was sent. Check the current task before considering a new hold.");
+        void cache.invalidateQueries({ queryKey: ["identity"] });
         return;
       }
       if (!canHold(controls.capabilities) || current.task_id !== original.taskId) {
@@ -216,7 +257,7 @@ function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
       void cache.invalidateQueries({ queryKey: ["task-detail", session, workspace, original.taskId] });
     } catch (error) {
       const response = error instanceof HubRequestError ? error : undefined;
-      if (!sent && ![401,403,404].includes(response?.status ?? 0)) {
+      if (!sent && !authorityLost(response)) {
         setNotice(followUp === "retry"
           ? "Could not recheck access. No retry was sent; the original outcome is still unconfirmed."
           : "Could not recheck access. No hold was sent. Reconnect and check again.");
@@ -235,7 +276,7 @@ function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
         setNotice(stillPending ? "This hold request is still pending at the Hub. Retry the same request to confirm the outcome."
           : "Outcome unknown. Retry the same request to confirm with the Hub.");
       } else {
-        const lost = [401,403,404].includes(response.status);
+        const lost = authorityLost(response);
         setDenied(lost);
         if (lost) {
           setDraft(null); setReason(""); setFollowUp("confirm");
@@ -255,6 +296,7 @@ function HoldForm({ scope, task }: { scope: Scope; task: Task }) {
       setPending(false);
     }
   }
+  if (!task) return null;
   return <div>
     {notice && <p role="status">{notice}</p>}
     {!online && <p role="status">Offline. Reconnect before submitting or retrying a hold.</p>}
