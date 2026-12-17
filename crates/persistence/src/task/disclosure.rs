@@ -788,6 +788,29 @@ pub(super) async fn gate_project(
     at: OffsetDateTime,
     deadline: &mut OffsetDateTime,
 ) -> Result<(), TaskFailure> {
+    gate_project_actions(
+        tx,
+        actor,
+        workspace,
+        project,
+        &[Action::TasksRead, action],
+        at,
+        deadline,
+    )
+    .await
+}
+
+/// Require only the actions belonging to the projected entity kind, always
+/// bounded by the actor's ceiling and its owner's direct current grants.
+pub(super) async fn gate_project_actions(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    workspace: Uuid,
+    project: Uuid,
+    actions: &[Action],
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<(), TaskFailure> {
     let allowed: Option<String> = sqlx::query_scalar(
         "SELECT visibility FROM aw.projects
          WHERE workspace_id = $1 AND project_id = $2 AND archived_at IS NULL",
@@ -797,7 +820,7 @@ pub(super) async fn gate_project(
     .fetch_optional(&mut **tx)
     .await
     .map_err(unavailable)?;
-    if !actor.allows(Action::TasksRead) || !actor.allows(action) {
+    if actions.iter().any(|action| !actor.allows(*action)) {
         return Err(TaskFailure::PermissionDenied);
     }
     match allowed.as_deref() {
@@ -820,7 +843,7 @@ pub(super) async fn gate_project(
     .fetch_all(&mut **tx)
     .await
     .map_err(unavailable)?;
-    for action in [Action::TasksRead, action] {
+    for &action in actions {
         // Cover this action by a proved direct grant with the longest
         // remaining term. NULL expires_at means it is valid indefinitely.
         let expiry = grants

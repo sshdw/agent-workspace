@@ -2,7 +2,7 @@
 
 use aw_application::knowledge::{
     CreateKnowledge, KnowledgeStore, KnowledgeText, KnowledgeTransition, ObjectRef, ReadKnowledge,
-    ReviseKnowledge, SearchKnowledge, SupersedeKnowledge,
+    ReviseKnowledge, SupersedeKnowledge,
 };
 use aw_application::task::TaskFailure;
 use axum::{
@@ -58,107 +58,7 @@ pub fn routes() -> Router<health::HubState> {
             "/v1/workspaces/{workspace_id}/knowledge/{knowledge_id}/supersede",
             post(supersede_knowledge),
         )
-        .route("/v1/workspaces/{workspace_id}/search", get(search))
-}
-
-struct SearchQuery {
-    q: String,
-    kind: Option<String>,
-    project_id: Option<Uuid>,
-}
-
-fn search_query(raw: Option<&str>) -> Result<SearchQuery, TaskFailure> {
-    let mut query = None;
-    let mut kind = None;
-    let mut project_id = None;
-    for pair in raw.unwrap_or("").split('&').filter(|pair| !pair.is_empty()) {
-        let (key, value) = pair.split_once('=').ok_or(TaskFailure::InvalidRequest)?;
-        let value = percent_decode(value)?;
-        match key {
-            "q" if query.is_none() => query = Some(value),
-            "kind" if kind.is_none() => kind = Some(value),
-            "project_id" if project_id.is_none() => {
-                let id = Uuid::parse_str(&value).map_err(|_| TaskFailure::InvalidRequest)?;
-                if value != id.to_string() {
-                    return Err(TaskFailure::InvalidRequest);
-                }
-                project_id = Some(id);
-            }
-            _ => return Err(TaskFailure::InvalidRequest),
-        }
-    }
-    Ok(SearchQuery {
-        q: query.ok_or(TaskFailure::InvalidRequest)?,
-        kind,
-        project_id,
-    })
-}
-
-fn percent_decode(value: &str) -> Result<String, TaskFailure> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'%' if index + 2 < bytes.len() => {
-                let hi = hex_nibble(bytes[index + 1])?;
-                let lo = hex_nibble(bytes[index + 2])?;
-                out.push((hi << 4) | lo);
-                index += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                index += 1;
-            }
-            byte if byte.is_ascii_graphic() || byte == b' ' => {
-                out.push(byte);
-                index += 1;
-            }
-            _ => return Err(TaskFailure::InvalidRequest),
-        }
-    }
-    String::from_utf8(out).map_err(|_| TaskFailure::InvalidRequest)
-}
-
-fn hex_nibble(byte: u8) -> Result<u8, TaskFailure> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(TaskFailure::InvalidRequest),
-    }
-}
-
-async fn search(
-    State(state): State<health::HubState>,
-    Path(workspace_id): Path<Uuid>,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-) -> Response {
-    let query = match search_query(uri.query()) {
-        Ok(query) => query,
-        Err(error) => {
-            let request_id = health::request_id(&state);
-            return task::task_fail(&request_id, error);
-        }
-    };
-    let (request_id, proof) = match read_preface(&state, &headers).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    into_response(
-        &request_id,
-        state
-            .knowledge
-            .search(SearchKnowledge {
-                proof,
-                workspace_id: *workspace_id.as_bytes(),
-                query: query.q,
-                kind: query.kind,
-                project_id: query.project_id.map(|id| *id.as_bytes()),
-            })
-            .await,
-    )
+        .route("/v1/workspaces/{workspace_id}/search", get(task::list_search))
 }
 
 async fn create_knowledge(

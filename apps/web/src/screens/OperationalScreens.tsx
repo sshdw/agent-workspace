@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { hubGet } from "../api/client.ts";
@@ -475,63 +474,4 @@ export function SettingsScreen() {
   );
 }
 
-export function SearchScreen() {
-  const { workspaceId, projectId } = useWorkspace();
-  const [term, setTerm] = useStateQuery();
-  const query = useQuery({
-    queryKey: ["search", workspaceId, projectId, term],
-    enabled: wsEnabled(workspaceId) && term.length >= 2,
-    queryFn: () =>
-      hubGet("/v1/workspaces/{workspace_id}/search", {
-        params: {
-          path: { workspace_id: workspaceId! },
-          query: {
-            q: term,
-            ...(projectId ? { project_id: projectId } : {}),
-            limit: 40,
-          },
-        },
-      }),
-  });
-  return (
-    <section aria-labelledby="search-heading">
-      <h1 id="search-heading">Search</h1>
-      {!workspaceId ? <p role="status">Select a workspace.</p> : null}
-      <form
-        className="aw-surface"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void query.refetch();
-        }}
-      >
-        <label>
-          Query
-          <input value={term} onChange={(e) => setTerm(e.target.value)} minLength={2} required />
-        </label>
-        <button type="submit">Search</button>
-      </form>
-      {query.isLoading ? <p role="status">Loading…</p> : null}
-      {query.error ? (
-        <div role="alert">
-          {query.error instanceof Error ? query.error.message : "Search failed"}
-        </div>
-      ) : null}
-      {query.data ? (
-        <ul>
-          {(query.data.items ?? []).map((hit: any) => (
-            <li key={`${hit.ref.kind}-${hit.ref.id}`}>
-              {hit.ref.kind}: {hit.title ?? hit.ref.id}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {query.data && (query.data.items?.length ?? 0) === 0 ? (
-        <p role="status">No results in scope.</p>
-      ) : null}
-    </section>
-  );
-}
-
-function useStateQuery(): [string, (v: string) => void] {
-  return useState("");
-}
+export { SearchScreen } from "./SearchScreen.tsx";

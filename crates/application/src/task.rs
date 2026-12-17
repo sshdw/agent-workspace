@@ -228,6 +228,12 @@ pub enum TaskCollection {
     Reviews {
         task_id: [u8; 16],
     },
+    /// Search authorized titles/content through the same finite-disclosure fence.
+    Search {
+        query: String,
+        kind: Option<String>,
+        project_id: Option<[u8; 16]>,
+    },
 }
 
 pub struct ListTaskPage {

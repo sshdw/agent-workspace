@@ -67,14 +67,6 @@ pub struct ReadKnowledge {
     pub knowledge_version_id: Option<[u8; 16]>,
 }
 
-pub struct SearchKnowledge {
-    pub proof: Proof,
-    pub workspace_id: [u8; 16],
-    pub query: String,
-    pub kind: Option<String>,
-    pub project_id: Option<[u8; 16]>,
-}
-
 pub trait KnowledgeStore: Clone + Send + Sync + 'static {
     fn create_knowledge(
         &self,
@@ -109,10 +101,5 @@ pub trait KnowledgeStore: Clone + Send + Sync + 'static {
     fn read_knowledge(
         &self,
         command: ReadKnowledge,
-    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
-
-    fn search(
-        &self,
-        command: SearchKnowledge,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

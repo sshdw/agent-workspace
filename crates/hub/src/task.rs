@@ -908,6 +908,48 @@ fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
     Ok(id)
 }
 
+enum CollectionRoute {
+    Tasks,
+    Reviews(Uuid),
+    Search,
+}
+
+fn percent_decode(value: &str) -> Result<String, TaskFailure> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hi = hex_nibble(bytes[index + 1])?;
+                let lo = hex_nibble(bytes[index + 2])?;
+                out.push((hi << 4) | lo);
+                index += 3;
+            }
+            b'%' => return Err(TaskFailure::InvalidRequest),
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte if byte.is_ascii_graphic() || byte == b' ' => {
+                out.push(byte);
+                index += 1;
+            }
+            _ => return Err(TaskFailure::InvalidRequest),
+        }
+    }
+    String::from_utf8(out).map_err(|_| TaskFailure::InvalidRequest)
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, TaskFailure> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(TaskFailure::InvalidRequest),
+    }
+}
+
 async fn list_tasks(
     State(state): State<health::HubState>,
     path: Result<Path<String>, PathRejection>,
@@ -916,7 +958,7 @@ async fn list_tasks(
 ) -> Response {
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
-        .and_then(|Path(workspace_id)| Ok((page_uuid(&workspace_id)?, None)));
+        .and_then(|Path(workspace_id)| Ok((page_uuid(&workspace_id)?, CollectionRoute::Tasks)));
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -929,8 +971,23 @@ pub(super) async fn list_reviews(
     let ids =
         path.map_err(|_| TaskFailure::InvalidRequest)
             .and_then(|Path((workspace_id, task_id))| {
-                Ok((page_uuid(&workspace_id)?, Some(page_uuid(&task_id)?)))
+                Ok((
+                    page_uuid(&workspace_id)?,
+                    CollectionRoute::Reviews(page_uuid(&task_id)?),
+                ))
             });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_search(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Search)));
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -938,9 +995,9 @@ async fn list_page(
     state: &health::HubState,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-    ids: Result<(Uuid, Option<Uuid>), TaskFailure>,
+    ids: Result<(Uuid, CollectionRoute), TaskFailure>,
 ) -> Response {
-    let (workspace_id, task_id) = match ids {
+    let (workspace_id, route) = match ids {
         Ok(ids) => ids,
         Err(error) => return task_fail(&health::request_id(state), error),
     };
@@ -960,7 +1017,7 @@ async fn list_page(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let command = match page_command(state, proof, uri, workspace_id, task_id) {
+    let command = match page_command(state, proof, uri, workspace_id, route) {
         Ok(command) => command,
         Err(error) => return task_fail(&request_id, error),
     };
@@ -981,7 +1038,7 @@ fn page_command(
     proof: Proof,
     uri: &axum::http::Uri,
     workspace_id: Uuid,
-    task_id: Option<Uuid>,
+    route: CollectionRoute,
 ) -> Result<ListTaskPage, TaskFailure> {
     let invalid = TaskFailure::InvalidRequest;
     let mut params = std::collections::BTreeMap::new();
@@ -997,7 +1054,24 @@ fn page_command(
         }
     }
     let parse_id = |value: &str| page_uuid(value).map(|id| *id.as_bytes());
-    let target = if let Some(id) = task_id {
+    let target = if matches!(route, CollectionRoute::Search) {
+        let query = percent_decode(params.remove("q").ok_or(invalid)?)?;
+        if !(1..=200).contains(&query.chars().count()) || query.contains('\0') {
+            return Err(invalid);
+        }
+        let kind = params.remove("kind").map(percent_decode).transpose()?;
+        if let Some(kind) = kind.as_deref()
+            && !matches!(kind, "task" | "knowledge" | "artifact")
+            && aw_domain::knowledge::parse_kind(kind).is_none()
+        {
+            return Err(invalid);
+        }
+        TaskCollection::Search {
+            query,
+            kind,
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if let CollectionRoute::Reviews(id) = route {
         TaskCollection::Reviews {
             task_id: *id.as_bytes(),
         }

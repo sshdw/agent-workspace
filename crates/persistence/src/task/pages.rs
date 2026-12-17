@@ -1,4 +1,6 @@
-//! Authorized task and review collections. Neither endpoint is a ready-work query.
+//! Authorized task, review, and search collections with scoped keyset pagination.
+mod search;
+
 use super::*;
 use aw_application::task::{ListTaskPage, TaskCollection};
 
@@ -100,6 +102,11 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
+            TaskCollection::Search {
+                query,
+                kind,
+                project_id,
+            } => json!(["search", query, kind, project_id]),
         };
         let mut signer = Hmac::<Sha256>::new_from_slice(&command.cursor_key)
             .map_err(|_| TaskFailure::Unavailable)?;
@@ -145,7 +152,12 @@ impl Page {
         access: &Access,
         deadline: &mut OffsetDateTime,
     ) -> Result<String, TaskFailure> {
-        if !access.allows(Action::TasksRead) {
+        let is_search = matches!(self.target, TaskCollection::Search { .. });
+        if !access.allows(if is_search {
+            Action::WorkspaceRead
+        } else {
+            Action::TasksRead
+        }) {
             return Err(TaskFailure::PermissionDenied);
         }
         let at = decision_time(tx).await?;
@@ -170,7 +182,8 @@ impl Page {
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
-            TaskCollection::Tasks { project_id, .. } => project_id.map(uuid_of),
+            TaskCollection::Tasks { project_id, .. }
+            | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
             TaskCollection::Reviews { task_id } => Some(
                 sqlx::query_scalar(
                     "SELECT project_id FROM aw.tasks
@@ -193,8 +206,18 @@ impl Page {
         };
         // Apply the shared, owner-bounded gate before sorting, including the
         // overflow row. Hidden explicit targets are not empty successful pages.
+        let mut searchable = search::Projects::new(self.workspace);
         let mut projects = Vec::new();
         for id in candidates {
+            if let TaskCollection::Search { kind, .. } = &self.target {
+                if searchable
+                    .admit(tx, access, id, kind.as_deref(), at, deadline)
+                    .await?
+                {
+                    projects.push(id);
+                }
+                continue;
+            }
             match disclosure::gate_project(
                 tx,
                 access,
@@ -259,10 +282,14 @@ impl Page {
             )?;
             active.push((project, grant, expiry));
         }
-        if filter.is_some_and(|id| unsupported.contains(&id)) {
+        if !is_search && filter.is_some_and(|id| unsupported.contains(&id)) {
             return Err(TaskFailure::NotFound);
         }
         projects.retain(|id| !unsupported.contains(id));
+        if is_search {
+            searchable.retain(|id| !unsupported.contains(id));
+            authority.update(&fingerprint("search-projects", &json!(searchable.by_kind))?);
+        }
         authority.update(&fingerprint("projects", &json!(projects))?);
         for (project, grant, expiry) in active {
             if !unsupported.contains(&project) {
@@ -307,6 +334,21 @@ impl Page {
             }
             TaskCollection::Reviews { task_id } => {
                 reviews(tx, &page, after, uuid_of(*task_id)).await
+            }
+            TaskCollection::Search { query, kind, .. } => {
+                search::hits(
+                    tx,
+                    &page,
+                    after,
+                    &searchable,
+                    access,
+                    search::Filter {
+                        project: filter,
+                        query,
+                        kind: kind.as_deref(),
+                    },
+                )
+                .await
             }
         }
     }
