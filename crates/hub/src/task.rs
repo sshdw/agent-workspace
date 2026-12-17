@@ -908,7 +908,9 @@ fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
     Ok(id)
 }
 
+#[derive(Clone, Copy)]
 enum CollectionRoute {
+    Agents,
     Tasks,
     Reviews(Uuid),
     Search,
@@ -948,6 +950,18 @@ fn hex_nibble(byte: u8) -> Result<u8, TaskFailure> {
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(TaskFailure::InvalidRequest),
     }
+}
+
+pub(super) async fn list_agents(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Agents)));
+    list_page(&state, &headers, &uri, ids).await
 }
 
 async fn list_tasks(
@@ -1054,7 +1068,11 @@ fn page_command(
         }
     }
     let parse_id = |value: &str| page_uuid(value).map(|id| *id.as_bytes());
-    let target = if matches!(route, CollectionRoute::Search) {
+    let target = if let CollectionRoute::Agents = route {
+        TaskCollection::Agents {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if matches!(route, CollectionRoute::Search) {
         let query = percent_decode(params.remove("q").ok_or(invalid)?)?;
         if !(1..=200).contains(&query.chars().count()) || query.contains('\0') {
             return Err(invalid);

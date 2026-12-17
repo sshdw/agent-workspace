@@ -116,46 +116,7 @@ export function ReviewsGitScreen() {
   );
 }
 
-export function AgentsScreen() {
-  const { workspaceId } = useWorkspace();
-  const query = useQuery({
-    queryKey: ["agents", workspaceId],
-    enabled: wsEnabled(workspaceId),
-    queryFn: () =>
-      hubGet("/v1/workspaces/{workspace_id}/agents", {
-        params: { path: { workspace_id: workspaceId! } },
-      }),
-  });
-  return (
-    <QueryState
-      heading="Agents and lineage"
-      isLoading={Boolean(workspaceId && query.isLoading)}
-      error={workspaceId ? query.error : new Error("Select a workspace.")}
-      isEmpty={Boolean(query.data && (query.data.items?.length ?? 0) === 0)}
-      emptyMessage="No agents registered."
-      onRetry={() => void query.refetch()}
-    >
-      <table className="aw-table">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Presence</th>
-            <th>Work state</th>
-          </tr>
-        </thead>
-        <tbody>
-          {(query.data?.items ?? []).map((a: any) => (
-            <tr key={a.agent_id}>
-              <td>{a.display_name}</td>
-              <td>{a.presence}</td>
-              <td>{a.work_state}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </QueryState>
-  );
-}
+export { AgentsScreen } from "./AgentsScreen.tsx";
 
 export function InboxScreen() {
   const { workspaceId } = useWorkspace();

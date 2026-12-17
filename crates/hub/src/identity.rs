@@ -77,7 +77,10 @@ pub fn routes() -> Router<health::HubState> {
             "/v1/workspaces/{workspace_id}/projects/{project_id}/grants/{project_grant_id}/revoke",
             post(revoke_grant),
         )
-        .route("/v1/workspaces/{workspace_id}/agents", post(register_agent))
+        .route(
+            "/v1/workspaces/{workspace_id}/agents",
+            get(crate::task::list_agents).post(register_agent),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}/children",
             post(register_child),

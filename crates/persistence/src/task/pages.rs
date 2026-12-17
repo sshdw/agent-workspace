@@ -1,10 +1,12 @@
-//! Authorized task, review, and search collections with scoped keyset pagination.
+//! Authorized agent, task, review, and search collections with scoped keyset pagination.
+mod agents;
 mod search;
 
 use super::*;
 use aw_application::task::{ListTaskPage, TaskCollection};
 
 pub(super) struct Page {
+    agent_cursor_until: OffsetDateTime,
     workspace: Uuid,
     target: TaskCollection,
     cursor: Option<String>,
@@ -95,6 +97,7 @@ impl Page {
             return Err(TaskFailure::InvalidRequest);
         }
         let scope = match &command.target {
+            TaskCollection::Agents { project_id } => json!(["agents", project_id]),
             TaskCollection::Tasks {
                 project_id,
                 status,
@@ -137,6 +140,7 @@ impl Page {
             ]),
         )?);
         Ok(Self {
+            agent_cursor_until: OffsetDateTime::now_utc() + Duration::minutes(15),
             workspace: uuid_of(command.workspace_id),
             target: command.target,
             cursor: command.cursor,
@@ -152,12 +156,13 @@ impl Page {
         access: &Access,
         deadline: &mut OffsetDateTime,
     ) -> Result<String, TaskFailure> {
-        let is_search = matches!(self.target, TaskCollection::Search { .. });
-        if !access.allows(if is_search {
-            Action::WorkspaceRead
-        } else {
-            Action::TasksRead
-        }) {
+        let is_search = matches!(&self.target, TaskCollection::Search { .. });
+        let read = match &self.target {
+            TaskCollection::Agents { .. } => Action::AgentsRead,
+            TaskCollection::Search { .. } => Action::WorkspaceRead,
+            TaskCollection::Tasks { .. } | TaskCollection::Reviews { .. } => Action::TasksRead,
+        };
+        if !access.allows(read) {
             return Err(TaskFailure::PermissionDenied);
         }
         let at = decision_time(tx).await?;
@@ -179,9 +184,22 @@ impl Page {
             }
             authority.update(&timestamp_micros(expiry).to_le_bytes());
         }
+        if let TaskCollection::Agents { project_id } = self.target {
+            return agents::project(
+                self,
+                tx,
+                access,
+                project_id.map(uuid_of),
+                at,
+                deadline,
+                authority,
+            )
+            .await;
+        }
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
+            TaskCollection::Agents { .. } => return Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
             TaskCollection::Reviews { task_id } => Some(
@@ -311,6 +329,7 @@ impl Page {
             .map(|raw| page.decode(raw))
             .transpose()?;
         match &self.target {
+            TaskCollection::Agents { .. } => Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks {
                 status,
                 agent_id,
