@@ -87,7 +87,13 @@ export function TaskReviewRequest(p: Props) {
       if (!c.signal.aborted) { client.setQueryData(key, "confirmed"); p.refresh(); }
     } catch (error) {
       if (c.signal.aborted) return;
-      if (issued && error instanceof HubRequestError && [400,401,403,404,409,422].includes(error.status)) {
+      // A 409 can mean the original write is still in progress. Only known
+      // pre-write conflicts may release the intent; unknown codes stay blocked.
+      if (issued && error instanceof HubRequestError && (
+        [400, 401, 403, 404, 422].includes(error.status) ||
+        (error.status === 409 && ["revision_conflict", "stale_fence", "scheduling_held",
+          "context_stale", "invalid_transition"].some((code) => code === error.code))
+      )) {
         try {
           sessionStorage.removeItem(storageKey);
           client.setQueryData(key, null);

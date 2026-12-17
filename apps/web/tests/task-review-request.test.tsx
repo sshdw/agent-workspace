@@ -1,3 +1,4 @@
+import { HubRequestError } from "../src/api/errors.ts";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -44,9 +45,13 @@ describe("ordinary review request", () => {
     expect(props.refresh).toHaveBeenCalledTimes(2);
     expect(mocks.post).toHaveBeenCalledTimes(1);
   });
-  it("does not start a second intent after a lost reply, reload and empty canonical read", async () => {
+  it.each([
+    ["lost reply", new TypeError("Connection lost")],
+    ["pending conflict", new HubRequestError(409, {error: {code: "operation_pending"}}, "Pending")],
+    ["untyped conflict", new HubRequestError(409, undefined, "Conflict")],
+  ])("keeps the original intent after %s, reload and empty canonical read", async (_label, error) => {
     const mounted = setup();
-    mocks.post.mockRejectedValue(new TypeError("Connection lost"));
+    mocks.post.mockRejectedValue(error);
     await waitFor(() => expect(mounted.button).toBeEnabled());
     fireEvent.click(mounted.button);
     await screen.findByText(/outcome is not confirmed/);
@@ -60,6 +65,15 @@ describe("ordinary review request", () => {
     fireEvent.click(button);
     expect(mocks.post).toHaveBeenCalledTimes(1);
     expect(sessionStorage.getItem(sessionStorage.key(0)!)).toBe(original);
+  });
+  it("releases a definite pre-write revision conflict", async () => {
+    const { button } = setup();
+    mocks.post.mockRejectedValue(new HubRequestError(409, {error: {code: "revision_conflict"}}, "Revision changed"));
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await screen.findByText(/Hub declined the request/);
+    expect(sessionStorage.length).toBe(0);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
   });
   it.each([["viewer", "workspace"], ["owner", "restricted"]])("does not offer writes for %s / %s", async (role, visibility) => {
     const { button } = setup(role, visibility);
