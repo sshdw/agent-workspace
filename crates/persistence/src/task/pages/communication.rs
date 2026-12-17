@@ -1,0 +1,253 @@
+//! Finite inbox reads: a persisted delivery is not proof of linked-object or message access.
+use super::*;
+
+type ProjectScopes = [Vec<Uuid>; 4];
+const PROJECT: usize = 0;
+const TASK: usize = 1;
+const MESSAGE: usize = 2;
+const EVENT: usize = 3;
+
+/// Classify projects once for this recipient and action. A historical target or
+/// group expansion is never enough by itself. Unsupported grant dimensions or
+/// lineage cannot silently widen a project grant to this operation.
+async fn scopes(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    actor: &Access,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+    authority: &mut Hmac<Sha256>,
+) -> Result<ProjectScopes, TaskFailure> {
+    let grants = sqlx::query(
+        "SELECT project_id, grant_id, revision, permission_scope, expires_at, parent_grant_id
+         FROM aw.project_grants WHERE workspace_id=$1 AND (principal_id=$2 OR principal_id=$3)
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>$4)
+         ORDER BY project_id, grant_id",
+    )
+    .bind(workspace)
+    .bind(actor.principal_id)
+    .bind(actor.owner_principal_id)
+    .bind(at)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let mut unsupported = std::collections::BTreeSet::new();
+    for row in grants {
+        let project: Uuid = row.try_get("project_id").map_err(unavailable)?;
+        let grant: Value = row.try_get("permission_scope").map_err(unavailable)?;
+        let parent: Option<Uuid> = row.try_get("parent_grant_id").map_err(unavailable)?;
+        if parent.is_some() || !action_list_only(&grant) {
+            unsupported.insert(project);
+        }
+        let id: Uuid = row.try_get("grant_id").map_err(unavailable)?;
+        let revision: i64 = row.try_get("revision").map_err(unavailable)?;
+        let expiry: Option<OffsetDateTime> = row.try_get("expires_at").map_err(unavailable)?;
+        authority.update(&fingerprint(
+            "inbox-grant",
+            &json!([
+                project,
+                id,
+                revision,
+                grant,
+                expiry.map(timestamp_micros),
+                parent
+            ]),
+        )?);
+    }
+    let projects: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT project_id FROM aw.projects WHERE workspace_id=$1 AND archived_at IS NULL ORDER BY project_id",
+    ).bind(workspace).fetch_all(&mut **tx).await.map_err(unavailable)?;
+    let mut out: ProjectScopes = Default::default();
+    for project in projects {
+        if unsupported.contains(&project) {
+            continue;
+        }
+        for (index, actions) in [
+            (PROJECT, &[Action::ProjectsRead][..]),
+            (TASK, &[Action::TasksRead][..]),
+            (MESSAGE, &[Action::MessagesRead][..]),
+            (EVENT, &[Action::EventsRead, Action::TasksRead][..]),
+        ] {
+            if !actions.iter().all(|a| actor.allows(*a)) {
+                continue;
+            }
+            match disclosure::gate_collection_project_actions(
+                tx, actor, workspace, project, actions, at, deadline,
+            )
+            .await
+            {
+                Ok(()) => out[index].push(project),
+                Err(TaskFailure::PermissionDenied | TaskFailure::NotFound) => (),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    authority.update(&fingerprint("inbox-projects", &json!(out))?);
+    Ok(out)
+}
+
+pub(super) async fn inbox(
+    query: &Page,
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+    mut authority: Hmac<Sha256>,
+) -> Result<String, TaskFailure> {
+    let allowed = scopes(tx, query.workspace, actor, at, deadline, &mut authority).await?;
+    let groups: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT m.group_id FROM aw.workspace_group_members m JOIN aw.workspace_groups g USING(workspace_id,group_id)
+         WHERE m.workspace_id=$1 AND m.principal_id=$2 AND g.archived_at IS NULL ORDER BY m.group_id",
+    ).bind(query.workspace).bind(actor.principal_id).fetch_all(&mut **tx).await.map_err(unavailable)?;
+    authority.update(&fingerprint("inbox-groups", &json!(groups))?);
+    let page = BoundPage {
+        workspace: query.workspace,
+        limit: query.limit,
+        signer: &query.signer,
+        scope: authority.finalize().into_bytes().into(),
+    };
+    let after = query
+        .cursor
+        .as_deref()
+        .map(|v| page.decode(v))
+        .transpose()?;
+    let until = after.as_ref().map_or(query.agent_cursor_until, |k| k.1);
+    if until <= at {
+        return Err(TaskFailure::Gone("cursor_expired"));
+    }
+    *deadline = (*deadline).min(until);
+    // The key is only an already-disclosed inbox UUID. All joins and audience checks
+    // precede LIMIT, including the extra row. Never return message bodies, event
+    // payloads, source positions, another recipient's ID, or a hidden target ID.
+    let rows = sqlx::query(INBOX)
+        .bind(query.workspace)
+        .bind(actor.principal_id)
+        .bind(&allowed[PROJECT])
+        .bind(&allowed[TASK])
+        .bind(&allowed[MESSAGE])
+        .bind(&allowed[EVENT])
+        .bind(actor.allows(Action::MessagesRead))
+        .bind(actor.allows(Action::WorkspaceRead))
+        .bind(&groups)
+        .bind(after.as_ref().map(|k| k.2))
+        .bind(query.limit + 1)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    let more = rows.len() > query.limit as usize;
+    let mut items = Vec::new();
+    let mut last = None;
+    for row in rows.into_iter().take(query.limit as usize) {
+        let id: Uuid = row.try_get("inbox_item_id").map_err(unavailable)?;
+        let delivered: Option<OffsetDateTime> = row.try_get("delivered_at").map_err(unavailable)?;
+        let read: Option<OffsetDateTime> = row.try_get("read_at").map_err(unavailable)?;
+        let processed: Option<OffsetDateTime> = row.try_get("processed_at").map_err(unavailable)?;
+        let expired: Option<OffsetDateTime> =
+            row.try_get("processing_expired_at").map_err(unavailable)?;
+        let ack: bool = row.try_get("requires_ack").map_err(unavailable)?;
+        let mut item = json!({
+            "inbox_item_id": id, "revision": row.try_get::<i64,_>("revision").map_err(unavailable)?.to_string(),
+            "kind": row.try_get::<String,_>("kind").map_err(unavailable)?,
+            "linked_entity": {"kind": row.try_get::<String,_>("link_kind").map_err(unavailable)?,
+                              "id": row.try_get::<Uuid,_>("link_id").map_err(unavailable)?},
+            "created_at": format_ts(row.try_get("created_at").map_err(unavailable)?), "requires_ack": ack,
+            "delivery_status": if delivered.is_some() {"delivered"} else {"pending"},
+            "read_status": if read.is_some() {"read"} else {"unread"},
+            "processing_status": if !ack {"not_required"} else if processed.is_some() {"acknowledged"}
+                else if expired.is_some() {"expired"} else {"pending"}
+        });
+        for (key, value) in [
+            ("delivered_at", delivered),
+            ("read_at", read),
+            ("acknowledged_at", processed),
+            ("processing_expired_at", expired),
+        ] {
+            if let Some(v) = value {
+                item[key] = json!(format_ts(v));
+            }
+        }
+        if let Some(e) = row
+            .try_get::<Option<Uuid>, _>("event_id")
+            .map_err(unavailable)?
+        {
+            item["event_id"] = json!(e);
+        }
+        items.push(item);
+        last = Some(Key(0, until, id));
+    }
+    Ok(page.finish(items, if more { last.as_ref() } else { None }))
+}
+
+// Only canonical targets with an implemented current ACL participate. Unknown,
+// deleted, redacted or unprojectable required references are omitted, never
+// manufactured from a historical UUID. A compacted event can leave a durable
+// Inbox obligation if its separately stored canonical task is still reachable
+// with task and event authority. Only a currently proved live event contributes
+// a wire event ID. Do not use this fallback for a live hidden/mismatched source.
+// Restrict recursive message checks to this recipient's deliveries and ancestors.
+const INBOX: &str = "
+WITH RECURSIVE deliveries AS (
+    SELECT * FROM aw.inbox_items WHERE workspace_id=$1 AND recipient_principal_id=$2
+      AND ($10::uuid IS NULL OR inbox_item_id>$10)
+), entities(kind,id,project) AS (
+    SELECT 'workspace'::text,$1::uuid,NULL::uuid WHERE $8
+    UNION ALL SELECT 'project',p.project_id,p.project_id FROM aw.projects p
+      WHERE p.workspace_id=$1 AND p.project_id=ANY($3) AND p.archived_at IS NULL
+    UNION ALL SELECT 'task',t.task_id,t.project_id FROM aw.tasks t
+      WHERE t.workspace_id=$1 AND t.project_id=ANY($4) AND t.archived_at IS NULL AND t.task_scope='{}'::jsonb
+), targets AS (
+    SELECT e.* FROM entities e JOIN aw.workspace_objects o ON o.workspace_id=$1 AND o.object_type=e.kind
+      AND o.object_id=e.id AND o.archived_at IS NULL AND
+      (o.project_id IS NOT DISTINCT FROM e.project OR (e.kind='project' AND o.project_id IS NULL))
+), needed_messages(id) AS (
+    SELECT source FROM deliveries i CROSS JOIN LATERAL
+      (VALUES (i.message_id),(CASE WHEN i.target_type='message' THEN i.target_id END)) a(source)
+      WHERE source IS NOT NULL
+    UNION SELECT m.parent_message_id FROM aw.messages m JOIN needed_messages n ON m.message_id=n.id
+      WHERE m.workspace_id=$1 AND m.parent_message_id IS NOT NULL
+), eligible_messages AS (
+    SELECT m.message_id,m.parent_message_id FROM aw.messages m JOIN needed_messages n ON n.id=m.message_id
+    WHERE m.workspace_id=$1 AND $7 AND m.redacted_at IS NULL
+      AND (m.project_id IS NULL OR m.project_id=ANY($5))
+      AND (m.task_id IS NULL OR EXISTS (SELECT FROM entities t WHERE t.kind='task'
+        AND t.id=m.task_id AND t.project=m.project_id))
+      AND ((m.audience='scope' AND (m.project_id IS NOT NULL OR $8)) OR
+        (m.audience='addressed' AND
+          (EXISTS (SELECT FROM aw.message_recipients r WHERE r.workspace_id=$1
+                   AND r.message_id=m.message_id AND r.recipient_principal_id=$2)
+           OR EXISTS (SELECT FROM aw.message_group_recipient_snapshots s WHERE s.workspace_id=$1
+                      AND s.message_id=m.message_id AND s.recipient_principal_id=$2 AND s.group_id=ANY($9)))))
+      AND NOT EXISTS (SELECT FROM (
+        SELECT target_type,target_id FROM aw.message_links WHERE workspace_id=$1 AND message_id=m.message_id
+        UNION ALL SELECT target_type,target_id FROM aw.message_mentions WHERE workspace_id=$1 AND message_id=m.message_id
+      ) l WHERE NOT EXISTS (SELECT FROM targets t WHERE t.kind=l.target_type AND t.id=l.target_id))
+), safe_messages(id) AS (
+    SELECT message_id FROM eligible_messages WHERE parent_message_id IS NULL
+    UNION SELECT m.message_id FROM eligible_messages m JOIN safe_messages p ON m.parent_message_id=p.id
+), event_sources AS (
+    SELECT e.event_id,e.event_type,e.schema_version,e.aggregate_type,e.aggregate_id,e.project_id
+    FROM aw.outbox_events e WHERE e.workspace_id=$1
+      AND EXISTS (SELECT FROM deliveries i WHERE i.event_id=e.event_id)
+), safe_events AS (
+    SELECT e.event_id,t.kind,t.id FROM event_sources e JOIN entities t ON t.kind='task'
+      AND t.id=e.aggregate_id AND t.project=e.project_id
+    WHERE e.event_type='task.changed' AND e.schema_version=1 AND e.aggregate_type='task'
+      AND e.project_id=ANY($6)
+)
+SELECT i.inbox_item_id,i.revision,i.kind,e.event_id,i.created_at,i.delivered_at,i.read_at,
+       i.requires_ack,i.processed_at,i.processing_expired_at,
+       COALESCE(i.target_type,CASE WHEN m.id IS NOT NULL THEN 'message' END,e.kind) AS link_kind,
+       COALESCE(i.target_id,m.id,e.id) AS link_id
+FROM deliveries i
+LEFT JOIN targets t ON t.kind=i.target_type AND t.id=i.target_id
+LEFT JOIN safe_messages m ON m.id=i.message_id
+LEFT JOIN event_sources source ON source.event_id=i.event_id
+LEFT JOIN safe_events e ON e.event_id=i.event_id
+WHERE (i.message_id IS NULL OR m.id IS NOT NULL)
+  AND (i.event_id IS NULL
+    OR (e.event_id IS NOT NULL AND (i.target_id IS NULL OR (i.target_type=e.kind AND i.target_id=e.id)))
+    OR (source.event_id IS NULL AND t.kind='task' AND t.project=ANY($6)))
+  AND (i.target_id IS NULL OR t.id IS NOT NULL OR (i.target_type='message' AND EXISTS (
+    SELECT FROM safe_messages sm JOIN aw.workspace_objects o ON o.workspace_id=$1 AND o.object_type='message'
+      AND o.object_id=sm.id AND o.archived_at IS NULL WHERE sm.id=i.target_id)))
+ORDER BY i.inbox_item_id LIMIT $11";

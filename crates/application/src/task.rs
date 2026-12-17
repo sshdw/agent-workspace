@@ -219,6 +219,12 @@ pub struct CreateTask {
 
 /// Collection reads share the same read fence, not the ready-work eligibility filter.
 pub enum TaskCollection {
+    Inbox,
+    Projects,
+    ExternalOperations {
+        project_id: Option<[u8; 16]>,
+        task_id: Option<[u8; 16]>,
+    },
     Agents {
         project_id: Option<[u8; 16]>,
     },

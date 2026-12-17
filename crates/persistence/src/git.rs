@@ -1336,8 +1336,10 @@ fn external_body(operation: ExternalView<'_>) -> Value {
         "repository_id": repository_id.to_string(),
         "created_at": task::format_ts(created_at),
         "actor": actor,
-        "reason": reason,
     });
+    if !reason.is_empty() {
+        body["reason"] = json!(reason);
+    }
     if let Some(task_id) = task_id {
         body["task_id"] = json!(task_id.to_string());
     }
@@ -1481,4 +1483,75 @@ async fn finish_external(
         body_json,
         replay: false,
     })
+}
+
+pub(crate) struct OperationPage<'a> {
+    pub workspace: Uuid,
+    pub reader: Uuid,
+    pub projects: &'a [Uuid],
+    pub task_projects: &'a [Uuid],
+    pub task_filter: Option<Uuid>,
+    pub after: Option<Uuid>,
+    pub limit: i64,
+}
+
+/// Finite summaries only. An operation grant does not disclose an unrelated
+/// principal, its owner, or a referenced evidence object; include only self.
+pub(crate) async fn operation_page_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    page: OperationPage<'_>,
+) -> Result<Vec<(Uuid, Value)>, TaskFailure> {
+    let rows = sqlx::query(
+        "SELECT e.external_operation_id, e.revision, e.state, e.action, e.repository_id,
+                e.created_at, e.updated_at, e.task_id, e.safe_target->>'reason' AS reason,
+                CASE WHEN p.principal_id IS NOT NULL
+                     THEN jsonb_build_object('principal_id',p.principal_id,'kind',p.kind)
+                     ELSE 'null'::jsonb END AS actor
+         FROM aw.external_operations e
+         LEFT JOIN aw.principals p ON (p.workspace_id,p.principal_id)=(e.workspace_id,e.actor_principal_id)
+              AND p.principal_id=$7
+         JOIN aw.repositories r ON (r.workspace_id,r.repository_id)=(e.workspace_id,e.repository_id)
+         WHERE e.workspace_id=$1 AND e.project_id=ANY($2) AND r.archived_at IS NULL
+           AND (e.task_id IS NULL OR (e.project_id=ANY($3) AND EXISTS
+                (SELECT 1 FROM aw.tasks t WHERE (t.workspace_id,t.project_id,t.task_id)=
+                    (e.workspace_id,e.project_id,e.task_id) AND t.archived_at IS NULL
+                    AND t.task_scope='{}'::jsonb)))
+           AND ($4::uuid IS NULL OR e.task_id=$4) AND ($5::uuid IS NULL OR e.external_operation_id>$5)
+         ORDER BY e.external_operation_id LIMIT $6",
+    ).bind(page.workspace).bind(page.projects).bind(page.task_projects).bind(page.task_filter)
+     .bind(page.after).bind(page.limit).bind(page.reader)
+     .fetch_all(&mut **tx).await.map_err(task::unavailable)?;
+    rows.into_iter()
+        .map(|row| {
+            let id: Uuid = row
+                .try_get("external_operation_id")
+                .map_err(task::unavailable)?;
+            let state = StoredState::parse(row.try_get("state").map_err(task::unavailable)?)
+                .ok_or(TaskFailure::Unavailable)?;
+            let reconciled_at = matches!(
+                state,
+                StoredState::Confirmed | StoredState::Failed | StoredState::Unknown
+            )
+            .then_some(row.try_get("updated_at").map_err(task::unavailable)?);
+            Ok((
+                id,
+                external_body(ExternalView {
+                    id,
+                    state,
+                    reconciled_at,
+                    revision: row.try_get("revision").map_err(task::unavailable)?,
+                    action: row.try_get("action").map_err(task::unavailable)?,
+                    repository_id: row.try_get("repository_id").map_err(task::unavailable)?,
+                    created_at: row.try_get("created_at").map_err(task::unavailable)?,
+                    actor: row.try_get("actor").map_err(task::unavailable)?,
+                    task_id: row.try_get("task_id").map_err(task::unavailable)?,
+                    reason: row
+                        .try_get::<Option<&str>, _>("reason")
+                        .map_err(task::unavailable)?
+                        .unwrap_or(""),
+                    evidence: None,
+                }),
+            ))
+        })
+        .collect()
 }

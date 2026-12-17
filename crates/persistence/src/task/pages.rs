@@ -1,8 +1,9 @@
 //! Authorized agent, task, review, and search collections with scoped keyset pagination.
 mod agents;
+mod communication;
 mod search;
 
-use super::*;
+use super::{disclosure::action_list_only, *};
 use aw_application::task::{ListTaskPage, TaskCollection};
 
 pub(super) struct Page {
@@ -73,18 +74,6 @@ impl BoundPage<'_> {
     }
 }
 
-// Do not flatten a structured grant to its action names. Other dimensions
-// require a policy evaluator that this baseline does not implement.
-fn action_list_only(value: &Value) -> bool {
-    value.as_object().is_some_and(|map| {
-        map.len() == 1
-            && map
-                .get("scopes")
-                .and_then(Value::as_array)
-                .is_some_and(|list| list.iter().all(Value::is_string))
-    })
-}
-
 impl Page {
     pub(super) fn new(
         command: ListTaskPage,
@@ -98,6 +87,12 @@ impl Page {
             return Err(TaskFailure::InvalidRequest);
         }
         let scope = match &command.target {
+            TaskCollection::Inbox => json!(["inbox"]),
+            TaskCollection::Projects => json!(["projects"]),
+            TaskCollection::ExternalOperations {
+                project_id,
+                task_id,
+            } => json!(["git-operations", project_id, task_id]),
             TaskCollection::Agents { project_id } => json!(["agents", project_id]),
             TaskCollection::Tasks {
                 project_id,
@@ -162,6 +157,9 @@ impl Page {
     ) -> Result<String, TaskFailure> {
         let is_search = matches!(&self.target, TaskCollection::Search { .. });
         let read = match &self.target {
+            TaskCollection::Inbox => Action::InboxRead,
+            TaskCollection::Projects => Action::ProjectsRead,
+            TaskCollection::ExternalOperations { .. } => Action::GitRead,
             TaskCollection::Agents { .. } => Action::AgentsRead,
             TaskCollection::Search { .. } => Action::WorkspaceRead,
             TaskCollection::Tasks { .. } | TaskCollection::Reviews { .. } => Action::TasksRead,
@@ -187,6 +185,9 @@ impl Page {
             }
             authority.update(&timestamp_micros(expiry).to_le_bytes());
         }
+        if let TaskCollection::Inbox = self.target {
+            return communication::inbox(self, tx, access, at, deadline, authority).await;
+        }
         if let TaskCollection::Agents { project_id } = self.target {
             return agents::project(
                 self,
@@ -202,7 +203,28 @@ impl Page {
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
-            TaskCollection::Agents { .. } => return Err(TaskFailure::InvalidRequest),
+            TaskCollection::Projects => None,
+            TaskCollection::ExternalOperations {
+                project_id,
+                task_id,
+            } => {
+                let project = project_id.map(uuid_of);
+                if let Some(task_id) = task_id {
+                    let actual: Uuid = sqlx::query_scalar("SELECT project_id FROM aw.tasks
+                        WHERE workspace_id=$1 AND task_id=$2 AND archived_at IS NULL AND task_scope='{}'::jsonb")
+                        .bind(self.workspace).bind(uuid_of(*task_id)).fetch_optional(&mut **tx)
+                        .await.map_err(unavailable)?.ok_or(TaskFailure::NotFound)?;
+                    if project.is_some_and(|p| p != actual) {
+                        return Err(TaskFailure::NotFound);
+                    }
+                    Some(actual)
+                } else {
+                    project
+                }
+            }
+            TaskCollection::Inbox | TaskCollection::Agents { .. } => {
+                return Err(TaskFailure::InvalidRequest);
+            }
             TaskCollection::Tasks { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
             TaskCollection::Reviews { task_id } => Some(
@@ -229,6 +251,7 @@ impl Page {
         // overflow row. Hidden explicit targets are not empty successful pages.
         let mut searchable = search::Projects::new(self.workspace);
         let mut projects = Vec::new();
+        let mut git_task_projects = Vec::new();
         for id in candidates {
             if let TaskCollection::Search { kind, .. } = &self.target {
                 if searchable
@@ -236,6 +259,46 @@ impl Page {
                     .await?
                 {
                     projects.push(id);
+                }
+                continue;
+            }
+            if matches!(
+                self.target,
+                TaskCollection::Projects | TaskCollection::ExternalOperations { .. }
+            ) {
+                match disclosure::gate_collection_project_actions(
+                    tx,
+                    access,
+                    self.workspace,
+                    id,
+                    &[read],
+                    at,
+                    deadline,
+                )
+                .await
+                {
+                    Ok(()) => projects.push(id),
+                    Err(TaskFailure::NotFound) if filter.is_none() => continue,
+                    Err(error) => return Err(error),
+                }
+                if let TaskCollection::ExternalOperations { task_id, .. } = &self.target {
+                    match disclosure::gate_collection_project_actions(
+                        tx,
+                        access,
+                        self.workspace,
+                        id,
+                        &[Action::TasksRead],
+                        at,
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(()) => git_task_projects.push(id),
+                        Err(TaskFailure::PermissionDenied | TaskFailure::NotFound)
+                            if task_id.is_none() => {}
+                        Err(TaskFailure::PermissionDenied) => return Err(TaskFailure::NotFound),
+                        Err(error) => return Err(error),
+                    }
                 }
                 continue;
             }
@@ -311,6 +374,13 @@ impl Page {
             searchable.retain(|id| !unsupported.contains(id));
             authority.update(&fingerprint("search-projects", &json!(searchable.by_kind))?);
         }
+        if matches!(self.target, TaskCollection::ExternalOperations { .. }) {
+            git_task_projects.retain(|id| !unsupported.contains(id));
+            authority.update(&fingerprint(
+                "git-task-projects",
+                &json!(git_task_projects),
+            )?);
+        }
         authority.update(&fingerprint("projects", &json!(projects))?);
         for (project, grant, expiry) in active {
             if !unsupported.contains(&project) {
@@ -332,7 +402,56 @@ impl Page {
             .map(|raw| page.decode(raw))
             .transpose()?;
         match &self.target {
-            TaskCollection::Agents { .. } => Err(TaskFailure::InvalidRequest),
+            TaskCollection::Projects | TaskCollection::ExternalOperations { .. } => {
+                let until = after.as_ref().map_or(self.agent_cursor_until, |k| k.1);
+                if until <= at {
+                    return Err(TaskFailure::Gone("cursor_expired"));
+                }
+                *deadline = (*deadline).min(until);
+                let after_id = after.map(|k| k.2);
+                let rows = match &self.target {
+                    TaskCollection::Projects => {
+                        crate::identity::project_page_rows(
+                            tx,
+                            self.workspace,
+                            &projects,
+                            after_id,
+                            self.limit + 1,
+                        )
+                        .await?
+                    }
+                    TaskCollection::ExternalOperations { task_id, .. } => {
+                        crate::git::operation_page_rows(
+                            tx,
+                            crate::git::OperationPage {
+                                workspace: self.workspace,
+                                reader: access.principal_id,
+                                projects: &projects,
+                                task_projects: &git_task_projects,
+                                task_filter: task_id.map(uuid_of),
+                                after: after_id,
+                                limit: self.limit + 1,
+                            },
+                        )
+                        .await?
+                    }
+                    _ => unreachable!(),
+                };
+                let more = rows.len() > self.limit as usize;
+                let mut key = None;
+                let items = rows
+                    .into_iter()
+                    .take(self.limit as usize)
+                    .map(|(id, item)| {
+                        key = Some(Key(0, until, id));
+                        item
+                    })
+                    .collect();
+                Ok(page.finish(items, if more { key.as_ref() } else { None }))
+            }
+            TaskCollection::Inbox | TaskCollection::Agents { .. } => {
+                Err(TaskFailure::InvalidRequest)
+            }
             TaskCollection::Tasks {
                 status,
                 agent_id,

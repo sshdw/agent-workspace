@@ -1,0 +1,141 @@
+{
+  "sha": "75ab722904c81de6eda777fba9cec7b70707cc83",
+  "hub_sha256": "3f1728968a80b680e05a929bf8f0374d48a25d06ffd20be634469cbca54a97db",
+  "spa_js_sha256": {
+    "index-f6L4vVww.js": "e3745b0859dd3907c2bd3d05bfe5f0a789d0cbbea6067de95f77fa9ef8f35f67"
+  },
+  "postgres": "18.7 (Debian 18.7-1.pgdg13+5)",
+  "setup": "Separate synthetic fixture; actual owner revoked only the test member via the normal Hub endpoint; real Chromium network offline/online cycle, no route interceptions or mocked replies.",
+  "browser": "156.0.8078.79",
+  "same_tab_identity_switch": {
+    "same_document": true,
+    "before": {
+      "options": [
+        "All projects",
+        "Shared pilot",
+        "Private rehearsal"
+      ],
+      "selected": "Private rehearsal",
+      "storedProjectPresent": true,
+      "gitIntentVisible": true,
+      "commitVisible": true,
+      "identityLabel": "Coordinator"
+    },
+    "after": {
+      "options": [
+        "All projects"
+      ],
+      "selected": "All projects",
+      "storedProjectPresent": false,
+      "gitIntentVisible": false,
+      "commitVisible": false,
+      "identityLabel": "External observer"
+    },
+    "observed_dom_samples": {
+      "ticks": 9,
+      "protectedTicks": 0
+    },
+    "real_http": [
+      {
+        "method": "GET",
+        "path": "/v1/workspaces/{workspace}/projects",
+        "status": 404,
+        "allow": null,
+        "error_code": "not_found",
+        "body_media_type": "application/json",
+        "empty_body": false
+      }
+    ]
+  },
+  "same_record_membership_revocation": {
+    "same_document": true,
+    "authorized_state": {
+      "options": [
+        "All projects",
+        "Shared pilot",
+        "Private rehearsal"
+      ],
+      "selected": "Shared pilot",
+      "storedProjectPresent": true,
+      "gitIntentVisible": true,
+      "commitVisible": true,
+      "identityLabel": "Observer"
+    },
+    "before_gets": [
+      {
+        "method": "GET",
+        "path": "/v1/workspaces/{workspace}/projects",
+        "status": 200,
+        "allow": null,
+        "error_code": null,
+        "body_media_type": "application/json",
+        "empty_body": false
+      },
+      {
+        "method": "GET",
+        "path": "/v1/workspaces/{workspace}/git/links",
+        "status": 200,
+        "allow": null,
+        "error_code": null,
+        "body_media_type": "application/json",
+        "empty_body": false
+      },
+      {
+        "method": "GET",
+        "path": "/v1/workspaces/{workspace}/git/operations",
+        "status": 200,
+        "allow": null,
+        "error_code": null,
+        "body_media_type": "application/json",
+        "empty_body": false
+      }
+    ],
+    "admin_mutation": {
+      "method": "POST",
+      "path": "/v1/workspaces/{workspace}/members/{member}/revoke",
+      "status": 200,
+      "result": "revoked"
+    },
+    "after_gets": [
+      {
+        "method": "GET",
+        "path": "/v1/workspaces/{workspace}/git/links",
+        "status": 404,
+        "allow": null,
+        "error_code": "not_found",
+        "body_media_type": "application/json",
+        "empty_body": false
+      },
+      {
+        "method": "GET",
+        "path": "/v1/workspaces/{workspace}/projects",
+        "status": 404,
+        "allow": null,
+        "error_code": "not_found",
+        "body_media_type": "application/json",
+        "empty_body": false
+      },
+      {
+        "method": "GET",
+        "path": "/v1/workspaces/{workspace}/git/operations",
+        "status": 404,
+        "allow": null,
+        "error_code": "not_found",
+        "body_media_type": "application/json",
+        "empty_body": false
+      }
+    ],
+    "after_state": {
+      "options": [
+        "Projects unavailable"
+      ],
+      "selected": "Projects unavailable",
+      "storedProjectPresent": false,
+      "gitIntentVisible": false,
+      "commitVisible": false,
+      "identityLabel": "Observer"
+    },
+    "project_not_persisted": true,
+    "other_checks": "Native network reconnection retriggered the visible queries without page reload. The membership and cookies belonged to disposable accounts."
+  }
+}

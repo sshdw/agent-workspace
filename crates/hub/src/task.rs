@@ -31,6 +31,7 @@ use crate::{
 pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route("/v1/workspaces/{workspace_id}/negotiate", post(negotiate))
+        .route("/v1/workspaces/{workspace_id}/inbox", get(list_inbox))
         .route("/v1/workspaces/{workspace_id}/tasks", get(list_tasks).post(create_task))
         .route(
             "/v1/workspaces/{workspace_id}/available-tasks",
@@ -910,6 +911,9 @@ fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
 
 #[derive(Clone, Copy)]
 enum CollectionRoute {
+    Inbox,
+    Projects,
+    ExternalOperations,
     Agents,
     Tasks,
     Reviews(Uuid),
@@ -950,6 +954,42 @@ fn hex_nibble(byte: u8) -> Result<u8, TaskFailure> {
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(TaskFailure::InvalidRequest),
     }
+}
+
+async fn list_inbox(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Inbox)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_projects(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Projects)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_external_operations(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::ExternalOperations)));
+    list_page(&state, &headers, &uri, ids).await
 }
 
 pub(super) async fn list_agents(
@@ -1027,10 +1067,16 @@ async fn list_page(
     {
         return task_fail(&health::request_id(state), TaskFailure::InvalidCredential);
     }
-    let (request_id, proof) = match read_preface(state, headers).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+    let bound_workspace = matches!(
+        route,
+        CollectionRoute::Inbox | CollectionRoute::Projects | CollectionRoute::ExternalOperations
+    )
+    .then_some(workspace_id);
+    let (request_id, proof) =
+        match read_preface_for_workspace(state, headers, bound_workspace).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
     let command = match page_command(state, proof, uri, workspace_id, route) {
         Ok(command) => command,
         Err(error) => return task_fail(&request_id, error),
@@ -1068,7 +1114,16 @@ fn page_command(
         }
     }
     let parse_id = |value: &str| page_uuid(value).map(|id| *id.as_bytes());
-    let target = if let CollectionRoute::Agents = route {
+    let target = if matches!(route, CollectionRoute::Inbox) {
+        TaskCollection::Inbox
+    } else if matches!(route, CollectionRoute::Projects) {
+        TaskCollection::Projects
+    } else if matches!(route, CollectionRoute::ExternalOperations) {
+        TaskCollection::ExternalOperations {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            task_id: params.remove("task_id").map(parse_id).transpose()?,
+        }
+    } else if let CollectionRoute::Agents = route {
         TaskCollection::Agents {
             project_id: params.remove("project_id").map(parse_id).transpose()?,
         }
@@ -1784,11 +1839,26 @@ pub(crate) async fn read_preface(
     state: &health::HubState,
     headers: &HeaderMap,
 ) -> Result<(String, Proof), Response> {
+    read_preface_for_workspace(state, headers, None).await
+}
+
+async fn read_preface_for_workspace(
+    state: &health::HubState,
+    headers: &HeaderMap,
+    workspace: Option<Uuid>,
+) -> Result<(String, Proof), Response> {
     let prepared = identity::prepare(state, headers)?;
     let caller = match identity::authenticate(state, headers, false).await {
         Ok(caller) => caller,
         Err(error) => return Err(identity::fail(&prepared.request_id, error)),
     };
+    // Check only an already authenticated credential's binding, without
+    // consulting the existence or state of the requested foreign workspace.
+    if let (Some(requested), Caller::Bearer { workspace_id, .. }) = (workspace, &caller)
+        && requested.as_bytes() != workspace_id
+    {
+        return Err(task_fail(&prepared.request_id, TaskFailure::NotFound));
+    }
     let proof = match proof_of(&caller, headers) {
         Ok(proof) => proof,
         Err(error) => return Err(task_fail(&prepared.request_id, error)),

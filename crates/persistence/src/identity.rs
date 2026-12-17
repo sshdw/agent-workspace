@@ -1609,6 +1609,64 @@ impl RegistryStore for IdentityAdapter {
     }
 }
 
+/// Materialize only authorized projects and the public policy fields. The legacy
+/// empty policy means the same defaults as task review; arbitrary policy JSON
+/// must not become an extra disclosure channel.
+pub(crate) async fn project_page_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    projects: &[Uuid],
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<(Uuid, Value)>, aw_application::task::TaskFailure> {
+    use aw_application::task::TaskFailure;
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT project_id, name, revision, created_at, visibility, policy
+        FROM aw.projects WHERE workspace_id=$1 AND project_id=ANY($2) AND archived_at IS NULL
+          AND ($3::uuid IS NULL OR project_id>$3) ORDER BY project_id LIMIT $4",
+    )
+    .bind(workspace)
+    .bind(projects)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(crate::task::unavailable)?;
+    rows.into_iter().map(|row| {
+        let id: Uuid = row.try_get("project_id").map_err(crate::task::unavailable)?;
+        let policy: Value = row.try_get("policy").map_err(crate::task::unavailable)?;
+        let bool_field = |field: &str| -> Result<bool, TaskFailure> {
+            match policy.get(field) {
+                None => Ok(false),
+                Some(v) => v.as_bool().ok_or(TaskFailure::Unavailable)
+            }
+        };
+        let list_field = |field: &str, max: usize, valid: fn(&str) -> bool| -> Result<Vec<&str>, TaskFailure> {
+            let Some(value) = policy.get(field) else { return Ok(vec![]); };
+            let list = value.as_array().filter(|v| v.len() <= max).ok_or(TaskFailure::Unavailable)?;
+            let mut result = Vec::new();
+            for item in list {
+                let text = item.as_str().filter(|s| valid(s)).ok_or(TaskFailure::Unavailable)?;
+                if result.contains(&text) { return Err(TaskFailure::Unavailable); }
+                result.push(text);
+            }
+            Ok(result)
+        };
+        Ok((id, json!({
+            "project_id": id, "name": row.try_get::<String,_>("name").map_err(crate::task::unavailable)?,
+            "revision": row.try_get::<i64,_>("revision").map_err(crate::task::unavailable)?.to_string(),
+            "created_at": ts(row.try_get("created_at").map_err(crate::task::unavailable)?),
+            "visibility": row.try_get::<String,_>("visibility").map_err(crate::task::unavailable)?,
+            "review_policy": {
+                "require_review": bool_field("require_review")?, "critical": bool_field("critical")?,
+                "allowed_reviewer_kinds": list_field("allowed_reviewer_kinds", 3, |s| matches!(s,"human" | "agent" | "ci"))?,
+                "required_check_ids": list_field("required_check_ids", 100, |s| aw_domain::task::capability_id(s).is_ok())?
+            }
+        })))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

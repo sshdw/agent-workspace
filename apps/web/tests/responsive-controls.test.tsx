@@ -11,7 +11,11 @@ vi.mock("../src/api/client.ts", () => ({
   hubGet: api.get, hubPost: api.post, setCsrfToken: api.setCsrf,
 }));
 vi.mock("../src/context/WorkspaceContext.tsx", () => ({
-  useWorkspace: () => ({ workspaceId: "w", projectId: null, refreshIdentity: vi.fn() }),
+  useWorkspace: () => ({
+    workspaceId: "w", projectId: null, refreshIdentity: vi.fn(),
+    identity: { principal_id: "reader", web_session_id: "session", deployment_incarnation: "deployment" },
+    identityLoading: false, identityError: null,
+  }),
 }));
 
 function mount(screen: ReactNode) {

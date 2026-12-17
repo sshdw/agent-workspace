@@ -1,6 +1,7 @@
 import { Link } from "react-router";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { hubGet } from "../api/client.ts";
+import { HubRequestError } from "../api/errors.ts";
 import { QueryState } from "../components/QueryState.tsx";
 import { GitProvenanceLabel, ReviewValidityLabel, UsageAvailabilityLabel } from "../components/StatusLabels.tsx";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
@@ -53,37 +54,50 @@ export function ConflictsScreen() {
 }
 
 export function ReviewsGitScreen() {
-  const { workspaceId } = useWorkspace();
+  const { workspaceId, identity, identityLoading, identityError } = useWorkspace();
   const { can } = usePermissions();
+  const scope = workspaceId && !identityLoading && !identityError &&
+    identity?.principal_id && identity.web_session_id && identity.deployment_incarnation
+    ? [workspaceId, identity.principal_id, identity.web_session_id, identity.deployment_incarnation] as const
+    : null;
+  const readOptions = {
+    gcTime: 0, staleTime: 0, retry: false,
+    refetchOnMount: "always", refetchOnWindowFocus: "always", refetchOnReconnect: "always",
+  } as const;
   const git = useQuery({
-    queryKey: ["git-links", workspaceId],
-    enabled: wsEnabled(workspaceId),
-    queryFn: () =>
+    ...readOptions,
+    queryKey: ["git-links", scope],
+    queryFn: scope ? ({ signal }) =>
       hubGet("/v1/workspaces/{workspace_id}/git/links", {
-        params: { path: { workspace_id: workspaceId! } },
-      }),
+        signal, cache: "no-store",
+        params: { path: { workspace_id: scope[0] } },
+      }) : skipToken,
   });
   const externals = useQuery({
-    queryKey: ["external-ops", workspaceId],
-    enabled: wsEnabled(workspaceId),
-    queryFn: () =>
+    ...readOptions,
+    queryKey: ["external-ops", scope],
+    queryFn: scope ? ({ signal }) =>
       hubGet("/v1/workspaces/{workspace_id}/git/operations", {
-        params: { path: { workspace_id: workspaceId! } },
-      }),
+        signal, cache: "no-store",
+        params: { path: { workspace_id: scope[0] } },
+      }) : skipToken,
   });
+  const ready = !!scope && git.isSuccess && externals.isSuccess &&
+    !git.isPlaceholderData && !externals.isPlaceholderData &&
+    git.fetchStatus === "idle" && externals.fetchStatus === "idle";
 
   return (
     <QueryState
       heading="Reviews and Git"
-      isLoading={Boolean(workspaceId && (git.isLoading || externals.isLoading))}
-      error={workspaceId ? (git.error ?? externals.error) : new Error("Select a workspace.")}
-      isEmpty={Boolean(git.data && (git.data.items?.length ?? 0) === 0)}
-      emptyMessage="No Git links in scope. Task reviews load on task detail."
+      isLoading={identityLoading || Boolean(scope && !ready && !git.error && !externals.error)}
+      error={scope ? (git.error ?? externals.error) : new Error("Select an authenticated workspace.")}
+      isEmpty={ready && !git.data?.items?.length && !externals.data?.items?.length}
+      emptyMessage="No Git links or external operations in scope. Task reviews load on task detail."
       retryButtonClassName="aw-reviews-retry"
-      onRetry={() => {
+      onRetry={scope ? () => {
         void git.refetch();
         void externals.refetch();
-      }}
+      } : undefined}
     >
       {can("git.manage") ? <p>Verify controls available for authorized operators.</p> : null}
       <table className="aw-table">
@@ -95,7 +109,7 @@ export function ReviewsGitScreen() {
           </tr>
         </thead>
         <tbody>
-          {(git.data?.items ?? []).map((link: any) => (
+          {(ready ? git.data?.items ?? [] : []).map((link: any) => (
             <tr key={link.git_link_id}>
               <td>{link.kind}</td>
               <td>
@@ -108,7 +122,7 @@ export function ReviewsGitScreen() {
       </table>
       <h2>External operations</h2>
       <ul>
-        {(externals.data?.items ?? []).map((op: any) => (
+        {(ready ? externals.data?.items ?? [] : []).map((op: any) => (
           <li key={op.external_operation_id}>
             {op.action} — {op.state}
           </li>
@@ -121,39 +135,31 @@ export function ReviewsGitScreen() {
 export { AgentsScreen } from "./AgentsScreen.tsx";
 
 export function InboxScreen() {
-  const { workspaceId } = useWorkspace();
+  const { workspaceId, identity, identityError } = useWorkspace();
+  const enabled = Boolean(workspaceId && identity && !identityError);
   const inbox = useQuery({
-    queryKey: ["inbox", workspaceId],
-    enabled: wsEnabled(workspaceId),
-    queryFn: () =>
+    queryKey: ["inbox", workspaceId, identity?.principal_id, identity?.web_session_id, identity?.deployment_incarnation],
+    enabled, gcTime: 0, staleTime: 0, retry: false,
+    queryFn: ({ signal }) =>
       hubGet("/v1/workspaces/{workspace_id}/inbox", {
-        params: { path: { workspace_id: workspaceId! } },
-      }),
-  });
-  const messages = useQuery({
-    queryKey: ["messages", workspaceId],
-    enabled: wsEnabled(workspaceId),
-    queryFn: () =>
-      hubGet("/v1/workspaces/{workspace_id}/messages", {
+        signal, cache: "no-store",
         params: { path: { workspace_id: workspaceId! } },
       }),
   });
   return (
     <QueryState
       heading="Inbox"
-      isLoading={Boolean(workspaceId && (inbox.isLoading || messages.isLoading))}
-      error={workspaceId ? (inbox.error ?? messages.error) : new Error("Select a workspace.")}
-      isEmpty={Boolean(inbox.data && (inbox.data.items?.length ?? 0) === 0)}
+      isLoading={enabled && inbox.isFetching}
+      error={enabled ? inbox.error : new Error("Select an authenticated workspace.")}
+      isEmpty={Boolean(inbox.data && !inbox.data.items.length)}
       emptyMessage="Inbox is empty."
-      onRetry={() => {
-        void inbox.refetch();
-        void messages.refetch();
-      }}
+      retryButtonClassName="aw-reviews-retry"
+      onRetry={() => void inbox.refetch()}
     >
       <ul>
         {(inbox.data?.items ?? []).map((item: any) => (
           <li key={item.inbox_item_id}>
-            {item.kind} — delivery {item.delivery_status}, read {item.read_status}
+            {item.kind} — delivery {item.delivery_status}, read {item.read_status}, processing {item.processing_status}
           </li>
         ))}
       </ul>
@@ -324,56 +330,55 @@ export function UsageScreen() {
   );
 }
 
+type ActivityRow = { audit_id: string; action: string; at: string };
+function ActivityPanel({ title, loading, error, items, retry }: {
+  title: "Timeline" | "Audit"; loading: boolean; error: unknown;
+  items: readonly ActivityRow[]; retry: () => void;
+}) {
+  return (
+    <section aria-label={title}>
+      <h2>{title}</h2>
+      {loading ? <p role="status" aria-busy="true">Loading…</p> : error ? (
+        <div role="alert">
+          <p>{title} unavailable: {error instanceof Error ? error.message : "request failed"}.</p>
+          {error instanceof HubRequestError && error.requestId ? <p>Request ID: {error.requestId}</p> : null}
+          <button className="aw-reviews-retry" type="button" onClick={retry}>Retry {title.toLowerCase()}</button>
+        </div>
+      ) : items.length ? (
+        <ul>{items.map(row => <li key={row.audit_id}>{row.action} — {row.at}</li>)}</ul>
+      ) : <p>No {title.toLowerCase()} records in scope.</p>}
+    </section>
+  );
+}
+
 export function ActivityScreen() {
-  const { workspaceId, projectId } = useWorkspace();
+  const { workspaceId, projectId, identity, identityError } = useWorkspace();
+  const enabled = Boolean(workspaceId && identity && !identityError);
+  const scope = [workspaceId, projectId, identity?.principal_id, identity?.web_session_id, identity?.deployment_incarnation];
+  const params = {
+    path: { workspace_id: workspaceId! },
+    query: projectId ? { project_id: projectId, limit: 50 } : { limit: 50 },
+  };
   const timeline = useQuery({
-    queryKey: ["timeline", workspaceId, projectId],
-    enabled: wsEnabled(workspaceId),
-    queryFn: () =>
-      hubGet("/v1/workspaces/{workspace_id}/timeline", {
-        params: {
-          path: { workspace_id: workspaceId! },
-          query: projectId ? { project_id: projectId, limit: 50 } : { limit: 50 },
-        },
-      }),
+    queryKey: ["timeline", ...scope], enabled, gcTime: 0, staleTime: 0, retry: false,
+    queryFn: ({ signal }) => hubGet("/v1/workspaces/{workspace_id}/timeline", { params, signal, cache: "no-store" }),
   });
+  // Audit is a separate permission and feature. Its failure must stay visible
+  // without replacing a successful timeline, and vice versa.
   const audit = useQuery({
-    queryKey: ["audit", workspaceId],
-    enabled: wsEnabled(workspaceId),
-    queryFn: () =>
-      hubGet("/v1/workspaces/{workspace_id}/audit", {
-        params: { path: { workspace_id: workspaceId! }, query: { limit: 50 } },
-      }),
+    queryKey: ["audit", ...scope], enabled, gcTime: 0, staleTime: 0, retry: false,
+    queryFn: ({ signal }) => hubGet("/v1/workspaces/{workspace_id}/audit", { params, signal, cache: "no-store" }),
   });
   return (
-    <QueryState
-      heading="Activity and audit"
-      isLoading={Boolean(workspaceId && (timeline.isLoading || audit.isLoading))}
-      error={workspaceId ? (timeline.error ?? audit.error) : new Error("Select a workspace.")}
-      isEmpty={Boolean(timeline.data && (timeline.data.items?.length ?? 0) === 0)}
-      emptyMessage="No timeline events in scope."
-      onRetry={() => {
-        void timeline.refetch();
-        void audit.refetch();
-      }}
-    >
-      <h2>Timeline</h2>
-      <ul>
-        {(timeline.data?.items ?? []).map((ev: any) => (
-          <li key={ev.audit_id}>
-            {ev.action} — {ev.at}
-          </li>
-        ))}
-      </ul>
-      <h2>Audit</h2>
-      <ul>
-        {(audit.data?.items ?? []).map((row: any) => (
-          <li key={row.audit_id}>
-            {row.action} — {row.at}
-          </li>
-        ))}
-      </ul>
-    </QueryState>
+    <section aria-labelledby="page-heading">
+      <h1 id="page-heading">Activity and audit</h1>
+      {!enabled ? <p role="alert">Select an authenticated workspace.</p> : <>
+        <ActivityPanel title="Timeline" loading={timeline.isFetching} error={timeline.error}
+          items={timeline.data?.items ?? []} retry={() => void timeline.refetch()} />
+        <ActivityPanel title="Audit" loading={audit.isFetching} error={audit.error}
+          items={audit.data?.items ?? []} retry={() => void audit.refetch()} />
+      </>}
+    </section>
   );
 }
 
