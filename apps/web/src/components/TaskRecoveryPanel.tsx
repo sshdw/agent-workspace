@@ -1,3 +1,4 @@
+import "./task-recovery-panel.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { hubGet } from "../api/client.ts";
 
@@ -28,8 +29,8 @@ export function TaskRecoveryPanel({ workspaceId, taskId }: { workspaceId: string
   }, [workspaceId, taskId]);
   const cursorRead = useRef<string | undefined>(undefined);
   const load = useCallback(async (cursor?: string) => {
+    if (active.current && !active.current.signal.aborted) return;
     cursorRead.current = cursor;
-    active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
     setState("loading");
@@ -45,6 +46,8 @@ export function TaskRecoveryPanel({ workspaceId, taskId }: { workspaceId: string
       setState("ready");
     } catch {
       if (!controller.signal.aborted) setState("error");
+    } finally {
+      if (active.current === controller) active.current = null;
     }
   }, [workspaceId, taskId]);
   useEffect(() => {
@@ -52,9 +55,9 @@ export function TaskRecoveryPanel({ workspaceId, taskId }: { workspaceId: string
     const check = window.setTimeout(() => void load(cursorRead.current), 30_000);
     return () => window.clearTimeout(check);
   }, [load, state]);
-  return <section aria-label="Recovery packages">
+  return <section className="aw-task-recovery" aria-label="Recovery packages">
     <h2>Recovery packages</h2>
-    <button type="button" disabled={state === "loading"} onClick={() => void load()}>
+    <button type="button" aria-disabled={state === "loading"} onClick={() => void load()}>
       {state === "idle" ? "View recovery summaries" : "Refresh recovery summaries"}
     </button>
     {state === "loading" && <p role="status">Checking recovery access…</p>}

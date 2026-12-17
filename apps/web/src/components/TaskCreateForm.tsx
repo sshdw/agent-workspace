@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type FocusEvent, type FormEvent } from "react";
 import { onlineManager, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useBlocker } from "react-router";
 import { hubGet, hubPost, type SessionIdentity } from "../api/client.ts";
@@ -146,6 +146,24 @@ function pendingFor(client: QueryClient) {
     pendingByClient.set(client, journal);
   }
   return journal;
+}
+
+function revealCriteriaFocus(event: FocusEvent<HTMLTextAreaElement>) {
+  const control = event.currentTarget;
+  // Some browsers reveal the caret on Tab but leave the rest of the textarea
+  // clipped. After native focus scrolling, move only the necessary vertical
+  // distance, and only if this is still the keyboard-visible control.
+  requestAnimationFrame(() => {
+    if (document.activeElement !== control || !control.matches(":focus-visible")) return;
+    const { top, bottom, height } = control.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const margin = 8;
+    const start = (viewport?.offsetTop ?? 0) + margin;
+    const end = start - margin * 2 + (viewport?.height ?? window.innerHeight);
+    if (height <= 0 || height > end - start) return;
+    const delta = top < start ? top - start : bottom > end ? bottom - end : 0;
+    if (delta !== 0) window.scrollBy({ top: delta, left: 0, behavior: "instant" });
+  });
 }
 
 export function TaskCreateForm({ initiallyOpen }: { initiallyOpen: boolean }) {
@@ -443,7 +461,7 @@ function ProjectTaskCreate({ scope, initiallyOpen }: { scope: Scope; initiallyOp
               <label>Title <input {...inputProps("title")} /></label>
               <label>Description <textarea {...inputProps("description")} rows={3} /></label>
               <label>Priority (0–100) <input type="number" min={0} max={100} step={1} {...inputProps("priority")} /></label>
-              <label>Acceptance criteria (one per line) <textarea {...inputProps("criteria")} rows={3} /></label>
+              <label>Acceptance criteria (one per line) <textarea {...inputProps("criteria")} rows={3} onFocus={revealCriteriaFocus} /></label>
               <button type="submit">{working ? "Submitting…" : "Create task"}</button>
             </fieldset>
           </form>}

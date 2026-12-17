@@ -29,6 +29,9 @@
 .aw-task-create textarea {
   resize: vertical;
 }
+.aw-task-create textarea[name="criteria"] {
+  scroll-margin-block: 8px;
+}
 .aw-task-create :is(summary, input, textarea, button) {
   min-block-size: 44px;
   min-inline-size: 44px;

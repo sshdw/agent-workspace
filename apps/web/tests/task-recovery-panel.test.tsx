@@ -32,3 +32,20 @@ it("drops late reads after browser history suspension; reopening checks afresh",
   open();
   expect(await screen.findByText("No recovery packages are visible for this task.")).toBeVisible();
 });
+it("keeps the primary control focused and suppresses repeated activation while checking", async () => {
+  let finish!: (p: unknown) => void;
+  get.mockImplementationOnce(() => new Promise(r => { finish = r; }));
+  render(<TaskRecoveryPanel workspaceId="w" taskId="t" />);
+  const button = screen.getByRole("button", {name: "View recovery summaries"});
+  button.focus();
+  fireEvent.click(button);
+  expect(button).toHaveFocus();
+  expect(button).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByRole("status")).toHaveTextContent("Checking recovery access");
+  fireEvent.click(button);
+  expect(get).toHaveBeenCalledTimes(1);
+  await act(async () => finish({items:[row],next_cursor:null}));
+  expect(screen.getByRole("button", {name:"Refresh recovery summaries"})).toBe(button);
+  expect(button).toHaveFocus();
+  expect(button).toHaveAttribute("aria-disabled", "false");
+});
