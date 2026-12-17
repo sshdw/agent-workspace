@@ -1,4 +1,4 @@
-import { LIVE_UNSUPPORTED, useEventStream } from "../hooks/useEventStream.ts";
+import { LIVE_UNSUPPORTED, type EventStreamState } from "../hooks/useEventStream.ts";
 
 export function SyncStatus() {
   return (
@@ -12,8 +12,14 @@ export function SyncStatus() {
   );
 }
 
-export function TaskSyncStatus({ taskId, onUnavailable }: { taskId: string; onUnavailable: () => void }) {
-  const stream = useEventStream(taskId, onUnavailable);
+export function TaskSyncStatus({ stream }: { stream: EventStreamState }) {
+  if (stream.unavailable) {
+    return (
+      <div className="aw-banner aw-banner--neutral" role="status" aria-live="polite">
+        Event synchronization is unavailable for this task.
+      </div>
+    );
+  }
   const label = stream.syncing
     ? "Synchronizing…"
     : stream.live

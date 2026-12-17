@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { hubGet, type GetPath } from "../api/client.ts";
@@ -7,7 +7,10 @@ import { QueryState } from "../components/QueryState.tsx";
 import { TaskSyncStatus } from "../components/SyncStatus.tsx";
 import { ReviewValidityLabel } from "../components/StatusLabels.tsx";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
+import { useEventStream } from "../hooks/useEventStream.ts";
 import { useTaskIdParam } from "./TasksScreen.tsx";
+
+const TASK = "/v1/workspaces/{workspace_id}/tasks/{task_id}" as const;
 
 export function TaskDetailScreen() {
   const taskId = useTaskIdParam();
@@ -25,6 +28,8 @@ function ScopedTaskDetail({
   scope: readonly [string, string, string];
 }) {
   const client = useQueryClient();
+  const [eventsBlocked, setEventsBlocked] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const detailKey = useMemo(
     () => ["task-detail", sessionId, workspaceId, taskId] as const,
     [sessionId, workspaceId, taskId],
@@ -49,16 +54,26 @@ function ScopedTaskDetail({
       void client.cancelQueries(filters, { silent: true });
       client.removeQueries(filters);
     }
-  }, [client, detailKey, unavailable]);
+    // Back can also return to a warm list/graph containing the revoked title.
+    const lists = { queryKey: ["tasks", workspaceId] };
+    void client.cancelQueries(lists, { silent: true });
+    client.removeQueries(lists);
+  }, [client, detailKey, unavailable, workspaceId]);
 
   async function read(path: GetPath, signal: AbortSignal) {
     try {
-      return await hubGet(path, {
+      const data = await hubGet(path, {
         params: { path: { workspace_id: workspaceId, task_id: taskId } },
         signal,
+        cache: "no-store",
       });
+      if (signal.aborted || client.getQueryData(unavailableKey)) {
+        throw new DOMException("This task read is no longer current", "AbortError");
+      }
+      if (path === TASK) setConfirming(false);
+      return data;
     } catch (error) {
-      if (!signal.aborted && isTaskUnavailable(error)) markUnavailable();
+      if (path === TASK && !signal.aborted && isTaskUnavailable(error)) markUnavailable();
       throw error;
     }
   }
@@ -66,7 +81,9 @@ function ScopedTaskDetail({
   const task = useQuery({
     queryKey: [...detailKey, "record"],
     enabled: !unavailable,
-    queryFn: ({ signal }) => read("/v1/workspaces/{workspace_id}/tasks/{task_id}", signal),
+    queryFn: ({ signal }) => read(TASK, signal),
+    // Without events, keep checking the task itself, never the denied projection.
+    refetchInterval: eventsBlocked && !unavailable ? 30_000 : false,
   });
   const reviews = useQuery({
     queryKey: [...detailKey, "reviews"],
@@ -79,7 +96,22 @@ function ScopedTaskDetail({
     queryFn: ({ signal }) => read("/v1/workspaces/{workspace_id}/tasks/{task_id}/context", signal),
   });
 
-  if (unavailable || [task.error, context.error, reviews.error].some(isTaskUnavailable)) {
+  const { refetch: refetchTask } = task;
+  const onProjectionDenied = useCallback((status: number) => {
+    setEventsBlocked(true);
+    if (status === 404) setConfirming(true);
+    // The stream starts only after a task record exists. cancelRefetch replaces
+    // any in-flight background read instead of accepting a pre-denial response.
+    void refetchTask({ cancelRefetch: true });
+  }, [refetchTask]);
+  const stream = useEventStream(task.data && !unavailable ? taskId : null, onProjectionDenied);
+
+  const partDenied = isTaskUnavailable(context.error) || isTaskUnavailable(reviews.error);
+  useEffect(() => {
+    if (partDenied && !unavailable) void refetchTask({ cancelRefetch: true });
+  }, [partDenied, unavailable, refetchTask]);
+
+  if (unavailable || isTaskUnavailable(task.error)) {
     return (
       <section aria-labelledby="page-heading">
         <h1 id="page-heading">Task</h1>
@@ -89,13 +121,14 @@ function ScopedTaskDetail({
     );
   }
 
-  const loading =
-    task.isLoading || context.isLoading || reviews.isLoading;
-  const error = task.error ?? context.error ?? reviews.error;
+  const loading = task.isLoading || context.isLoading || reviews.isLoading || (confirming && !task.error);
+  const error = task.error
+    ?? (isTaskUnavailable(context.error) ? null : context.error)
+    ?? (isTaskUnavailable(reviews.error) ? null : reviews.error);
 
   return (
     <QueryState
-      heading={task.data?.title ?? "Task"}
+      heading={confirming || task.error ? "Task" : task.data?.title ?? "Task"}
       isLoading={loading}
       error={error}
       isEmpty={false}
@@ -108,7 +141,7 @@ function ScopedTaskDetail({
     >
       {task.data ? (
         <div className="aw-surface aw-task-detail">
-          {taskId ? <TaskSyncStatus taskId={taskId} onUnavailable={markUnavailable} /> : null}
+          <TaskSyncStatus stream={stream} />
           <p>
             <Link to="/tasks">← Tasks</Link>
           </p>
@@ -120,16 +153,22 @@ function ScopedTaskDetail({
             Active lease id: {task.data.active_lease_id ?? "none"}
           </p>
           <h2>Reviews</h2>
-          <ul>
-            {(reviews.data?.items ?? []).map((review: any) => (
-              <li key={review.review_id}>
-                {review.status}{" "}
-                <ReviewValidityLabel validity={review.validity} />
-              </li>
-            ))}
-          </ul>
+          {isTaskUnavailable(reviews.error) ? (
+            <p role="status">Reviews are unavailable.</p>
+          ) : (
+            <ul>
+              {(reviews.data?.items ?? []).map((review: any) => (
+                <li key={review.review_id}>
+                  {review.status}{" "}
+                  <ReviewValidityLabel validity={review.validity} />
+                </li>
+              ))}
+            </ul>
+          )}
           <h2>Context</h2>
-          {context.data ? (
+          {isTaskUnavailable(context.error) ? (
+            <p role="status">Context is unavailable.</p>
+          ) : context.data ? (
             <pre className="aw-mono">{JSON.stringify(context.data, null, 2)}</pre>
           ) : (
             <p role="status">No context loaded.</p>
