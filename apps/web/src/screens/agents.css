@@ -1,0 +1,9 @@
+.aw-agents { overflow-wrap: anywhere; }
+.aw-agent-list { padding: 0; list-style: none; }
+.aw-agent-list h2 { margin-block-start: 0; font-size: 1.125rem; }
+.aw-agent-list dl { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: .25rem 1rem; }
+.aw-agent-list dd { margin: 0; }
+.aw-agents label { display: block; margin-block: .75rem; }
+.aw-agents select, .aw-agents input { display: block; width: min(100%, 32rem); }
+.aw-agents input, .aw-agents select, .aw-agents button { min-height: 44px; min-width: 44px; max-width: 100%; }
+.aw-agents button + button { margin-inline-start: .5rem; }

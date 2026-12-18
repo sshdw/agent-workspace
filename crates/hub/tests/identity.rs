@@ -600,6 +600,100 @@ async fn identity_auth_acl_and_revocation() {
     assert!(child.get("invite_secret").is_none());
     assert_eq!(child["parent_agent_id"], agent_id);
 
+    // Registry reads and their continuation use real Hub/store authorization.
+    // Neither membership alone nor the parent's ownership proves child visibility.
+    let agents_url = format!("/v1/workspaces/{workspace_a}/agents");
+    let directory = json_ok(
+        hub.get(&agents_url)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(directory["items"].as_array().unwrap().len(), 1);
+    assert_eq!(directory["items"][0]["agent_id"], agent_id);
+    assert_eq!(directory["items"][0]["presence"], "unknown");
+    assert!(directory["next_cursor"].is_null());
+    let limited = json_ok(
+        hub.get(&agents_url)
+            .header("Cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(limited, json!({"items":[], "next_cursor": null}));
+    json_error(
+        hub.get(&agents_url).send().await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    )
+    .await;
+    let second = hub
+        .post(&agents_url)
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({"display_name":"Other owned agent"}))
+        .send()
+        .await
+        .unwrap();
+    let second = json_ok(second, StatusCode::CREATED).await;
+    // Internal cursor regression: the signed expiry must be 15 minutes
+    // from the disposable database clock, even though Hub serves the bytes.
+    let db_micros = "SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::bigint";
+    let before: i64 = sqlx::query_scalar(db_micros)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    let first_page = json_ok(
+        hub.get(&format!("{agents_url}?limit=1"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let next = first_page["next_cursor"].as_str().unwrap();
+    let after: i64 = sqlx::query_scalar(db_micros)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    let cutoff: i64 = next.split('.').nth(3).unwrap().parse().unwrap();
+    let ttl = 15 * 60 * 1_000_000;
+    assert!((before + ttl..=after + ttl).contains(&cutoff));
+    json_error(
+        hub.get(&format!("{agents_url}?limit=2&page_cursor={next}"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    let second_page = json_ok(
+        hub.get(&format!("{agents_url}?limit=1&page_cursor={next}"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(second_page["next_cursor"].is_null());
+    let ids = [
+        first_page["items"][0]["agent_id"].as_str().unwrap(),
+        second_page["items"][0]["agent_id"].as_str().unwrap(),
+    ];
+    assert!(
+        ids.contains(&agent_id.as_str()) && ids.contains(&second["agent_id"].as_str().unwrap())
+    );
+
     let rotating = hub
         .post(&format!("/v1/workspaces/{workspace_a}/credentials"))
         .header("Origin", ORIGIN)
@@ -615,6 +709,16 @@ async fn identity_auth_acl_and_revocation() {
         .unwrap();
     let rotating = json_ok(rotating, StatusCode::CREATED).await;
     let rotating_token = rotating["token"].as_str().unwrap().to_owned();
+    json_error(
+        hub.get(&agents_url)
+            .bearer_auth(&rotating_token)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
     let rotating_id = rotating["credential"]["credential_id"]
         .as_str()
         .unwrap()

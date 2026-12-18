@@ -663,6 +663,111 @@ async fn knowledge_versions_context_and_artifact_bytes() {
         StatusCode::CREATED,
     )
     .await;
+    // A normal browser search uses a positive, bounded page size. A tasks.read
+    // grant must neither require knowledge.read nor authorize knowledge hits.
+    let prefix = format!("/v1/workspaces/{workspace}");
+    for name in ["Window task one", "Window task two"] {
+        mutate(
+            &hub,
+            &cookie,
+            &csrf,
+            &format!("{prefix}/tasks"),
+            json!({
+                "project_id": hidden, "title": name, "description": "Synthetic permission test",
+                "priority": 0, "acceptance_criteria": ["Scoped search"]
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+    async fn search_page(hub: &Hub, cookie: &str, path: &str, status: StatusCode) -> Value {
+        let response = hub
+            .client
+            .get(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        json_at(response, status).await
+    }
+    let filter = format!("{prefix}/search?q=Window+task&kind=task&project_id={hidden}&limit=1");
+    let all = format!("{prefix}/search?q=Window+task&limit=40");
+    assert_eq!(
+        search_page(&hub, &member_cookie, &all, StatusCode::OK).await["items"],
+        json!([])
+    );
+    let task_grant = mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("{prefix}/projects/{hidden}/grants"),
+        json!({
+            "principal_id": member_id, "authority":{"scopes":["tasks.read"]}
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let unchanged_knowledge =
+        format!("{prefix}/search?q=hidden-ledger-token&project_id={hidden}&limit=40");
+    assert!(
+        search_page(&hub, &member_cookie, &unchanged_knowledge, StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let first = search_page(&hub, &member_cookie, &filter, StatusCode::OK).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["ref"]["kind"], "task");
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let continuation = format!("{filter}&page_cursor={cursor}");
+    let next = search_page(&hub, &member_cookie, &continuation, StatusCode::OK).await;
+    assert_eq!(next["items"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        first["items"][0]["ref"]["id"],
+        next["items"][0]["ref"]["id"]
+    );
+    assert!(next["next_cursor"].is_null());
+    assert_eq!(
+        search_page(&hub, &member_cookie, &all, StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for invalid in ["limit=0", "limit=201", "limit=1&limit=2"] {
+        search_page(
+            &hub,
+            &member_cookie,
+            &format!("{prefix}/search?q=Window&{invalid}"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let grant_id = task_grant["project_grant_id"].as_str().unwrap();
+    mutate(
+        &hub,
+        &cookie,
+        &csrf,
+        &format!("{prefix}/projects/{hidden}/grants/{grant_id}/revoke"),
+        json!({
+            "expected_revision":task_grant["revision"], "reason":"Synthetic search grant revoked"
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        search_page(&hub, &member_cookie, &all, StatusCode::OK).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        search_page(&hub, &member_cookie, &filter, StatusCode::OK).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        search_page(&hub, &member_cookie, &continuation, StatusCode::CONFLICT).await["error"]["code"],
+        "scope_changed"
+    );
     let task_id = task["task_id"].as_str().unwrap();
     sqlx::query(
         "INSERT INTO aw.task_knowledge (workspace_id, task_id, knowledge_version_id, required)

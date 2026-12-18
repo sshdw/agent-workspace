@@ -1,8 +1,12 @@
-//! Authorized task and review collections. Neither endpoint is a ready-work query.
+//! Authorized agent, task, review, and search collections with scoped keyset pagination.
+mod agents;
+mod search;
+
 use super::*;
 use aw_application::task::{ListTaskPage, TaskCollection};
 
 pub(super) struct Page {
+    agent_cursor_until: OffsetDateTime,
     workspace: Uuid,
     target: TaskCollection,
     cursor: Option<String>,
@@ -88,11 +92,13 @@ impl Page {
         epoch: i64,
         history: Uuid,
         digest: &CredentialDigest,
+        prepared_at: OffsetDateTime,
     ) -> Result<Self, TaskFailure> {
         if !(1..=200).contains(&command.limit) {
             return Err(TaskFailure::InvalidRequest);
         }
         let scope = match &command.target {
+            TaskCollection::Agents { project_id } => json!(["agents", project_id]),
             TaskCollection::Tasks {
                 project_id,
                 status,
@@ -100,6 +106,11 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
+            TaskCollection::Search {
+                query,
+                kind,
+                project_id,
+            } => json!(["search", query, kind, project_id]),
         };
         let mut signer = Hmac::<Sha256>::new_from_slice(&command.cursor_key)
             .map_err(|_| TaskFailure::Unavailable)?;
@@ -130,6 +141,9 @@ impl Page {
             ]),
         )?);
         Ok(Self {
+            // Mint once from PostgreSQL time. Reprojection at the transport
+            // fence uses this same bound, but rechecks it and current authority.
+            agent_cursor_until: prepared_at + Duration::minutes(15),
             workspace: uuid_of(command.workspace_id),
             target: command.target,
             cursor: command.cursor,
@@ -143,12 +157,18 @@ impl Page {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         access: &Access,
+        at: OffsetDateTime,
         deadline: &mut OffsetDateTime,
     ) -> Result<String, TaskFailure> {
-        if !access.allows(Action::TasksRead) {
+        let is_search = matches!(&self.target, TaskCollection::Search { .. });
+        let read = match &self.target {
+            TaskCollection::Agents { .. } => Action::AgentsRead,
+            TaskCollection::Search { .. } => Action::WorkspaceRead,
+            TaskCollection::Tasks { .. } | TaskCollection::Reviews { .. } => Action::TasksRead,
+        };
+        if !access.allows(read) {
             return Err(TaskFailure::PermissionDenied);
         }
-        let at = decision_time(tx).await?;
         let mut authority = self.authority.clone();
         if let Some(token) = access.token_id {
             let (ceiling, expiry): (Value, OffsetDateTime) = sqlx::query_as(
@@ -167,10 +187,24 @@ impl Page {
             }
             authority.update(&timestamp_micros(expiry).to_le_bytes());
         }
+        if let TaskCollection::Agents { project_id } = self.target {
+            return agents::project(
+                self,
+                tx,
+                access,
+                project_id.map(uuid_of),
+                at,
+                deadline,
+                authority,
+            )
+            .await;
+        }
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
-            TaskCollection::Tasks { project_id, .. } => project_id.map(uuid_of),
+            TaskCollection::Agents { .. } => return Err(TaskFailure::InvalidRequest),
+            TaskCollection::Tasks { project_id, .. }
+            | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
             TaskCollection::Reviews { task_id } => Some(
                 sqlx::query_scalar(
                     "SELECT project_id FROM aw.tasks
@@ -193,8 +227,18 @@ impl Page {
         };
         // Apply the shared, owner-bounded gate before sorting, including the
         // overflow row. Hidden explicit targets are not empty successful pages.
+        let mut searchable = search::Projects::new(self.workspace);
         let mut projects = Vec::new();
         for id in candidates {
+            if let TaskCollection::Search { kind, .. } = &self.target {
+                if searchable
+                    .admit(tx, access, id, kind.as_deref(), at, deadline)
+                    .await?
+                {
+                    projects.push(id);
+                }
+                continue;
+            }
             match disclosure::gate_project(
                 tx,
                 access,
@@ -259,10 +303,14 @@ impl Page {
             )?;
             active.push((project, grant, expiry));
         }
-        if filter.is_some_and(|id| unsupported.contains(&id)) {
+        if !is_search && filter.is_some_and(|id| unsupported.contains(&id)) {
             return Err(TaskFailure::NotFound);
         }
         projects.retain(|id| !unsupported.contains(id));
+        if is_search {
+            searchable.retain(|id| !unsupported.contains(id));
+            authority.update(&fingerprint("search-projects", &json!(searchable.by_kind))?);
+        }
         authority.update(&fingerprint("projects", &json!(projects))?);
         for (project, grant, expiry) in active {
             if !unsupported.contains(&project) {
@@ -284,6 +332,7 @@ impl Page {
             .map(|raw| page.decode(raw))
             .transpose()?;
         match &self.target {
+            TaskCollection::Agents { .. } => Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks {
                 status,
                 agent_id,
@@ -307,6 +356,21 @@ impl Page {
             }
             TaskCollection::Reviews { task_id } => {
                 reviews(tx, &page, after, uuid_of(*task_id)).await
+            }
+            TaskCollection::Search { query, kind, .. } => {
+                search::hits(
+                    tx,
+                    &page,
+                    after,
+                    &searchable,
+                    access,
+                    search::Filter {
+                        project: filter,
+                        query,
+                        kind: kind.as_deref(),
+                    },
+                )
+                .await
             }
         }
     }
