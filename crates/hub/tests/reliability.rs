@@ -1,11 +1,33 @@
+#[path = "../src/disclosure.rs"]
+mod disclosure;
+
 use std::{
     env,
+    future::poll_fn,
     io::{BufRead, BufReader},
+    pin::Pin,
     process::{Child, Command, Stdio},
     sync::Once,
     time::Duration,
 };
 
+use aw_application::{
+    identity::IdentityStore,
+    operation::OperationKind,
+    task::{
+        ClaimTask, EventPoll, EventSnapshot, Proof, ProofClass, TaskConflict, TaskFailure,
+        TaskStore,
+    },
+    workspace::WorkspaceStore,
+};
+use aw_persistence::{
+    identity::IdentityAdapter,
+    task::{
+        TaskAdapter,
+        disclosure::{Disclosure, McpErrorScope, McpReceiptLookup, McpTarget},
+    },
+};
+use axum::body::{Body, Bytes, HttpBody};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -182,7 +204,7 @@ fn migrate(url: &str) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires AW_FOUNDATION_ADMIN_DATABASE_URL; product CI includes this test"]
 async fn renew_checkpoint_loss_and_cursor_replay() {
     let fixture = env::var(ADMIN_DSN).expect("provide the dedicated disposable test database URL");
@@ -598,6 +620,22 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     assert_eq!(bound.0, attempt_id);
     assert_eq!(bound.1, 1);
 
+    let db = PgPool::connect(runtime_url.as_str()).await.unwrap();
+    let transport_tasks = TaskAdapter::new(db.clone());
+    let browser_proof = cookie.split_once('=').unwrap().1;
+    let workspace_uuid = *Uuid::parse_str(&workspace).unwrap().as_bytes();
+    let loss_uuid = *Uuid::parse_str(&loss_id).unwrap().as_bytes();
+    let snapshot = transport_tasks
+        .event_snapshot(EventSnapshot {
+            proof: browser(browser_proof),
+            workspace_id: workspace_uuid,
+            task_id: loss_uuid,
+            cursor_key: CURSOR_KEY,
+        })
+        .await
+        .unwrap();
+    let loss_snapshot: Value = serde_json::from_str(&snapshot.body_json).unwrap();
+    let loss_cursor = loss_snapshot["resume_cursor"].as_str().unwrap();
     let expired_claim = claim(&hub, &cookie, &csrf, &workspace, &loss_id).await;
     let expired_lease = expired_claim["lease"]["lease_id"].as_str().unwrap();
     sqlx::query(
@@ -649,6 +687,20 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     .await
     .unwrap();
     assert!(package.1 == "partial" || package.1 == "unknown");
+    Transport::recovery_metadata(
+        &transport_tasks,
+        || EventPoll {
+            proof: browser(browser_proof),
+            workspace_id: workspace_uuid,
+            task_id: loss_uuid,
+            cursor: Some(loss_cursor.to_owned()),
+            last_event_id: None,
+            cursor_key: CURSOR_KEY,
+        },
+        &package.0,
+    )
+    .await;
+
     let recovery = hub
         .client
         .get(format!(
@@ -769,16 +821,16 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         .header("X-AW-CSRF", &csrf)
         .json(&json!({
             "principal_id": agent_id,
-            "authority": { "scopes": ["tasks.read"] },
+            "authority": { "scopes": ["workspace.read", "tasks.read", "tasks.claim", "operations.read"] },
             "expires_at": expires
         }))
         .send()
         .await
         .unwrap();
-    let token = json_at(issued, StatusCode::CREATED).await["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let issued = json_at(issued, StatusCode::CREATED).await;
+    let credential_id =
+        Uuid::parse_str(issued["credential"]["credential_id"].as_str().unwrap()).unwrap();
+    let token = issued["token"].as_str().unwrap().to_owned();
     let hidden = hub
         .client
         .get(format!(
@@ -794,4 +846,599 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         json_at(hidden, StatusCode::FORBIDDEN).await["error"]["code"],
         "permission_denied"
     );
+
+    let id = make_task(&hub, &cookie, &csrf, &workspace, &project_id, "Transport").await;
+    let fixture = Transport {
+        admin: &admin,
+        tasks: transport_tasks,
+        workspace: Uuid::parse_str(&workspace).unwrap(),
+        project: Uuid::parse_str(&project_id).unwrap(),
+        task: Uuid::parse_str(&id).unwrap(),
+        token: Proof {
+            class: ProofClass::Bearer,
+            hex: token,
+        },
+    };
+    let proof = cookie.split_once('=').unwrap().1;
+    let snapshot = fixture
+        .tasks
+        .event_snapshot(EventSnapshot {
+            proof: browser(proof),
+            workspace_id: *fixture.workspace.as_bytes(),
+            task_id: *fixture.task.as_bytes(),
+            cursor_key: CURSOR_KEY,
+        })
+        .await
+        .unwrap();
+    let snapshot: Value = serde_json::from_str(&snapshot.body_json).unwrap();
+    let cursor = snapshot["resume_cursor"].as_str().unwrap();
+    claim(&hub, &cookie, &csrf, &workspace, &id).await;
+    fixture.browser_lock_order(proof).await;
+    fixture.events(&db, proof, cursor).await;
+    fixture.finite_responses().await;
+    let agent = Uuid::parse_str(&agent_id).unwrap();
+    fixture.rejected_receipt_expiry(agent).await;
+    fixture.owner_grant_expiry(agent).await;
+    let unavailable_db = PgPool::connect(runtime_url.as_str()).await.unwrap();
+    let pending = fixture
+        .json_from(&TaskAdapter::new(unavailable_db.clone()))
+        .await;
+    unavailable_db.close().await;
+    rejected(pending).await;
+    fixture.abandoned_body(&db, credential_id).await;
+    db.close().await;
+}
+
+const CURSOR_KEY: [u8; 32] = [7; 32];
+const WAIT: Duration = Duration::from_secs(5);
+
+fn browser(hex: &str) -> Proof {
+    Proof {
+        class: ProofClass::WebSession,
+        hex: hex.to_owned(),
+    }
+}
+
+async fn next(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
+    timeout(WAIT, poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)))
+        .await
+        .unwrap()
+        .map(|r| r.map(|frame| frame.into_data().unwrap()))
+}
+
+async fn rejected(mut body: Body) {
+    let err = next(&mut body).await.unwrap().unwrap_err();
+    assert_eq!(err.to_string(), "protected response unavailable");
+    assert!(
+        next(&mut body).await.is_none(),
+        "unsent frames must be discarded"
+    );
+}
+
+struct Transport<'a> {
+    admin: &'a PgPool,
+    tasks: TaskAdapter,
+    workspace: Uuid,
+    project: Uuid,
+    task: Uuid,
+    token: Proof,
+}
+
+impl Transport<'_> {
+    async fn wait_for_reader(&self, blocker: i32, statement: &str) -> i32 {
+        timeout(WAIT, async {
+            loop {
+                let blocked: Option<i32> = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                       AND $1 = ANY(pg_blocking_pids(pid)) AND query LIKE $2",
+                )
+                .bind(blocker)
+                .bind(statement)
+                .fetch_optional(self.admin)
+                .await
+                .unwrap();
+                if let Some(pid) = blocked {
+                    break pid;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("independent connection did not reach the expected lock")
+    }
+
+    async fn abandoned_body(&self, db: &PgPool, credential_id: Uuid) {
+        let mut body = self.json().await;
+        let mut pause = self.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE aw.projects IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *pause)
+            .await
+            .unwrap();
+        let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *pause)
+            .await
+            .unwrap();
+        let mut demand = Box::pin(next(&mut body));
+        let reader = tokio::select! {
+            frame = &mut demand => panic!("check did not suspend at the database fence: {frame:?}"),
+            reader = self.wait_for_reader(blocker, "%FROM aw.projects%") => reader,
+        };
+        // Drop only the caller's waiter. The body retains the pending check
+        // and is not polled or dropped while the independent revoke waits.
+        drop(demand);
+        let identity = IdentityAdapter::new(db.clone());
+        let workspace = *self.workspace.as_bytes();
+        let revoke = tokio::spawn(async move {
+            identity
+                .revoke_credential(workspace, *credential_id.as_bytes())
+                .await
+        });
+        self.wait_for_reader(reader, "%workspace_clocks%FOR UPDATE%")
+            .await;
+        let receipt = timeout(WAIT, revoke)
+            .await
+            .expect("the database must release the abandoned read fence without a body poll")
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.status, "revoked");
+        pause.rollback().await.unwrap();
+        rejected(body).await;
+    }
+
+    async fn browser_lock_order(&self, proof: &str) {
+        let mut blocker = self.admin.begin().await.unwrap();
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid() FROM aw.web_sessions FOR SHARE")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        let tasks = self.tasks.clone();
+        let claim = ClaimTask {
+            proof: browser(proof),
+            workspace_id: *self.workspace.as_bytes(),
+            task_id: *self.task.as_bytes(),
+            expected_revision: 1,
+            operation_id: *Uuid::new_v4().as_bytes(),
+            session_id: None,
+            resources: vec![],
+            recovery: false,
+            override_id: None,
+        };
+        let pending = tokio::spawn(async move { tasks.claim_task(claim).await });
+        self.wait_for_reader(pid, "%web_sessions%FOR UPDATE%").await;
+        // A waiting mutation must not already own the clock, which would deadlock a frame read.
+        sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE NOWAIT")
+            .bind(self.workspace)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        blocker.rollback().await.unwrap();
+        let result = timeout(WAIT, pending).await.unwrap().unwrap();
+        assert_eq!(
+            result.unwrap().status,
+            409,
+            "stale claim should reach the normal revision check"
+        );
+    }
+
+    fn poll(&self, proof: &str, cursor: &str) -> EventPoll {
+        EventPoll {
+            proof: browser(proof),
+            workspace_id: *self.workspace.as_bytes(),
+            task_id: *self.task.as_bytes(),
+            cursor: Some(cursor.to_owned()),
+            last_event_id: None,
+            cursor_key: CURSOR_KEY,
+        }
+    }
+
+    async fn stream(&self, proof: &str, cursor: &str) -> Body {
+        let batch = self
+            .tasks
+            .prepare_event_frames(self.poll(proof, cursor))
+            .await
+            .unwrap();
+        assert!(batch.events.len() >= 2);
+        let response = disclosure::event_stream(batch).unwrap();
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        assert!(!response.headers().contains_key("content-length"));
+        response.into_body()
+    }
+
+    async fn recovery_metadata(
+        tasks: &TaskAdapter,
+        command: impl Fn() -> EventPoll,
+        package: &str,
+    ) {
+        let json = tasks.poll_events(command()).await.unwrap();
+        let json: Value = serde_json::from_str(&json.body_json).unwrap();
+        assert_eq!(json["delivery"], "bounded_poll");
+        assert_eq!(json["live"], false);
+        assert!(json["events"].as_array().unwrap().iter().any(|event| {
+            event["type"] == "recovery.changed"
+                && event["aggregate"]["id"] == package
+                && event["aggregate"]["revision"] == "1"
+        }));
+        let prepared = tasks.prepare_event_frames(command()).await.unwrap();
+        assert!(
+            !prepared.events.is_empty(),
+            "authorized task/lease events remain visible"
+        );
+        let mut body = disclosure::event_stream(prepared).unwrap().into_body();
+        let mut count = 0;
+        while let Some(frame) = next(&mut body).await {
+            let bytes = frame.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(!text.contains(package) && !text.contains("recovery.changed"));
+            let event: Value = serde_json::from_str(text.split_once("data: ").unwrap().1).unwrap();
+            assert_ne!(event["aggregate"]["kind"], "recovery");
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+
+    async fn events(&self, db: &PgPool, proof: &str, cursor: &str) {
+        let idle = || {
+            sqlx::query_scalar::<_, String>("SELECT idle_expires_at::text FROM aw.web_sessions")
+                .fetch_one(self.admin)
+        };
+        let before = idle().await.unwrap();
+        let mut body = self.stream(proof, cursor).await;
+        let first = next(&mut body).await.unwrap().unwrap();
+        let text = std::str::from_utf8(&first).unwrap();
+        assert!(text.starts_with("event: aw.event\nid: ") && text.ends_with("\n\n"));
+        let event: Value = serde_json::from_str(text.split_once("data: ").unwrap().1).unwrap();
+        assert_eq!(event["aggregate"]["id"], self.task.to_string());
+        assert!(event.get("actor").is_none() && event.get("operation_id").is_none());
+        let id = text.lines().nth(1).unwrap().strip_prefix("id: ").unwrap();
+        let resumed = self
+            .tasks
+            .prepare_event_frames(self.poll(proof, id))
+            .await
+            .unwrap();
+        assert_eq!(resumed.events[0].1["aggregate"]["kind"], "lease");
+        assert_eq!(
+            before,
+            idle().await.unwrap(),
+            "passive delivery must not extend a session"
+        );
+
+        // Keep the accepted bytes and the body alive, but stop polling. Neither
+        // can keep a session lock. A refresh invalidates the old proof in place.
+        let identity = IdentityAdapter::new(db.clone());
+        let fresh = timeout(WAIT, identity.refresh(proof))
+            .await
+            .unwrap()
+            .unwrap();
+        rejected(body).await;
+        assert!(text.contains("aw.event"));
+        let after = self.stream(&fresh.proof_hex, cursor).await;
+        identity.logout(&fresh.proof_hex).await.unwrap();
+        rejected(after).await;
+    }
+
+    async fn disclosure_from(&self, tasks: &TaskAdapter) -> Disclosure {
+        tasks
+            .admit_mcp(self.workspace, &self.token)
+            .await
+            .unwrap()
+            .for_mcp(McpTarget::Task {
+                task_id: self.task,
+                project_id: self.project,
+            })
+    }
+
+    async fn disclosure(&self) -> Disclosure {
+        self.disclosure_from(&self.tasks).await
+    }
+
+    async fn json(&self) -> Body {
+        self.json_from(&self.tasks).await
+    }
+
+    async fn json_from(&self, tasks: &TaskAdapter) -> Body {
+        let bytes = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":{"data":"private"}}"#);
+        let response = disclosure::json(self.disclosure_from(tasks).await, bytes).unwrap();
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert!(!response.headers().contains_key("content-length"));
+        response.into_body()
+    }
+
+    async fn rejected_receipt(&self, agent: Uuid) -> Uuid {
+        let operation = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.operations
+                (workspace_id, actor_principal_id, operation_id, operation_kind, request_fingerprint,
+                 target_type, target_id, outcome, response_status, response_body,
+                 completed_at, result_expires_at)
+             VALUES ($1, $2, $3, $4, $5, 'task', $6, 'rejected', 409, $7,
+                     clock_timestamp() - interval '2 minutes', clock_timestamp() + interval '1 minute')",
+        )
+        .bind(self.workspace)
+        .bind(agent)
+        .bind(operation)
+        .bind(OperationKind::ClaimTask.as_str())
+        .bind([0_u8; 32].as_slice())
+        .bind(self.task)
+        .bind(json!({"error": {"code": "revision_conflict"}}))
+        .execute(self.admin)
+        .await
+        .unwrap();
+        operation
+    }
+
+    fn rejected_receipt_scope(&self, operation_id: Uuid, rejection: TaskConflict) -> McpErrorScope {
+        McpErrorScope::StoredRejection {
+            operation_id,
+            task_id: self.task,
+            kind: OperationKind::ClaimTask,
+            rejection,
+        }
+    }
+
+    async fn rejected_receipt_expiry(&self, agent: Uuid) {
+        let operation = self.rejected_receipt(agent).await;
+        let admission = self
+            .tasks
+            .admit_mcp(self.workspace, &self.token)
+            .await
+            .unwrap();
+        let scope = self.rejected_receipt_scope(operation, TaskConflict::Revision);
+        let different_code = self.rejected_receipt_scope(operation, TaskConflict::Claim);
+        assert!(matches!(
+            admission.bind_mcp_error(different_code).await,
+            Err(TaskFailure::NotFound)
+        ));
+        let target = admission.bind_mcp_error(scope).await.unwrap();
+        let bytes = Bytes::from_static(br#"{"error":{"code":"revision_conflict"}}"#);
+        let response = || {
+            disclosure::json(admission.clone().for_mcp(target), bytes.clone())
+                .unwrap()
+                .into_body()
+        };
+        let mut live = response();
+        assert_eq!(next(&mut live).await.unwrap().unwrap(), bytes);
+        let pending = response();
+        let lookup = || {
+            admission.bind_mcp_lookup(
+                operation,
+                self.task,
+                self.project,
+                OperationKind::ClaimTask.as_str(),
+            )
+        };
+        let McpReceiptLookup::Live(receipt) = lookup().await.unwrap() else {
+            panic!("unexpired lookup must prepare a live receipt");
+        };
+        let lookup_body = disclosure::json(
+            admission.clone().for_mcp(receipt),
+            Bytes::from_static(br#"{"data":{"status":"rejected"}}"#),
+        )
+        .unwrap()
+        .into_body();
+        // Expire only the stored outcome between preparation and transport.
+        // No compaction, permission change, credential revoke or epoch shift.
+        let updated = sqlx::query(
+            "UPDATE aw.operations SET result_expires_at = clock_timestamp() - interval '1 second'
+             WHERE workspace_id = $1 AND actor_principal_id = $2 AND operation_id = $3
+               AND compacted_at IS NULL AND response_body IS NOT NULL",
+        )
+        .bind(self.workspace)
+        .bind(agent)
+        .bind(operation)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+        rejected(pending).await;
+        // A prepared success is discarded, not converted after serialization.
+        rejected(lookup_body).await;
+        assert!(matches!(
+            lookup().await.unwrap(),
+            McpReceiptLookup::Expired(_)
+        ));
+        assert!(matches!(
+            admission.bind_mcp_error(scope).await,
+            Err(TaskFailure::NotFound)
+        ));
+    }
+
+    async fn owner_grant_expiry(&self, agent: Uuid) {
+        let owner: Uuid = sqlx::query_scalar(
+            "SELECT owner_principal_id FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+        )
+        .bind(self.workspace).bind(agent).fetch_one(self.admin).await.unwrap();
+        let direct: Uuid = sqlx::query_scalar(
+            "INSERT INTO aw.project_grants (workspace_id, grant_id, project_id, principal_id,
+             granted_by_principal_id, permission_scope, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
+             RETURNING grant_id",
+        )
+        .bind(self.workspace)
+        .bind(Uuid::new_v4())
+        .bind(self.project)
+        .bind(agent)
+        .bind(owner)
+        .bind(json!({"scopes": ["tasks.read", "tasks.claim"]}))
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        let owner_grant: Uuid = sqlx::query_scalar(
+            "SELECT grant_id FROM aw.project_grants WHERE workspace_id = $1
+               AND project_id = $2 AND principal_id = $3",
+        )
+        .bind(self.workspace)
+        .bind(self.project)
+        .bind(owner)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        let epoch = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT authz_epoch FROM aw.workspace_clocks WHERE workspace_id = $1",
+            )
+            .bind(self.workspace)
+            .fetch_one(self.admin)
+        };
+        let before = epoch().await.unwrap();
+
+        let admission = self
+            .tasks
+            .admit_mcp(self.workspace, &self.token)
+            .await
+            .unwrap();
+        let operation = self.rejected_receipt(agent).await;
+        let scope = self.rejected_receipt_scope(operation, TaskConflict::Revision);
+        let bytes = Bytes::from_static(br#"{"error":{"code":"revision_conflict"}}"#);
+        let target = admission.bind_mcp_error(scope).await.unwrap();
+        let response = || {
+            disclosure::json(admission.clone().for_mcp(target), bytes.clone())
+                .unwrap()
+                .into_body()
+        };
+        let mut visible = response();
+        assert_eq!(next(&mut visible).await.unwrap().unwrap(), bytes);
+        let concealed_error = response();
+        let concealed_success = self.json().await;
+
+        // Fixture deadline only, with no authz epoch change or revoke operation.
+        sqlx::query(
+            "UPDATE aw.project_grants SET expires_at = clock_timestamp() + interval '100 milliseconds'
+              WHERE workspace_id = $1 AND grant_id = $2",
+        ).bind(self.workspace).bind(owner_grant).execute(self.admin).await.unwrap();
+        timeout(WAIT, async {
+            loop {
+                let due: bool = sqlx::query_scalar(
+                    "SELECT expires_at <= clock_timestamp() FROM aw.project_grants
+                     WHERE workspace_id = $1 AND grant_id = $2",
+                )
+                .bind(self.workspace)
+                .bind(owner_grant)
+                .fetch_one(self.admin)
+                .await
+                .unwrap();
+                if due {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(epoch().await.unwrap(), before);
+        let agent_grant_live: bool = sqlx::query_scalar(
+            "SELECT expires_at IS NULL AND revoked_at IS NULL FROM aw.project_grants
+               WHERE workspace_id = $1 AND grant_id = $2",
+        )
+        .bind(self.workspace)
+        .bind(direct)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert!(agent_grant_live);
+        rejected(concealed_error).await;
+        rejected(concealed_success).await;
+
+        sqlx::query("UPDATE aw.project_grants SET expires_at = NULL WHERE workspace_id = $1 AND grant_id = $2")
+            .bind(self.workspace).bind(owner_grant).execute(self.admin).await.unwrap();
+    }
+
+    async fn finite_responses(&self) {
+        let mut accepted = self.json().await;
+        let first = next(&mut accepted).await.unwrap().unwrap();
+        assert!(next(&mut accepted).await.is_none());
+        let stale = self.json().await;
+        sqlx::query(
+            "UPDATE aw.workspace_clocks SET authz_epoch = authz_epoch + 1 WHERE workspace_id = $1",
+        )
+        .bind(self.workspace)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        rejected(stale).await;
+        assert!(std::str::from_utf8(&first).unwrap().contains("private"));
+
+        // No epoch bump. Check project visibility and the agent owner's global authority directly.
+        let archived = self.json().await;
+        admin_stmt(
+            self.admin,
+            "UPDATE aw.projects SET archived_at = clock_timestamp()",
+        )
+        .await;
+        rejected(archived).await;
+        admin_stmt(self.admin, "UPDATE aw.projects SET archived_at = NULL").await;
+        let disabled = self.json().await;
+        admin_stmt(
+            self.admin,
+            "UPDATE aw.human_users SET disabled_at = clock_timestamp()",
+        )
+        .await;
+        rejected(disabled).await;
+        admin_stmt(self.admin, "UPDATE aw.human_users SET disabled_at = NULL").await;
+
+        // Test-only pause inside the synchronous handoff decision. Both authority
+        // and workspace must still exclude independent revocations at this point.
+        let guard = self.disclosure().await;
+        guard
+            .handoff(|| {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(timeout(WAIT, async {
+                            for sql in [
+                                "SELECT 1 FROM aw.workspace_clocks FOR UPDATE NOWAIT",
+                                "SELECT 1 FROM aw.api_tokens FOR UPDATE NOWAIT",
+                                "SELECT 1 FROM aw.human_users FOR UPDATE NOWAIT",
+                            ] {
+                                let failure =
+                                    sqlx::query(sql).fetch_all(self.admin).await.unwrap_err();
+                                assert_eq!(
+                                    failure.as_database_error().unwrap().code().as_deref(),
+                                    Some("55P03")
+                                );
+                            }
+                        }))
+                        .unwrap();
+                });
+            })
+            .await
+            .unwrap();
+
+        // A token that expires while the gate waits must fail even if the initial
+        // credential lookup succeeded and the epoch never changed.
+        let expiring = self.json().await;
+        sqlx::query(
+            "UPDATE aw.api_tokens SET expires_at = clock_timestamp() + interval '2 seconds'",
+        )
+        .execute(self.admin)
+        .await
+        .unwrap();
+        let mut pause = self.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE aw.project_grants IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *pause)
+            .await
+            .unwrap();
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *pause)
+            .await
+            .unwrap();
+        let pending = tokio::spawn(rejected(expiring));
+        self.wait_for_reader(pid, "%FROM aw.project_grants%").await;
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT expires_at <= clock_timestamp() FROM aw.api_tokens",
+        )
+        .fetch_one(self.admin)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        pause.rollback().await.unwrap();
+        pending.await.unwrap();
+        admin_stmt(
+            self.admin,
+            "UPDATE aw.api_tokens SET expires_at = created_at + interval '1 day'",
+        )
+        .await;
+    }
 }

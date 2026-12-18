@@ -1,3 +1,7 @@
+#[cfg(all(feature = "mcp-http-test", debug_assertions))]
+#[path = "support/mcp_http.rs"]
+mod mcp_http;
+
 use std::{
     env,
     io::{BufRead, BufReader},
@@ -390,10 +394,10 @@ async fn task_claim_fence_receipt_and_two_clients() {
         .send()
         .await
         .unwrap();
-    let token = json_at(issued, StatusCode::CREATED).await["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let issued = json_at(issued, StatusCode::CREATED).await;
+    #[cfg(all(feature = "mcp-http-test", debug_assertions))]
+    let credential_id = issued["credential"]["credential_id"].as_str().unwrap();
+    let token = issued["token"].as_str().unwrap().to_owned();
     let opened = hub
         .client
         .post(format!(
@@ -958,4 +962,37 @@ async fn task_claim_fence_receipt_and_two_clients() {
     .unwrap();
     assert!(audited >= 1);
     let _ = owner;
+    #[cfg(not(all(feature = "mcp-http-test", debug_assertions)))]
+    {
+        // The same authenticated fixture never sees this route in an ordinary Hub.
+        let response = hub
+            .client
+            .post(format!("{}/mcp", hub.base))
+            .header("Host", "hub.example.test")
+            .header("Accept", "application/json, text/event-stream")
+            .header("X-AW-Version", "1.0")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().get("mcp-session-id").is_none());
+    }
+    #[cfg(all(feature = "mcp-http-test", debug_assertions))]
+    mcp_http::exercise(mcp_http::Fixture {
+        hub: &hub,
+        admin: &admin,
+        token: &token,
+        credential_id,
+        session: &session_id,
+        workspace: &workspace,
+        other_workspace: &other_workspace,
+        project: &project_id,
+        agent: &agent_id,
+        cookie: &cookie,
+        csrf: &csrf,
+    })
+    .await;
 }

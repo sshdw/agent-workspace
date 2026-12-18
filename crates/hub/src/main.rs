@@ -1,9 +1,12 @@
 mod artifact;
 mod config;
+#[cfg(all(feature = "mcp-http-test", debug_assertions))]
+pub mod disclosure;
 mod git;
 mod health;
 mod identity;
 mod knowledge;
+#[cfg(all(feature = "mcp-http-test", debug_assertions))]
 mod mcp;
 mod quota;
 mod reviews;
@@ -53,8 +56,10 @@ async fn run() -> Result<(), &'static str> {
                 .merge(artifact::routes())
                 .merge(quota::routes())
                 .merge(git::routes())
-                .merge(reviews::routes())
-                .with_state(state);
+                .merge(reviews::routes());
+            #[cfg(all(feature = "mcp-http-test", debug_assertions))]
+            let app = app.merge(mcp::fixture_routes(state.clone(), listen)?);
+            let app = app.with_state(state);
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
                 .map_err(|_| "could not bind the Hub listener")?;
