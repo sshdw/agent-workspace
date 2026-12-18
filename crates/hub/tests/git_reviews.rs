@@ -123,6 +123,28 @@ async fn json_at(response: reqwest::Response, status: StatusCode) -> Value {
     serde_json::from_str(&body).unwrap()
 }
 
+async fn invalid_collection_path(response: reqwest::Response) {
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-aw-version"], "1.0");
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        Uuid::parse_str(&request_id).unwrap().to_string(),
+        request_id
+    );
+    assert_eq!(
+        json_at(response, StatusCode::BAD_REQUEST).await,
+        json!({"error": {
+            "code": "invalid_request",
+            "message": "The request is malformed.",
+            "request_id": request_id,
+        }})
+    );
+}
+
 fn migrate(url: &str) {
     let output = command(&["migrate"])
         .env(MIGRATION_DSN, url)
@@ -722,6 +744,55 @@ async fn git_reviews_product_path() {
     )
     .await;
     assert_eq!(completed["status"], "done");
+
+    // Both collection GETs must run in Product CI, including non-ready tasks
+    // and completed verdicts. A successful empty page is not a substitute.
+    let read = |workspace: &str, suffix: String| {
+        hub.client
+            .get(format!(
+                "{}/v1/workspaces/{workspace}/tasks{suffix}",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {token_a}"))
+            .send()
+    };
+    let tasks = read(&workspace, format!("?project_id={project_id}&status=done"))
+        .await
+        .unwrap();
+    let tasks = json_at(tasks, StatusCode::OK).await;
+    assert!(
+        tasks["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["task_id"] == reviewed && row["status"] == "done")
+    );
+    let reviews = read(&workspace, format!("/{reviewed}/reviews"))
+        .await
+        .unwrap();
+    let reviews = json_at(reviews, StatusCode::OK).await;
+    let row = &reviews["items"][0];
+    assert_eq!(row["review_id"], review_id);
+    assert_eq!(row["result_id"], result_v1);
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["validity"], "current");
+    assert_eq!(row["verdict"], "approved");
+    assert_eq!(row["kind"], "human");
+    assert!(row.get("evidence").is_none());
+
+    // Both GETs use the contract error envelope for malformed decoded IDs,
+    // including decode failures, not the router's default text response.
+    let uppercase = "A0000000-0000-0000-0000-000000000000";
+    let compact_workspace = workspace.replace('-', "");
+    for id in ["not-a-uuid", "%FF", uppercase, &compact_workspace] {
+        invalid_collection_path(read(id, String::new()).await.unwrap()).await;
+        invalid_collection_path(read(id, format!("/{reviewed}/reviews")).await.unwrap()).await;
+    }
+    let compact_task = reviewed.replace('-', "");
+    for id in ["not-a-uuid", "%FF", uppercase, &compact_task] {
+        invalid_collection_path(read(&workspace, format!("/{id}/reviews")).await.unwrap()).await;
+    }
     let own_created = hub
         .client
         .post(format!("{}/v1/workspaces/{workspace}/tasks", hub.base))

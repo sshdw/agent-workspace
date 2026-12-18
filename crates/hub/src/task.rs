@@ -4,16 +4,17 @@ use aw_application::{
     context::CheckContext,
     task::{
         AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
-        EventSnapshot, HoldTask, ListConflicts, ListReady, Negotiate, OverrideConflict, Proof,
-        ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
-        ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResourceDeclaration,
-        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, TaskFailure, TaskOutcome, TaskStore,
+        EventSnapshot, HoldTask, ListConflicts, ListReady, ListTaskPage, Negotiate,
+        OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
+        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
+        ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, TaskCollection,
+        TaskFailure, TaskOutcome, TaskStore,
     },
 };
 use aw_domain::ownership::Ownership;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, State, rejection::PathRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -30,7 +31,7 @@ use crate::{
 pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route("/v1/workspaces/{workspace_id}/negotiate", post(negotiate))
-        .route("/v1/workspaces/{workspace_id}/tasks", post(create_task))
+        .route("/v1/workspaces/{workspace_id}/tasks", get(list_tasks).post(create_task))
         .route(
             "/v1/workspaces/{workspace_id}/available-tasks",
             get(list_ready),
@@ -896,6 +897,165 @@ fn page_limit(limit: Option<i64>) -> Result<i64, TaskFailure> {
         Some(value) if (1..=200).contains(&value) => Ok(value),
         Some(_) => Err(TaskFailure::InvalidRequest),
     }
+}
+
+fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
+    let invalid = TaskFailure::InvalidRequest;
+    let id = Uuid::parse_str(value).map_err(|_| invalid)?;
+    if id.to_string() != value {
+        return Err(invalid);
+    }
+    Ok(id)
+}
+
+async fn list_tasks(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(workspace_id)| Ok((page_uuid(&workspace_id)?, None)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_reviews(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace_id, task_id))| {
+                Ok((page_uuid(&workspace_id)?, Some(page_uuid(&task_id)?)))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_page(
+    state: &health::HubState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    ids: Result<(Uuid, Option<Uuid>), TaskFailure>,
+) -> Response {
+    let (workspace_id, task_id) = match ids {
+        Ok(ids) => ids,
+        Err(error) => return task_fail(&health::request_id(state), error),
+    };
+    // Never let scheme selection silently override a session on these reads.
+    if headers.contains_key(header::AUTHORIZATION)
+        && headers.get_all(header::COOKIE).iter().any(|header| {
+            header.to_str().map_or(true, |cookie| {
+                cookie
+                    .split(';')
+                    .any(|part| part.trim().starts_with("__Host-aw_session="))
+            })
+        })
+    {
+        return task_fail(&health::request_id(state), TaskFailure::InvalidCredential);
+    }
+    let (request_id, proof) = match read_preface(state, headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let command = match page_command(state, proof, uri, workspace_id, task_id) {
+        Ok(command) => command,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let (body, disclosure) = match state.tasks.list_task_page(command).await {
+        Ok(page) => page,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let response = crate::disclosure::page_json(disclosure, body.into());
+    let mut response = with_headers(response, &request_id);
+    response
+        .headers_mut()
+        .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
+    response
+}
+
+fn page_command(
+    state: &health::HubState,
+    proof: Proof,
+    uri: &axum::http::Uri,
+    workspace_id: Uuid,
+    task_id: Option<Uuid>,
+) -> Result<ListTaskPage, TaskFailure> {
+    let invalid = TaskFailure::InvalidRequest;
+    let mut params = std::collections::BTreeMap::new();
+    for pair in uri
+        .query()
+        .filter(|q| !q.is_empty())
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+    {
+        let (name, value) = pair.split_once('=').ok_or(invalid)?;
+        if value.is_empty() || params.insert(name, value).is_some() {
+            return Err(invalid);
+        }
+    }
+    let parse_id = |value: &str| page_uuid(value).map(|id| *id.as_bytes());
+    let target = if let Some(id) = task_id {
+        TaskCollection::Reviews {
+            task_id: *id.as_bytes(),
+        }
+    } else {
+        let status = params.remove("status");
+        if !matches!(
+            status,
+            None | Some(
+                "todo"
+                    | "waiting_dependency"
+                    | "claimed"
+                    | "working"
+                    | "blocked"
+                    | "review"
+                    | "done"
+                    | "failed"
+                    | "cancelled"
+                    | "worker_lost"
+                    | "available_for_recovery"
+            )
+        ) {
+            return Err(invalid);
+        }
+        TaskCollection::Tasks {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            status: status.map(str::to_owned),
+            agent_id: params.remove("agent_id").map(parse_id).transpose()?,
+            oldest: match params.remove("sort") {
+                None | Some("default") => false,
+                Some("oldest") => true,
+                _ => return Err(invalid),
+            },
+        }
+    };
+    let limit = page_limit(
+        params
+            .remove("limit")
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| invalid)?,
+    )?;
+    let cursor = params.remove("page_cursor").map(str::to_owned);
+    if !params.is_empty() {
+        return Err(invalid);
+    }
+    Ok(ListTaskPage {
+        proof,
+        workspace_id: *workspace_id.as_bytes(),
+        target,
+        limit,
+        cursor,
+        cursor_key: cursor_key(state)?,
+        incarnation: *state
+            .identity
+            .incarnation()
+            .ok_or(TaskFailure::Unavailable)?
+            .as_bytes(),
+    })
 }
 
 async fn authorized_read(

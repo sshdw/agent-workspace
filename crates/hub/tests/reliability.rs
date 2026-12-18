@@ -15,8 +15,8 @@ use aw_application::{
     identity::IdentityStore,
     operation::OperationKind,
     task::{
-        ClaimTask, EventPoll, EventSnapshot, Proof, ProofClass, TaskConflict, TaskFailure,
-        TaskStore,
+        ClaimTask, EventPoll, EventSnapshot, ListTaskPage, Proof, ProofClass, TaskCollection,
+        TaskConflict, TaskFailure, TaskStore,
     },
     workspace::WorkspaceStore,
 };
@@ -874,6 +874,10 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     let cursor = snapshot["resume_cursor"].as_str().unwrap();
     claim(&hub, &cookie, &csrf, &workspace, &id).await;
     fixture.browser_lock_order(proof).await;
+    fixture
+        .page_scope(Uuid::parse_str(&release_id).unwrap())
+        .await;
+    fixture.limited_page_authority(credential_id).await;
     fixture.events(&db, proof, cursor).await;
     fixture.finite_responses().await;
     let agent = Uuid::parse_str(&agent_id).unwrap();
@@ -1078,6 +1082,134 @@ impl Transport<'_> {
         assert!(count > 0);
     }
 
+    async fn page(&self, proof: &Proof, reviews: bool) -> Result<Body, TaskFailure> {
+        let target = if reviews {
+            TaskCollection::Reviews {
+                task_id: *self.task.as_bytes(),
+            }
+        } else {
+            TaskCollection::Tasks {
+                project_id: Some(*self.project.as_bytes()),
+                status: None,
+                agent_id: None,
+                oldest: false,
+            }
+        };
+        let (json, guard) = self
+            .tasks
+            .list_task_page(ListTaskPage {
+                proof: Proof {
+                    class: proof.class,
+                    hex: proof.hex.clone(),
+                },
+                workspace_id: *self.workspace.as_bytes(),
+                target,
+                limit: 200,
+                cursor: None,
+                cursor_key: CURSOR_KEY,
+                incarnation: [4; 16],
+            })
+            .await?;
+        let response = disclosure::page_json(guard, json.into());
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(!response.headers().contains_key("content-length"));
+        Ok(response.into_body())
+    }
+
+    async fn page_scope(&self, child: Uuid) {
+        let set_parent =
+            |parent: Option<Uuid>| {
+                sqlx::query(
+            "UPDATE aw.tasks SET parent_task_id = $3 WHERE workspace_id = $1 AND task_id = $2"
+        ).bind(self.workspace).bind(child).bind(parent).execute(self.admin)
+            };
+        set_parent(Some(self.task)).await.unwrap();
+        let mut task_page = self.page(&self.token, false).await.unwrap();
+        let rows: Value =
+            serde_json::from_slice(&next(&mut task_page).await.unwrap().unwrap()).unwrap();
+        let linked = |rows: &Value| {
+            rows["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["task_id"] == child.to_string())
+                .unwrap()
+                .get("parent_task_id")
+                .cloned()
+        };
+        assert_eq!(linked(&rows), Some(json!(self.task)));
+        let visible = |row: &&Value| row["task_id"] == self.task.to_string();
+        let task = rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(visible)
+            .unwrap();
+        assert!(task["author"].is_null() && task["assigned_principal_id"].is_null());
+        let tasks = self.page(&self.token, false).await.unwrap();
+        let reviews = self.page(&self.token, true).await.unwrap();
+
+        // Unsupported task-level policy is not readable, even for an otherwise
+        // visible project. Already prepared bytes must not survive a scope change.
+        let set_scope = |value: Value| {
+            sqlx::query(
+                "UPDATE aw.tasks SET task_scope = $3 WHERE workspace_id = $1 AND task_id = $2",
+            )
+            .bind(self.workspace)
+            .bind(self.task)
+            .bind(value)
+            .execute(self.admin)
+        };
+        set_scope(json!({"restricted": true})).await.unwrap();
+        rejected(tasks).await;
+        rejected(reviews).await;
+        assert!(matches!(
+            self.page(&self.token, true).await,
+            Err(TaskFailure::NotFound)
+        ));
+        let mut filtered = self.page(&self.token, false).await.unwrap();
+        let rows: Value =
+            serde_json::from_slice(&next(&mut filtered).await.unwrap().unwrap()).unwrap();
+        assert!(
+            rows["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(visible)
+                .is_none()
+        );
+        assert_eq!(linked(&rows), None);
+        set_scope(json!({})).await.unwrap();
+        set_parent(None).await.unwrap();
+    }
+
+    async fn limited_page_authority(&self, token: Uuid) {
+        // A narrow fixture ceiling must never be treated as a workspace-wide
+        // action list. Restore the original synthetic policy for the remaining checks.
+        let original: Value = sqlx::query_scalar(
+            "SELECT permission_ceiling FROM aw.api_tokens WHERE workspace_id = $1 AND api_token_id = $2"
+        ).bind(self.workspace).bind(token).fetch_one(self.admin).await.unwrap();
+        let ceiling = |policy: Value| {
+            sqlx::query(
+            "UPDATE aw.api_tokens SET permission_ceiling = $3 WHERE workspace_id = $1 AND api_token_id = $2"
+        ).bind(self.workspace).bind(token).bind(policy).execute(self.admin)
+        };
+        let tasks = self.page(&self.token, false).await.unwrap();
+        let reviews = self.page(&self.token, true).await.unwrap();
+        let mut limited = original.clone();
+        limited["task_ids"] = json!([]);
+        ceiling(limited).await.unwrap();
+        for target in [false, true] {
+            assert!(matches!(
+                self.page(&self.token, target).await,
+                Err(TaskFailure::PermissionDenied)
+            ));
+        }
+        rejected(tasks).await;
+        rejected(reviews).await;
+        ceiling(original).await.unwrap();
+    }
+
     async fn events(&self, db: &PgPool, proof: &str, cursor: &str) {
         let idle = || {
             sqlx::query_scalar::<_, String>("SELECT idle_expires_at::text FROM aw.web_sessions")
@@ -1106,12 +1238,16 @@ impl Transport<'_> {
 
         // Keep the accepted bytes and the body alive, but stop polling. Neither
         // can keep a session lock. A refresh invalidates the old proof in place.
+        let page = self.page(&browser(proof), false).await.unwrap();
+        let review_page = self.page(&browser(proof), true).await.unwrap();
         let identity = IdentityAdapter::new(db.clone());
         let fresh = timeout(WAIT, identity.refresh(proof))
             .await
             .unwrap()
             .unwrap();
         rejected(body).await;
+        rejected(page).await;
+        rejected(review_page).await;
         assert!(text.contains("aw.event"));
         let after = self.stream(&fresh.proof_hex, cursor).await;
         identity.logout(&fresh.proof_hex).await.unwrap();
@@ -1301,6 +1437,52 @@ impl Transport<'_> {
         assert_eq!(next(&mut visible).await.unwrap().unwrap(), bytes);
         let concealed_error = response();
         let concealed_success = self.json().await;
+        let tasks = self.page(&self.token, false).await.unwrap();
+        let reviews = self.page(&self.token, true).await.unwrap();
+
+        let list = |cursor| {
+            self.tasks.list_task_page(ListTaskPage {
+                proof: Proof {
+                    class: self.token.class,
+                    hex: self.token.hex.clone(),
+                },
+                workspace_id: *self.workspace.as_bytes(),
+                target: TaskCollection::Tasks {
+                    project_id: None,
+                    status: None,
+                    agent_id: None,
+                    oldest: false,
+                },
+                limit: 1,
+                cursor,
+                cursor_key: CURSOR_KEY,
+                incarnation: [4; 16],
+            })
+        };
+        let (first, gate) = list(None).await.unwrap();
+        let first = gate.handoff(|| first).await.unwrap();
+        let page: Value = serde_json::from_str(&first).unwrap();
+        let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+        assert!(list(Some(cursor.clone())).await.is_ok());
+
+        // A structured project grant is also not a flat permission grant.
+        let restricted = self.page(&self.token, true).await.unwrap();
+        let grant = |scope: Value| {
+            sqlx::query(
+            "UPDATE aw.project_grants SET permission_scope = $3 WHERE workspace_id = $1 AND grant_id = $2"
+        ).bind(self.workspace).bind(direct).bind(scope).execute(self.admin)
+        };
+        grant(json!({"scopes":["tasks.read", "tasks.claim"], "task_ids":[]}))
+            .await
+            .unwrap();
+        rejected(restricted).await;
+        assert!(matches!(
+            self.page(&self.token, true).await,
+            Err(TaskFailure::NotFound)
+        ));
+        grant(json!({"scopes":["tasks.read", "tasks.claim"]}))
+            .await
+            .unwrap();
 
         // Fixture deadline only, with no authz epoch change or revoke operation.
         sqlx::query(
@@ -1339,6 +1521,18 @@ impl Transport<'_> {
         assert!(agent_grant_live);
         rejected(concealed_error).await;
         rejected(concealed_success).await;
+        // A previously valid workspace-wide continuation cannot silently cross
+        // the owner's grant expiry, even though the workspace epoch is unchanged.
+        assert!(matches!(
+            list(Some(cursor)).await,
+            Err(TaskFailure::Conflict(TaskConflict::ScopeChanged))
+        ));
+        rejected(tasks).await;
+        rejected(reviews).await;
+        assert!(matches!(
+            self.page(&self.token, false).await,
+            Err(TaskFailure::NotFound)
+        ));
 
         sqlx::query("UPDATE aw.project_grants SET expires_at = NULL WHERE workspace_id = $1 AND grant_id = $2")
             .bind(self.workspace).bind(owner_grant).execute(self.admin).await.unwrap();

@@ -1,0 +1,521 @@
+//! Authorized task and review collections. Neither endpoint is a ready-work query.
+use super::*;
+use aw_application::task::{ListTaskPage, TaskCollection};
+
+pub(super) struct Page {
+    workspace: Uuid,
+    target: TaskCollection,
+    cursor: Option<String>,
+    limit: i64,
+    authority: Hmac<Sha256>,
+    signer: Hmac<Sha256>,
+}
+
+struct BoundPage<'a> {
+    workspace: Uuid,
+    limit: i64,
+    signer: &'a Hmac<Sha256>,
+    scope: [u8; 32],
+}
+
+// Signed seek keys refer only to an already disclosed row. A review uses its UUID
+// alone; tasks use (-priority or 0, creation time, UUID).
+struct Key(i64, OffsetDateTime, Uuid);
+
+impl BoundPage<'_> {
+    fn sign(&self, payload: &str) -> [u8; 32] {
+        let mut mac = self.signer.clone();
+        mac.update(payload.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
+    fn encode(&self, key: &Key) -> String {
+        let payload = format!(
+            "lp2.{}.{}.{}.{}",
+            hex_encode(&self.scope),
+            key.0,
+            timestamp_micros(key.1),
+            key.2
+        );
+        format!("{payload}.{}", hex_encode(&self.sign(&payload)))
+    }
+
+    fn decode(&self, cursor: &str) -> Result<Key, TaskFailure> {
+        let invalid = TaskFailure::Cursor;
+        if !(16..=2048).contains(&cursor.len()) {
+            return Err(invalid);
+        }
+        let (payload, tag) = cursor.rsplit_once('.').ok_or(invalid)?;
+        let signature = hex_decode::<32>(tag).ok_or(invalid)?;
+        if !same_bytes(&signature, &self.sign(payload)) {
+            return Err(invalid);
+        }
+        let mut fields = payload.split('.');
+        if fields.next() != Some("lp2") {
+            return Err(invalid);
+        }
+        let scope = hex_decode::<32>(fields.next().ok_or(invalid)?).ok_or(invalid)?;
+        if !same_bytes(&scope, &self.scope) {
+            return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
+        }
+        let rank = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+        let micros = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+        let id = fields.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+        Ok(Key(rank, from_epoch_us(micros)?, id))
+    }
+
+    fn finish(&self, items: Vec<Value>, next: Option<&Key>) -> String {
+        json!({"items": items, "next_cursor": next.map(|key| self.encode(key))}).to_string()
+    }
+}
+
+// Do not flatten a structured grant to its action names. Other dimensions
+// require a policy evaluator that this baseline does not implement.
+fn action_list_only(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.len() == 1
+            && map
+                .get("scopes")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().all(Value::is_string))
+    })
+}
+
+impl Page {
+    pub(super) fn new(
+        command: ListTaskPage,
+        access: &Access,
+        epoch: i64,
+        history: Uuid,
+        digest: &CredentialDigest,
+    ) -> Result<Self, TaskFailure> {
+        if !(1..=200).contains(&command.limit) {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let scope = match &command.target {
+            TaskCollection::Tasks {
+                project_id,
+                status,
+                agent_id,
+                oldest,
+            } => json!(["tasks", project_id, status, agent_id, oldest]),
+            TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
+        };
+        let mut signer = Hmac::<Sha256>::new_from_slice(&command.cursor_key)
+            .map_err(|_| TaskFailure::Unavailable)?;
+        signer.update(b"aw/task-collection/v2\0");
+        signer.update(&command.incarnation);
+        signer.update(&command.workspace_id);
+        signer.update(access.principal_id.as_bytes());
+        signer.update(digest.as_storage_bytes());
+        signer.update(&command.limit.to_le_bytes());
+        signer.update(scope.to_string().as_bytes());
+        // The outer MAC distinguishes an invalid handle from a valid handle
+        // whose authority changed. Internal revisions never appear on the wire.
+        let mut authority = signer.clone();
+        authority.update(b"\0visibility\0");
+        authority.update(&fingerprint(
+            "access",
+            &json!([
+                epoch,
+                history,
+                access.kind.to_string(),
+                access.role.map(Role::as_str),
+                access.owner_role.map(Role::as_str),
+                access.owner_principal_id,
+                access.token_id,
+                access.web_session_id,
+                access.user_id,
+                access.scopes,
+            ]),
+        )?);
+        Ok(Self {
+            workspace: uuid_of(command.workspace_id),
+            target: command.target,
+            cursor: command.cursor,
+            limit: command.limit,
+            authority,
+            signer,
+        })
+    }
+
+    pub(super) async fn project(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        access: &Access,
+        deadline: &mut OffsetDateTime,
+    ) -> Result<String, TaskFailure> {
+        if !access.allows(Action::TasksRead) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        let at = decision_time(tx).await?;
+        let mut authority = self.authority.clone();
+        if let Some(token) = access.token_id {
+            let (ceiling, expiry): (Value, OffsetDateTime) = sqlx::query_as(
+                "SELECT permission_ceiling, expires_at FROM aw.api_tokens
+                 WHERE workspace_id = $1 AND api_token_id = $2 AND principal_id = $3",
+            )
+            .bind(self.workspace)
+            .bind(token)
+            .bind(access.principal_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(unavailable)?
+            .ok_or(TaskFailure::InvalidCredential)?;
+            if !action_list_only(&ceiling) {
+                return Err(TaskFailure::PermissionDenied);
+            }
+            authority.update(&timestamp_micros(expiry).to_le_bytes());
+        }
+        // Unsupported task-specific policy is not an implicit grant. Reject
+        // nonempty scope equally on list rows, direct targets and linked IDs.
+        let filter = match &self.target {
+            TaskCollection::Tasks { project_id, .. } => project_id.map(uuid_of),
+            TaskCollection::Reviews { task_id } => Some(
+                sqlx::query_scalar(
+                    "SELECT project_id FROM aw.tasks
+                 WHERE workspace_id = $1 AND task_id = $2 AND archived_at IS NULL
+                   AND task_scope = '{}'::jsonb",
+                )
+                .bind(self.workspace)
+                .bind(uuid_of(*task_id))
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(unavailable)?
+                .ok_or(TaskFailure::NotFound)?,
+            ),
+        };
+        let candidates = match filter {
+            Some(id) => vec![id],
+            None => sqlx::query_scalar(
+                "SELECT project_id FROM aw.projects WHERE workspace_id = $1 AND archived_at IS NULL ORDER BY project_id")
+                .bind(self.workspace).fetch_all(&mut **tx).await.map_err(unavailable)?,
+        };
+        // Apply the shared, owner-bounded gate before sorting, including the
+        // overflow row. Hidden explicit targets are not empty successful pages.
+        let mut projects = Vec::new();
+        for id in candidates {
+            match disclosure::gate_project(
+                tx,
+                access,
+                self.workspace,
+                id,
+                Action::TasksRead,
+                at,
+                deadline,
+            )
+            .await
+            {
+                Ok(()) => projects.push(id),
+                Err(TaskFailure::NotFound) if filter.is_none() => (),
+                Err(error) => return Err(error),
+            }
+        }
+        // Grant expiry can narrow the effective project set without changing
+        // the workspace epoch. Bind only currently applicable, ordered grants.
+        let grants = sqlx::query(
+            "SELECT project_id, grant_id, principal_id, permission_scope, revision, expires_at,
+                    parent_grant_id
+             FROM aw.project_grants
+             WHERE workspace_id = $1 AND project_id = ANY($2)
+               AND (principal_id = $3 OR principal_id = $4) AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > $5)
+             ORDER BY project_id, grant_id",
+        )
+        .bind(self.workspace)
+        .bind(&projects)
+        .bind(access.principal_id)
+        .bind(access.owner_principal_id)
+        .bind(at)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let mut unsupported = std::collections::BTreeSet::new();
+        let mut active = Vec::new();
+        for row in grants {
+            let project: Uuid = row.try_get("project_id").map_err(unavailable)?;
+            let scope: Value = row.try_get("permission_scope").map_err(unavailable)?;
+            if !action_list_only(&scope)
+                || row
+                    .try_get::<Option<Uuid>, _>("parent_grant_id")
+                    .map_err(unavailable)?
+                    .is_some()
+            {
+                unsupported.insert(project);
+                continue;
+            }
+            let expiry: Option<OffsetDateTime> = row.try_get("expires_at").map_err(unavailable)?;
+            let grant = fingerprint(
+                "grant",
+                &json!([
+                    project,
+                    row.try_get::<Uuid, _>("grant_id").map_err(unavailable)?,
+                    row.try_get::<Uuid, _>("principal_id")
+                        .map_err(unavailable)?,
+                    row.try_get::<i64, _>("revision").map_err(unavailable)?,
+                    scope,
+                    expiry.map(timestamp_micros),
+                ]),
+            )?;
+            active.push((project, grant, expiry));
+        }
+        if filter.is_some_and(|id| unsupported.contains(&id)) {
+            return Err(TaskFailure::NotFound);
+        }
+        projects.retain(|id| !unsupported.contains(id));
+        authority.update(&fingerprint("projects", &json!(projects))?);
+        for (project, grant, expiry) in active {
+            if !unsupported.contains(&project) {
+                authority.update(&grant);
+                if let Some(expiry) = expiry {
+                    *deadline = (*deadline).min(expiry);
+                }
+            }
+        }
+        let page = BoundPage {
+            workspace: self.workspace,
+            limit: self.limit,
+            signer: &self.signer,
+            scope: authority.finalize().into_bytes().into(),
+        };
+        let after = self
+            .cursor
+            .as_deref()
+            .map(|raw| page.decode(raw))
+            .transpose()?;
+        match &self.target {
+            TaskCollection::Tasks {
+                status,
+                agent_id,
+                oldest,
+                ..
+            } => {
+                let agent = agent_id.map(uuid_of);
+                if let Some(agent) = agent {
+                    self.check_agent(tx, access, agent, at, deadline).await?;
+                }
+                tasks(
+                    tx,
+                    &page,
+                    after,
+                    &projects,
+                    status.as_deref(),
+                    agent,
+                    *oldest,
+                )
+                .await
+            }
+            TaskCollection::Reviews { task_id } => {
+                reviews(tx, &page, after, uuid_of(*task_id)).await
+            }
+        }
+    }
+
+    // A guessed ID must not disclose another actor's assignments. The
+    // supported relationships are self and an authorized, directly owned agent.
+    async fn check_agent(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        access: &Access,
+        agent: Uuid,
+        at: OffsetDateTime,
+        deadline: &mut OffsetDateTime,
+    ) -> Result<(), TaskFailure> {
+        if access.kind == PrincipalKind::Agent && agent == access.principal_id {
+            return Ok(());
+        }
+        if access.kind != PrincipalKind::Human || !access.allows(Action::AgentsRead) {
+            return Err(TaskFailure::NotFound);
+        }
+        let expires: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT a.lifetime_ends_at FROM aw.agents a JOIN aw.principals p
+               ON (a.workspace_id, a.agent_id) = (p.workspace_id, p.principal_id)
+             WHERE a.workspace_id = $1 AND a.agent_id = $2 AND p.owner_principal_id = $3
+               AND p.disabled_at IS NULL AND a.parent_agent_id IS NULL AND a.lifecycle = 'active'
+               AND (a.lifetime_ends_at IS NULL OR a.lifetime_ends_at > $4)",
+        )
+        .bind(self.workspace)
+        .bind(agent)
+        .bind(access.principal_id)
+        .bind(at)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?
+        .ok_or(TaskFailure::NotFound)?;
+        if let Some(expiry) = expires {
+            *deadline = (*deadline).min(expiry);
+        }
+        Ok(())
+    }
+}
+
+async fn tasks(
+    tx: &mut Transaction<'_, Postgres>,
+    page: &BoundPage<'_>,
+    after: Option<Key>,
+    projects: &[Uuid],
+    status: Option<&str>,
+    agent: Option<Uuid>,
+    oldest: bool,
+) -> Result<String, TaskFailure> {
+    let rows: Vec<(i64, OffsetDateTime, Uuid)> = sqlx::query_as(
+        "SELECT rank_key, created_at, task_id FROM (
+            SELECT CASE WHEN $5 THEN 0 ELSE -t.priority::bigint END AS rank_key,
+                   t.created_at, t.task_id
+            FROM aw.tasks t
+            WHERE t.workspace_id = $1 AND t.project_id = ANY($2) AND t.archived_at IS NULL
+              AND t.task_scope = '{}'::jsonb
+              AND ($3::text IS NULL OR t.state = $3)
+              AND ($4::uuid IS NULL OR EXISTS (
+                SELECT 1 FROM aw.task_assignments a JOIN aw.agents g
+                  ON (g.workspace_id, g.agent_id) = (a.workspace_id, a.assignee_principal_id)
+                WHERE (a.workspace_id, a.task_id) = (t.workspace_id, t.task_id)
+                  AND a.ended_at IS NULL AND a.assignee_principal_id = $4))
+         ) visible
+         WHERE $6::bigint IS NULL OR (rank_key, created_at, task_id) > ($6, $7, $8)
+         ORDER BY rank_key, created_at, task_id LIMIT $9",
+    )
+    .bind(page.workspace)
+    .bind(projects)
+    .bind(status)
+    .bind(agent)
+    .bind(oldest)
+    .bind(after.as_ref().map(|k| k.0))
+    .bind(after.as_ref().map(|k| k.1))
+    .bind(after.map(|k| k.2))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let mut items = Vec::new();
+    let mut last = None;
+    for (rank, created_at, id) in rows {
+        if items.len() == page.limit as usize {
+            return Ok(page.finish(items, last.as_ref()));
+        }
+        let record = load_task(tx, page.workspace, id, false)
+            .await?
+            .ok_or(TaskFailure::NotFound)?;
+        let mut body = task_document(tx, page.workspace, id, &record).await?;
+        // Only link live tasks in the authorized projection. Assignment and
+        // actor fields are nullable; do not expand private principal data.
+        if record.parent_task_id.is_some()
+            || body["dependency_ids"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            let links: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT task_id FROM aw.tasks
+                 WHERE workspace_id = $1 AND project_id = ANY($2) AND archived_at IS NULL
+                   AND task_scope = '{}'::jsonb AND (task_id = $3 OR task_id IN (SELECT predecessor_task_id
+                     FROM aw.task_dependencies WHERE workspace_id = $1 AND task_id = $4))
+                 ORDER BY task_id",
+            )
+            .bind(page.workspace)
+            .bind(projects)
+            .bind(record.parent_task_id)
+            .bind(id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+            let visible = |value: &Value| links.iter().any(|link| value == &link.to_string());
+            if let Some(dependencies) = body["dependency_ids"].as_array_mut() {
+                dependencies.retain(visible);
+            }
+            if !visible(&body["parent_task_id"])
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.remove("parent_task_id");
+            }
+        }
+        // tasks.read is not an authority to expand actors, owners or
+        // assignments. The optional agent filter is independently authorized.
+        body["author"] = Value::Null;
+        body["assigned_principal_id"] = json!(agent);
+        if !body["hold"].is_null() {
+            body["hold"]["placed_by"] = Value::Null;
+        }
+        last = Some(Key(rank, created_at, id));
+        items.push(body);
+    }
+    Ok(page.finish(items, None))
+}
+
+async fn reviews(
+    tx: &mut Transaction<'_, Postgres>,
+    page: &BoundPage<'_>,
+    after: Option<Key>,
+    task: Uuid,
+) -> Result<String, TaskFailure> {
+    // The task/result foreign key is workspace-qualified. Only return the review
+    // summary, never nested Git/artifact evidence under a tasks.read grant.
+    let rows = sqlx::query(
+        "SELECT r.review_id, r.result_id, r.state, r.policy_snapshot, r.requested_at,
+                r.verdict, r.resolved_at, r.review_kind,
+                t.current_result_id
+         FROM aw.reviews r JOIN aw.tasks t USING (workspace_id, task_id)
+         WHERE r.workspace_id = $1 AND r.task_id = $2 AND t.archived_at IS NULL
+              AND t.task_scope = '{}'::jsonb
+           AND ($3::uuid IS NULL OR r.review_id > $3)
+         ORDER BY r.review_id LIMIT $4",
+    )
+    .bind(page.workspace)
+    .bind(task)
+    .bind(after.map(|k| k.2))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let mut items = Vec::new();
+    let mut last = None;
+    for row in rows {
+        if items.len() == page.limit as usize {
+            return Ok(page.finish(items, last.as_ref()));
+        }
+        let id: Uuid = row.try_get("review_id").map_err(unavailable)?;
+        let result: Uuid = row.try_get("result_id").map_err(unavailable)?;
+        let current: Option<Uuid> = row.try_get("current_result_id").map_err(unavailable)?;
+        let requested_at: OffsetDateTime = row.try_get("requested_at").map_err(unavailable)?;
+        let policy: Value = row.try_get("policy_snapshot").map_err(unavailable)?;
+        let mut item = json!({
+            "review_id": id, "task_id": task, "result_id": result, "revision":"1",
+            "status": row.try_get::<String,_>("state").map_err(unavailable)?,
+            "criteria_ids": string_list_named(&policy, "criteria_ids"),
+            "created_at": format_ts(requested_at),
+            "requested_by": null,
+            "validity": if current == Some(result) { "current" } else { "obsolete" },
+        });
+        if let Some(verdict) = row
+            .try_get::<Option<String>, _>("verdict")
+            .map_err(unavailable)?
+        {
+            item["verdict"] = json!(verdict);
+            item["kind"] = json!(
+                row.try_get::<String, _>("review_kind")
+                    .map_err(unavailable)?
+            );
+            item["reviewed_at"] =
+                json!(format_ts(row.try_get("resolved_at").map_err(unavailable)?));
+        }
+        last = Some(Key(0, OffsetDateTime::UNIX_EPOCH, id));
+        items.push(item);
+    }
+    Ok(page.finish(items, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_authority_requires_supported_dimensions() {
+        assert!(action_list_only(&json!({"scopes":["tasks.read"]})));
+        assert!(!action_list_only(
+            &json!({"scopes":["tasks.read"], "project_ids":[]})
+        ));
+        assert!(!action_list_only(
+            &json!({"scopes":["tasks.read"], "task_ids":[]})
+        ));
+        assert!(!action_list_only(&json!({"scopes":["tasks.read", null]})));
+    }
+}

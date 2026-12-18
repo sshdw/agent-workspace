@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     http::HeaderMap,
     response::Response,
-    routing::post,
+    routing::{get, post},
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -22,7 +22,7 @@ pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/reviews",
-            post(request_review),
+            get(task::list_reviews).post(request_review),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/reviews/{review_id}/submit",

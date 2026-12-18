@@ -39,14 +39,26 @@ def preview(cfg):
             proc.wait()
 
 
-def inspect_spa(cfg, email, password, workspace, task):
+def inspect_spa(cfg, email, password, workspace, task, review):
     origin = cfg["origin"]
     base = "/v1/workspaces/" + workspace
     detail = base + "/tasks/" + task
     responses = {}
 
+    reads = {base + "/tasks": [], detail + "/reviews": []}
+
     def record(response):
-        responses[urlsplit(response.url).path] = response.status
+        path = urlsplit(response.url).path
+        responses[path] = response.status
+        if path in reads:
+            reads[path].append(response)
+
+    def assert_read(path, field, expected):
+        if not reads[path] or any(r.request.method != "GET" or r.status != 200 for r in reads[path]):
+            raise RuntimeError("Expected successful SPA collection GET")
+        items = reads[path][-1].json()["items"]
+        if [item[field] for item in items] != [expected]:
+            raise RuntimeError("SPA collection did not return the seeded row")
 
     with preview(cfg), sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=cfg["chromium"], headless=True)
@@ -64,18 +76,27 @@ def inspect_spa(cfg, email, password, workspace, task):
             page.locator('select[aria-label="Workspace"]').select_option(value=workspace)
             page.wait_for_load_state("networkidle")
             page.goto(origin + "/tasks", wait_until="networkidle")
-            page.goto(origin + "/tasks/" + task, wait_until="networkidle")
+            assert_read(base + "/tasks", "task_id", task)
+            link = page.get_by_role("link", name="Integration sample", exact=True)
+            if not link.is_visible() or link.get_attribute("href") != "/tasks/" + task:
+                raise RuntimeError("SPA did not render the seeded task link")
+            # Client-side navigation does not reset the previous document's load state.
+            with page.expect_response(lambda r: urlsplit(r.url).path == detail + "/context"), \
+                    page.expect_response(lambda r: urlsplit(r.url).path == detail + "/reviews"):
+                link.click()
+            page.wait_for_url(origin + "/tasks/" + task)
+            assert_read(detail + "/reviews", "review_id", review)
+            row = page.locator("li").filter(has=page.get_by_test_id("review-validity-label"))
+            row.wait_for(state="visible")
+            if row.count() != 1 or not row.is_visible() or row.inner_text().strip() != "requested Current":
+                raise RuntimeError("SPA did not render the seeded current review")
             for path in ["/v1/auth/login", "/v1/auth/session", "/v1/workspaces", detail, detail + "/context"]:
                 if responses.get(path) != 200:
                     raise RuntimeError("SPA sign-in or authorized read unavailable")
             if not page.get_by_role("heading", name="Integration sample").is_visible():
                 raise RuntimeError("SPA did not display the task title")
             print(f"Chromium {browser.version}: sign-in, workspace, task title and context GET observed")
-            for label, path in [("task list", base + "/tasks"), ("task reviews", detail + "/reviews")]:
-                status = responses.get(path)
-                if status == 405:
-                    print(f"SPA {label}: BLOCKED (GET 405); no full SPA workflow claim")
-                elif status != 200:
-                    raise RuntimeError(f"SPA {label}: unexpected response")
+            print("SPA task list: GET 200, Integration sample link rendered: PASS")
+            print("SPA task reviews: GET 200, requested Current rendered: PASS")
         finally:
             browser.close()

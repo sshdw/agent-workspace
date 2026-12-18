@@ -11,7 +11,9 @@ use std::{
 };
 
 use aw_application::task::TaskFailure;
-use aw_persistence::task::disclosure::{Disclosure, PreparedEvents};
+use aw_persistence::task::disclosure::Disclosure;
+#[cfg(any(test, all(feature = "mcp-http-test", debug_assertions)))]
+use aw_persistence::task::disclosure::PreparedEvents;
 use axum::{
     body::{Body, Bytes},
     http::{HeaderValue, header},
@@ -20,6 +22,7 @@ use axum::{
 use http_body::Frame;
 
 pub const MAX_JSON: usize = 1024 * 1024;
+#[cfg(any(test, all(feature = "mcp-http-test", debug_assertions)))]
 const MAX_EVENT: usize = 64 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -84,6 +87,17 @@ fn response(disclosure: Disclosure, chunks: Vec<Bytes>, media: &'static str) -> 
     response
 }
 
+/// A REST collection is one complete JSON document, not a JSON-RPC envelope.
+/// Bound the individual handoffs, never truncate the list or its continuation.
+pub fn page_json(disclosure: Disclosure, mut bytes: Bytes) -> Response {
+    const CHUNK: usize = 256 * 1024;
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+        frames.push(bytes.split_to(bytes.len().min(CHUNK)));
+    }
+    response(disclosure, frames, "application/json")
+}
+
 /// Accept the entire bounded JSON-RPC envelope as one frame, including both
 /// structuredContent and its text representation.
 pub fn json(disclosure: Disclosure, bytes: Bytes) -> Result<Response, TaskFailure> {
@@ -95,6 +109,7 @@ pub fn json(disclosure: Disclosure, bytes: Bytes) -> Result<Response, TaskFailur
 
 /// One bounded, pre-projected task batch. Intentionally unmounted until live
 /// replay and confidential cursor support are independently approved.
+#[cfg(any(test, all(feature = "mcp-http-test", debug_assertions)))]
 pub fn event_stream(prepared: PreparedEvents) -> Result<Response, TaskFailure> {
     let mut chunks = Vec::new();
     let mut total = 0;

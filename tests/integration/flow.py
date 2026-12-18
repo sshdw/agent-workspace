@@ -119,6 +119,71 @@ def worker(account, workspace, name, scopes):
     return client, agent, session["session_id"]
 
 
+def seed_review(owner, path):
+    task = owner.request(path)
+    return owner.request(path + "/reviews", {
+        "expected_revision": task["revision"], "result_id": task["result_id"],
+        "context_version": owner.request(path + "/context")["context_version"],
+        "criteria_ids": ["check.sample"],
+    }, status=201, operation=key())
+
+
+def check_pages(owner, reader, tasks, task, review):
+    """Check real authorization, general (not ready-only) listing and continuation."""
+    tid = task["task_id"]
+    reviews = tasks + "/" + tid + "/reviews"
+    page = reader.request(reviews)
+    check(page["next_cursor"] is None and len(page["items"]) == 1, "single review page")
+    item = page["items"][0]
+    check(item["review_id"] == review["review_id"] and item["task_id"] == tid
+          and item["result_id"] == review["result_id"] and item["criteria_ids"] == ["check.sample"]
+          and item["status"] == "requested" and item["validity"] == "current"
+          and item["requested_by"] is None, "reader review summary")
+    filtered = reader.request(tasks + "?project_id=" + task["project_id"] + "&status=review")
+    check([t["task_id"] for t in filtered["items"]] == [tid] and filtered["next_cursor"] is None,
+          "review task missing from authorized filtered list")
+    check(not reader.request(tasks + "?status=todo")["items"], "wrong task status")
+    for bad in ("?limit=0", "?limit=201", "?sort=unknown", "?limit=1&limit=2"):
+        owner.request(tasks + bad, status=400)
+    owner.request(reviews + "?limit=201", status=400)
+
+    other = owner.request(tasks, {
+        "project_id": task["project_id"], "title": "Higher priority", "description": "Check order.",
+        "priority": 1, "acceptance_criteria": ["Check page boundary"]
+    }, status=201, operation=key())
+    first = owner.request(tasks + "?limit=1")
+    check([row["task_id"] for row in first["items"]] == [other["task_id"]], "priority order")
+    check(owner.request(tasks + "?sort=oldest")["items"][0]["task_id"] == tid, "oldest order")
+    cursor = first["next_cursor"]
+    suffix = "?limit=1&page_cursor=" + cursor
+    second = owner.request(tasks + suffix)
+    check([row["task_id"] for row in second["items"]] == [tid] and second["next_cursor"] is None,
+          "task page boundary")
+    owner.request(tasks + suffix + "&sort=oldest", status=400)
+    owner.request(tasks + suffix + "x", status=400)
+    reader.request(tasks + suffix, status=400)
+    owner.request(reviews + suffix, status=400)
+    other_review = seed_review(owner, tasks + "/" + tid)
+    first = owner.request(reviews + "?limit=1")
+    second = owner.request(reviews + "?limit=1&page_cursor=" + first["next_cursor"])
+    check([row["review_id"] for row in first["items"] + second["items"]] ==
+          sorted([review["review_id"], other_review["review_id"]])
+          and second["next_cursor"] is None, "review page boundary")
+    # Legal REST pages can exceed the isolated MCP envelope size.
+    criteria = [f"{n}: " + "x" * 14000 for n in range(26)]
+    for n in range(3):
+        owner.request(tasks, {
+            "project_id": task["project_id"], "title": f"Page sample {n}",
+            "description": "Large collection read.", "priority": 2,
+            "acceptance_criteria": criteria,
+        }, status=201, operation=key())
+    large = reader.request(tasks + "?limit=200")
+    check(len(large["items"]) == 5 and large["next_cursor"] is None and
+          all(row["acceptance_criteria"] == criteria for row in large["items"][:3]),
+          "multi-frame task page lost data")
+    print("Task/review GET: project and agent scope, filters, bound and multi-frame pages: PASS")
+
+
 def run(cfg):
     password = secrets.token_hex(24)
     owner, member = Client(cfg), Client(cfg)
@@ -151,10 +216,18 @@ def run(cfg):
     path = base + "/tasks/" + tid
     cli_task = ["--task", tid]
     reader.request(path, status=404)  # The restricted project is initially hidden.
+    tasks = base + "/tasks"
+    check(reader.request(tasks) == {"items": [], "next_cursor": None}, "hidden task in collection")
+    reader.request(tasks + "?project_id=" + project["project_id"], status=404)
+    reader.request(path + "/reviews", status=404)
     granted = owner.request(base + f"/projects/{project['project_id']}/grants", {
         "principal_id": peer["identity"]["principal_id"], "authority": {"scopes": ["tasks.read"]}
     }, status=201)
     check(granted["authority"]["scopes"] == ["tasks.read"], "peer grant")
+    reader.request(tasks + "?agent_id=" + actor, status=404)
+    owner.request(tasks + "?agent_id=" + observer, status=404)
+    check(not owner.request(tasks + "?agent_id=" + actor)["items"], "owned agent assignment filter")
+    check(not reader.request(tasks + "?agent_id=" + observer)["items"], "self assignment filter")
     before = reader.request(path)
     check(before == reader.cli("tasks", "get", *cli_task) and before["status"] == "todo", "initial task")
     denied = reader.request(path + "/claim", {
@@ -240,13 +313,20 @@ def run(cfg):
                    status=404, accept="application/json, text/event-stream")
     owner.request(base + "/inbox", status=404)
     print("Default HTTP MCP and inbox unavailable (404); no fixture treated as parity")
+    review = seed_review(owner, path)
+    ambiguous = Client(cfg)
+    ambiguous.headers.update(Cookie=owner.headers["Cookie"], Authorization=reader.headers["Authorization"])
+    for target in (tasks, path + "/reviews"):
+        denied = ambiguous.request(target, status=401)
+        check(denied["error"]["code"] == "invalid_credential", "ambiguous collection credentials")
     if cfg["spa"]:
         # Isolated Python does not add this script directory to sys.path.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from spa import inspect_spa
-        inspect_spa(cfg, OWNER, password, workspace, tid)
+        inspect_spa(cfg, OWNER, password, workspace, tid, review["review_id"])
     else:
         print("SPA: NOT_RUN (optional --spa)")
+    check_pages(owner, reader, tasks, task, review)
     print("E2E-01/21/23: NOT_RUN by this single-host diagnostic")
 
 
