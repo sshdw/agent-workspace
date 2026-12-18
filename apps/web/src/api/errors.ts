@@ -39,3 +39,8 @@ export async function readHubError(response: Response): Promise<HubRequestError>
   }
   return new HubRequestError(response.status, body, `HTTP ${response.status}`);
 }
+
+// Apply only to reads scoped to the current task, not general network errors.
+export function isTaskUnavailable(error: unknown): error is HubRequestError {
+  return error instanceof HubRequestError && (error.status === 403 || error.status === 404);
+}

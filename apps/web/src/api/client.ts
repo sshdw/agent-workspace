@@ -22,6 +22,7 @@ type HubInit = {
   body?: unknown;
   headers?: Record<string, string>;
   idempotencyKey?: string;
+  signal?: AbortSignal;
 };
 
 const store = {
@@ -74,6 +75,7 @@ export async function hubGet<Path extends GetPath>(
 ): Promise</* openapi path body */ any> {
   const { data, error, response } = await hubClient.GET(path, {
     params: init?.params,
+    signal: init?.signal,
     headers: { ...contractHeaders(), ...(init?.headers ?? {}) },
   } as never);
   if (!response.ok) {

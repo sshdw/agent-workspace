@@ -68,7 +68,7 @@ textarea {
 }
 .aw-shell {
   display: grid;
-  grid-template-columns: var(--aw-nav-width) 1fr;
+  grid-template-columns: var(--aw-nav-width) minmax(0, 1fr);
   min-height: 100vh;
 }
 .aw-nav {
@@ -148,4 +148,34 @@ textarea {
 .aw-mono {
   font-family: var(--aw-mono);
   font-size: 14px;
+}
+.aw-task-detail {
+  overflow-wrap: anywhere;
+}
+.aw-task-detail pre {
+  white-space: pre-wrap;
+}
+@media (max-width: 640px) {
+  .aw-shell {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+  .aw-nav {
+    border-right: 0;
+    border-bottom: 1px solid var(--aw-rule);
+    overflow-wrap: anywhere;
+  }
+  .aw-nav label {
+    display: block;
+  }
+  .aw-nav select {
+    max-width: 100%;
+  }
+  .aw-nav ul {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .aw-main {
+    padding: 16px;
+  }
 }
