@@ -9,6 +9,7 @@ type Props = {
   emptyMessage: string;
   children: ReactNode;
   onRetry?: () => void;
+  retryButtonClassName?: string;
 };
 
 export function QueryState({
@@ -19,6 +20,7 @@ export function QueryState({
   emptyMessage,
   children,
   onRetry,
+  retryButtonClassName,
 }: Props) {
   return (
     <section aria-labelledby="page-heading">
@@ -38,7 +40,7 @@ export function QueryState({
             <p className="aw-mono">Request ID: {error.requestId}</p>
           ) : null}
           {onRetry ? (
-            <button type="button" onClick={onRetry}>
+            <button type="button" className={retryButtonClassName} onClick={onRetry}>
               Retry
             </button>
           ) : null}

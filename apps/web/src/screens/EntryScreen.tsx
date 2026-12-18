@@ -6,6 +6,7 @@ import { HubRequestError } from "../api/errors.ts";
 import { QueryState } from "../components/QueryState.tsx";
 import { PermissionDeniedMessage } from "../components/StatusLabels.tsx";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
+import "./entry.css";
 
 export function AccountScreen() {
   const { identity, identityLoading, identityError, refreshIdentity } = useWorkspace();
@@ -81,7 +82,7 @@ export function SignInScreen() {
         <p role="alert">{signIn.error instanceof Error ? signIn.error.message : "Sign-in failed"}</p>
       ) : null}
       <form
-        className="aw-surface"
+        className="aw-surface aw-sign-in-form"
         onSubmit={(e) => {
           e.preventDefault();
           signIn.mutate();

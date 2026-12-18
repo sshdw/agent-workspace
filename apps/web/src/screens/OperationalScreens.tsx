@@ -5,6 +5,7 @@ import { QueryState } from "../components/QueryState.tsx";
 import { GitProvenanceLabel, ReviewValidityLabel, UsageAvailabilityLabel } from "../components/StatusLabels.tsx";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
 import { usePermissions } from "../hooks/usePermissions.ts";
+import "./operational.css";
 
 function wsEnabled(workspaceId: string | null) {
   return Boolean(workspaceId);
@@ -78,6 +79,7 @@ export function ReviewsGitScreen() {
       error={workspaceId ? (git.error ?? externals.error) : new Error("Select a workspace.")}
       isEmpty={Boolean(git.data && (git.data.items?.length ?? 0) === 0)}
       emptyMessage="No Git links in scope. Task reviews load on task detail."
+      retryButtonClassName="aw-reviews-retry"
       onRetry={() => {
         void git.refetch();
         void externals.refetch();
@@ -276,38 +278,48 @@ export function UsageScreen() {
       <div className="aw-banner aw-banner--caution" role="status">
         {OQ007_BANNER}
       </div>
-      <table className="aw-table">
-        <thead>
-          <tr>
-            <th>Pool</th>
-            <th>Metric</th>
-            <th>Availability</th>
-            <th>Freshness</th>
-          </tr>
-        </thead>
-        <tbody>
-          {(pools.data?.items ?? []).map((pool: any) => (
-            <tr key={pool.pool_id}>
-              <td>{pool.name}</td>
-              <td>
-                {pool.metric} ({pool.unit})
-              </td>
-              <td>
-                <UsageAvailabilityLabel availability={pool.availability} />
-              </td>
-              <td>{pool.freshness}</td>
+      <div className="aw-usage">
+        <table className="aw-table aw-usage-table" role="table" aria-label="Quota pools">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">Pool</th>
+              <th role="columnheader" scope="col">Metric</th>
+              <th role="columnheader" scope="col">Availability</th>
+              <th role="columnheader" scope="col">Freshness</th>
             </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {(pools.data?.items ?? []).map((pool: any) => (
+              <tr key={pool.pool_id} role="row">
+                <td role="cell">
+                  <span className="aw-usage-field" aria-hidden="true">Pool</span>
+                  <span>{pool.name}</span>
+                </td>
+                <td role="cell">
+                  <span className="aw-usage-field" aria-hidden="true">Metric</span>
+                  <span>{pool.metric} ({pool.unit})</span>
+                </td>
+                <td role="cell">
+                  <span className="aw-usage-field" aria-hidden="true">Availability</span>
+                  <UsageAvailabilityLabel availability={pool.availability} />
+                </td>
+                <td role="cell">
+                  <span className="aw-usage-field" aria-hidden="true">Freshness</span>
+                  <span>{pool.freshness}</span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <h2>Alerts</h2>
+        <ul>
+          {(alerts.data?.items ?? []).map((alert: any) => (
+            <li key={alert.alert_id}>
+              {alert.pool_id} — <UsageAvailabilityLabel availability={alert.availability} />
+            </li>
           ))}
-        </tbody>
-      </table>
-      <h2>Alerts</h2>
-      <ul>
-        {(alerts.data?.items ?? []).map((alert: any) => (
-          <li key={alert.alert_id}>
-            {alert.pool_id} — <UsageAvailabilityLabel availability={alert.availability} />
-          </li>
-        ))}
-      </ul>
+        </ul>
+      </div>
     </QueryState>
   );
 }
