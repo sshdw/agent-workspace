@@ -23,6 +23,7 @@ type HubInit = {
   headers?: Record<string, string>;
   idempotencyKey?: string;
   signal?: AbortSignal;
+  cache?: RequestCache;
 };
 
 const store = {
@@ -76,6 +77,7 @@ export async function hubGet<Path extends GetPath>(
   const { data, error, response } = await hubClient.GET(path, {
     params: init?.params,
     signal: init?.signal,
+    cache: init?.cache,
     headers: { ...contractHeaders(), ...(init?.headers ?? {}) },
   } as never);
   if (!response.ok) {

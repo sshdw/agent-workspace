@@ -4,6 +4,7 @@ import { HubRequestError, isTaskUnavailable, readHubError } from "../api/errors.
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
 
 export type EventStreamState = {
+  unavailable: boolean;
   live: boolean;
   delivery: string | null;
   syncing: boolean;
@@ -26,19 +27,20 @@ export const LIVE_UNSUPPORTED =
 
 export function idleEventStreamState(): EventStreamState {
   return {
-    live: false, delivery: null, syncing: false, lastSyncedAt: null, error: null,
+    unavailable: false, live: false, delivery: null, syncing: false, lastSyncedAt: null, error: null,
     resumeCursor: null, eventCount: 0, unsupportedMessage: LIVE_UNSUPPORTED,
   };
 }
 
 /** The Hub serves bounded JSON polls scoped to the current task. */
-export function useEventStream(taskId: string, onUnavailable: () => void) {
+export function useEventStream(taskId: string | null, onProjectionDenied: (status: number) => void) {
   const { workspaceId } = useWorkspace();
   const [state, setState] = useState<EventStreamState>(idleEventStreamState);
 
   useEffect(() => {
     if (!workspaceId || !taskId) return;
     const workspace = workspaceId;
+    const task = taskId;
     const controller = new AbortController();
     const { signal } = controller;
     let cursor: string | null = null;
@@ -59,7 +61,7 @@ export function useEventStream(taskId: string, onUnavailable: () => void) {
               params: {
                 path: { workspace_id: workspace },
                 query: {
-                  projection: "task", task_id: taskId, limit: 100,
+                  projection: "task", task_id: task, limit: 100,
                   ...(pageCursor ? { page_cursor: pageCursor } : {}),
                 },
               },
@@ -83,7 +85,7 @@ export function useEventStream(taskId: string, onUnavailable: () => void) {
         const polled = await hubClient.GET("/v1/workspaces/{workspace_id}/events", {
           params: {
             path: { workspace_id: workspace },
-            query: { projection: "task", task_id: taskId, cursor },
+            query: { projection: "task", task_id: task, cursor },
           },
           headers: contractHeaders(),
           signal,
@@ -93,6 +95,7 @@ export function useEventStream(taskId: string, onUnavailable: () => void) {
         const body = polled.data as PollPayload;
         cursor = body.resume_cursor ?? cursor;
         setState({
+          unavailable: false,
           live: body.live === true,
           delivery: body.delivery ?? "bounded_poll",
           syncing: false,
@@ -107,7 +110,12 @@ export function useEventStream(taskId: string, onUnavailable: () => void) {
         if (isTaskUnavailable(error)) {
           denied = true;
           cursor = null;
-          onUnavailable();
+          clearInterval(timer);
+          window.removeEventListener("online", reconnect);
+          // Event authority is independent of task authority. Stop this projection;
+          // discard its cursor and let the canonical task read decide visibility.
+          setState({ ...idleEventStreamState(), unavailable: true });
+          onProjectionDenied(error.status);
           return;
         }
         setState((s) => ({
@@ -128,15 +136,15 @@ export function useEventStream(taskId: string, onUnavailable: () => void) {
       else void poll();
     }
 
-    void poll();
     const timer = setInterval(() => void poll(), 30_000);
     window.addEventListener("online", reconnect);
+    void poll();
     return () => {
       controller.abort();
       clearInterval(timer);
       window.removeEventListener("online", reconnect);
     };
-  }, [workspaceId, taskId, onUnavailable]);
+  }, [workspaceId, taskId, onProjectionDenied]);
 
   return state;
 }
