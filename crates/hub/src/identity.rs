@@ -67,7 +67,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects",
-            post(create_project),
+            get(crate::task::list_projects).post(create_project),
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}/grants",

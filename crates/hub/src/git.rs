@@ -36,7 +36,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/git/operations",
-            post(record_intent),
+            get(task::list_external_operations).post(record_intent),
         )
         .route(
             "/v1/workspaces/{workspace_id}/git/operations/{external_operation_id}",

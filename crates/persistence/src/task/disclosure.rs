@@ -11,9 +11,9 @@ use sha2::Digest;
 
 use super::{
     Access, Action, CredentialDigest, EventPoll, OffsetDateTime, OperationKind, PgPool, Postgres,
-    Proof, ProofClass, TaskAdapter, TaskConflict, TaskFailure, Transaction, Uuid, Value,
-    decision_time, encode_cursor, load_access, lock_clock, proof_digest, read_scopes, scan_events,
-    unavailable, uuid_of,
+    PrincipalKind, Proof, ProofClass, TaskAdapter, TaskConflict, TaskFailure, Transaction, Uuid,
+    Value, decision_time, encode_cursor, load_access, lock_clock, proof_digest, read_scopes,
+    scan_events, unavailable, uuid_of,
 };
 
 // Start the monotonic allowance before BEGIN; install the longer server-side
@@ -839,7 +839,64 @@ pub(super) async fn gate_project_actions(
     at: OffsetDateTime,
     deadline: &mut OffsetDateTime,
 ) -> Result<(), TaskFailure> {
-    let allowed: Option<String> = sqlx::query_scalar(
+    if !restricted_project(tx, actor, workspace, project, actions).await? {
+        return Ok(());
+    }
+    let subject = actor.owner_principal_id.unwrap_or(actor.principal_id);
+    require_direct_project_grants(
+        tx,
+        ProjectAddress { workspace, project },
+        &[subject],
+        actions,
+        at,
+        deadline,
+        false,
+    )
+    .await
+}
+
+/// Restricted collection disclosure requires the current agent grant and its
+/// owner's current grant, in addition to the exact live token and owner role.
+/// Do not interpret delegated or structured grants without a policy evaluator.
+pub(super) async fn gate_collection_project_actions(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    workspace: Uuid,
+    project: Uuid,
+    actions: &[Action],
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    if !restricted_project(tx, actor, workspace, project, actions).await? {
+        return Ok(());
+    }
+    let mut subjects = [actor.principal_id; 2];
+    let count = if actor.kind == PrincipalKind::Agent {
+        subjects[1] = actor.owner_principal_id.ok_or(TaskFailure::NotFound)?;
+        2
+    } else {
+        1
+    };
+    require_direct_project_grants(
+        tx,
+        ProjectAddress { workspace, project },
+        &subjects[..count],
+        actions,
+        at,
+        deadline,
+        true,
+    )
+    .await
+}
+
+async fn restricted_project(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    workspace: Uuid,
+    project: Uuid,
+    actions: &[Action],
+) -> Result<bool, TaskFailure> {
+    let visibility: Option<String> = sqlx::query_scalar(
         "SELECT visibility FROM aw.projects
          WHERE workspace_id = $1 AND project_id = $2 AND archived_at IS NULL",
     )
@@ -851,37 +908,68 @@ pub(super) async fn gate_project_actions(
     if actions.iter().any(|action| !actor.allows(*action)) {
         return Err(TaskFailure::PermissionDenied);
     }
-    match allowed.as_deref() {
-        Some("workspace") => return Ok(()),
-        Some("restricted") => (),
-        _ => return Err(TaskFailure::NotFound),
+    match visibility.as_deref() {
+        Some("workspace") => Ok(false),
+        Some("restricted") => Ok(true),
+        _ => Err(TaskFailure::NotFound),
     }
+}
 
-    let principal = actor.owner_principal_id.unwrap_or(actor.principal_id);
-    let grants: Vec<(Value, Option<OffsetDateTime>)> = sqlx::query_as(
-        "SELECT permission_scope, expires_at FROM aw.project_grants
-         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3
+// Structured dimensions other than action names need their own evaluator.
+pub(super) fn action_list_only(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.len() == 1
+            && map
+                .get("scopes")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().all(Value::is_string))
+    })
+}
+
+struct ProjectAddress {
+    workspace: Uuid,
+    project: Uuid,
+}
+
+async fn require_direct_project_grants(
+    tx: &mut Transaction<'_, Postgres>,
+    address: ProjectAddress,
+    subjects: &[Uuid],
+    actions: &[Action],
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+    strict: bool,
+) -> Result<(), TaskFailure> {
+    let grants: Vec<(Uuid, Value, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT principal_id, permission_scope, expires_at FROM aw.project_grants
+         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = ANY($3)
            AND parent_grant_id IS NULL AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > $4)",
     )
-    .bind(workspace)
-    .bind(project)
-    .bind(principal)
+    .bind(address.workspace)
+    .bind(address.project)
+    .bind(subjects)
     .bind(at)
     .fetch_all(&mut **tx)
     .await
     .map_err(unavailable)?;
-    for &action in actions {
-        // Cover this action by a proved direct grant with the longest
-        // remaining term. NULL expires_at means it is valid indefinitely.
-        let expiry = grants
-            .iter()
-            .filter(|(scope, _)| access::grant_covers(&read_scopes(scope), action))
-            .map(|(_, expires)| *expires)
-            .max_by_key(|expires| (expires.is_none(), *expires))
-            .ok_or(TaskFailure::NotFound)?;
-        if let Some(expires) = expiry {
-            *deadline = (*deadline).min(expires);
+    for subject in subjects {
+        for &action in actions {
+            // Each subject needs a direct grant for each action. NULL means
+            // indefinite; intersect the tightest bound for the full decision.
+            let expiry = grants
+                .iter()
+                .filter(|(principal, scope, _)| {
+                    principal == subject
+                        && (!strict || action_list_only(scope))
+                        && access::grant_covers(&read_scopes(scope), action)
+                })
+                .map(|(_, _, expires)| *expires)
+                .max_by_key(|expires| (expires.is_none(), *expires))
+                .ok_or(TaskFailure::NotFound)?;
+            if let Some(expires) = expiry {
+                *deadline = (*deadline).min(expires);
+            }
         }
     }
     Ok(())

@@ -1,0 +1,324 @@
+{
+  "before": {
+    "sha": "f22520edd54db825115967e4f8e7ec01d3467ec1",
+    "hub_sha256": "9369794e413c38661cc581056371957b994dddb02308933424636a819cbd6187",
+    "spa_js_sha256": {
+      "index-Bgj74LbB.js": "bad0a1c42ae163887ba92fa78ce524500d9f07770264c640954313bc521d7727"
+    },
+    "screens": [
+      {
+        "actor": "coordinator",
+        "screen": "Projects",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/projects",
+            "status": 405,
+            "allow": "POST",
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      },
+      {
+        "actor": "coordinator",
+        "screen": "Git",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/operations",
+            "status": 405,
+            "allow": "POST",
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/links",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      },
+      {
+        "actor": "coordinator",
+        "screen": "Timeline",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/timeline?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/audit?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      },
+      {
+        "actor": "coordinator",
+        "screen": "Inbox",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/messages",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/inbox",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Projects",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/projects",
+            "status": 405,
+            "allow": "POST",
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Git",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/operations",
+            "status": 405,
+            "allow": "POST",
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/links",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Timeline",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/timeline?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/audit?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Inbox",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/inbox",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/messages",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      }
+    ]
+  },
+  "after": {
+    "sha": "75ab722904c81de6eda777fba9cec7b70707cc83",
+    "hub_sha256": "3f1728968a80b680e05a929bf8f0374d48a25d06ffd20be634469cbca54a97db",
+    "spa_js_sha256": {
+      "index-f6L4vVww.js": "e3745b0859dd3907c2bd3d05bfe5f0a789d0cbbea6067de95f77fa9ef8f35f67"
+    },
+    "screens": [
+      {
+        "actor": "coordinator",
+        "screen": "Projects",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/projects",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      },
+      {
+        "actor": "coordinator",
+        "screen": "Git",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/links",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/operations",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      },
+      {
+        "actor": "coordinator",
+        "screen": "Timeline",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/timeline?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/audit?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      },
+      {
+        "actor": "coordinator",
+        "screen": "Inbox",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/inbox",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Projects",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/projects",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Git",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/links",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/git/operations",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Timeline",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/timeline?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          },
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/audit?limit=50",
+            "status": 404,
+            "allow": null,
+            "error_code": null,
+            "empty_body": true
+          }
+        ]
+      },
+      {
+        "actor": "observer",
+        "screen": "Inbox",
+        "http": [
+          {
+            "method": "GET",
+            "path": "/v1/workspaces/{workspace}/inbox",
+            "status": 200,
+            "allow": null,
+            "error_code": null,
+            "empty_body": false
+          }
+        ]
+      }
+    ]
+  }
+}

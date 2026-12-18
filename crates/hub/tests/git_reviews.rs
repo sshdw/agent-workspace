@@ -12,7 +12,7 @@ use std::{
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -21,15 +21,25 @@ const RUNTIME_DSN: &str = "AW_HUB_DATABASE_URL";
 const MIGRATION_DSN: &str = "AW_HUB_MIGRATION_DATABASE_URL";
 const LISTEN_ADDR: &str = "AW_HUB_LISTEN_ADDR";
 const ORIGIN: &str = "https://hub.example.test";
-const PASSWORD: &str = "fixture passphrase exact";
-const BOOTSTRAP_SECRET: &str = "bootstrap-secret-fixture-value-ok";
-const CSRF_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const INCARNATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
-fn bootstrap_digest() -> String {
+fn random_key() -> [u8; 32] {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).expect("OS randomness for disposable fixture");
+    bytes
+}
+
+fn random_secret() -> String {
+    random_key()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn bootstrap_digest(secret: &str) -> String {
     let mut sha = Sha256::new();
     sha.update(b"aw/bootstrap/v1\0");
-    sha.update(BOOTSTRAP_SECRET.as_bytes());
+    sha.update(secret.as_bytes());
     sha.finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -70,14 +80,17 @@ struct Hub {
 }
 
 impl Hub {
-    async fn launch(database: &str) -> Self {
+    async fn launch(database: &str, setup_secret: &str) -> Self {
         let mut child = RunningChild(Some(
             command(&["serve"])
                 .env(RUNTIME_DSN, database)
                 .env(LISTEN_ADDR, "127.0.0.1:0")
-                .env("AW_HUB_BOOTSTRAP_SECRET_DIGEST", bootstrap_digest())
+                .env(
+                    "AW_HUB_BOOTSTRAP_SECRET_DIGEST",
+                    bootstrap_digest(setup_secret),
+                )
                 .env("AW_HUB_TRUSTED_ORIGIN", ORIGIN)
-                .env("AW_HUB_CSRF_HMAC_KEY", CSRF_KEY)
+                .env("AW_HUB_CSRF_HMAC_KEY", random_secret())
                 .env("AW_HUB_DEPLOYMENT_INCARNATION", INCARNATION)
                 .spawn()
                 .expect("start the product Hub binary"),
@@ -196,6 +209,8 @@ async fn git_reviews_product_path() {
     let url = reqwest::Url::parse(&fixture).unwrap();
     assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
     assert_eq!(url.path(), "/aw_foundation_test");
+    assert_eq!(url.username(), "aw_foundation_admin");
+    assert_eq!(url.query(), Some("sslmode=disable"));
     let mut maintenance_url = url.clone();
     maintenance_url.set_path("/postgres");
     let maintenance = PgPoolOptions::new()
@@ -220,47 +235,69 @@ async fn git_reviews_product_path() {
         .connect(fixture.as_str())
         .await
         .unwrap();
-    sqlx::raw_sql(
-        "DO $$ BEGIN
-            CREATE ROLE aw_foundation_migration LOGIN PASSWORD 'foundation-migration-fixture';
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            CREATE ROLE aw_foundation_runtime LOGIN PASSWORD 'foundation-runtime-fixture';
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_migration;
-        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;",
+    // Unique, expiring logins avoid changing the shared CI roles used by other
+    // harnesses. Passwords are bound as data, not interpolated into SQL text.
+    let migration_role = format!("aw_fixture_migrate_{}", Uuid::new_v4().simple());
+    let runtime_role = format!("aw_fixture_runtime_{}", Uuid::new_v4().simple());
+    let migration_password = random_secret();
+    let runtime_password = random_secret();
+    let mut setup = admin.begin().await.expect("begin disposable role setup");
+    let prepared = sqlx::query(
+        "SELECT length(set_config('aw.fixture_migration_password', $1, true)),
+                length(set_config('aw.fixture_runtime_password', $2, true))",
     )
-    .execute(&admin)
-    .await
-    .unwrap();
+    .bind(&migration_password)
+    .bind(&runtime_password)
+    .execute(&mut *setup)
+    .await;
+    assert!(prepared.is_ok(), "configure disposable role credentials");
+    // Only UUID-derived SQL identifiers are interpolated; the database quotes
+    // the secret settings when issuing CREATE ROLE.
+    let roles = format!(
+        "DO $fixture$ BEGIN
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{migration_role}', current_setting('aw.fixture_migration_password'),
+                clock_timestamp() + interval '30 minutes');
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{runtime_role}', current_setting('aw.fixture_runtime_password'),
+                clock_timestamp() + interval '30 minutes');
+        END $fixture$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO {migration_role};
+        GRANT CREATE ON SCHEMA public TO {migration_role};",
+    );
+    let created = sqlx::raw_sql(AssertSqlSafe(roles))
+        .execute(&mut *setup)
+        .await;
+    assert!(created.is_ok(), "create expiring disposable roles");
+    setup.commit().await.expect("commit disposable role setup");
+
     let mut migration_url = url.clone();
+    migration_url.set_username(&migration_role).unwrap();
     migration_url
-        .set_username("aw_foundation_migration")
-        .unwrap();
-    migration_url
-        .set_password(Some("foundation-migration-fixture"))
+        .set_password(Some(&migration_password))
         .unwrap();
     let mut runtime_url = url.clone();
-    runtime_url.set_username("aw_foundation_runtime").unwrap();
-    runtime_url
-        .set_password(Some("foundation-runtime-fixture"))
-        .unwrap();
+    runtime_url.set_username(&runtime_role).unwrap();
+    runtime_url.set_password(Some(&runtime_password)).unwrap();
     migrate(migration_url.as_str());
-    sqlx::raw_sql(
-        "GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
-         GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
+    let privileges = format!(
+        "GRANT USAGE ON SCHEMA aw TO {runtime_role};
+         GRANT SELECT ON public._sqlx_migrations TO {runtime_role};
          GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter, aw.nonnegative_amount
-            TO aw_foundation_runtime;
-         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;",
-    )
-    .execute(&admin)
-    .await
-    .unwrap();
+            TO {runtime_role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO {runtime_role};",
+    );
+    sqlx::raw_sql(AssertSqlSafe(privileges))
+        .execute(&admin)
+        .await
+        .expect("grant disposable runtime access");
 
-    let hub = Hub::launch(runtime_url.as_str()).await;
+    let setup_secret = random_secret();
+    let owner_password = random_secret();
+    let hub = Hub::launch(runtime_url.as_str(), &setup_secret).await;
     let created = hub.client.post(format!("{}/v1/auth/bootstrap", hub.base))
         .header("X-AW-Version", "1.0").header("Content-Type", "application/json").header("Origin", ORIGIN)
-        .json(&json!({"setup_secret": BOOTSTRAP_SECRET, "email": "owner@example.test", "password": PASSWORD, "display_name": "Owner", "workspace_name": "Git"}))
+        .json(&json!({"setup_secret": setup_secret, "email": "owner@example.test", "password": owner_password, "display_name": "Owner", "workspace_name": "Git"}))
         .send().await.unwrap();
     let cookie = created.headers()["set-cookie"]
         .to_str()
@@ -389,7 +426,7 @@ async fn git_reviews_product_path() {
         csrf: &str,
         workspace: &str,
         name: &str,
-    ) -> (String, String) {
+    ) -> (String, String, String) {
         let created = hub
             .client
             .post(format!("{}/v1/workspaces/{workspace}/agents", hub.base))
@@ -423,10 +460,10 @@ async fn git_reviews_product_path() {
             .as_str()
             .unwrap()
             .to_owned();
-        (token, session)
+        (token, session, agent_id)
     }
-    let (token_a, session_a) = agent(&hub, &cookie, &csrf, &workspace, "A").await;
-    let (token_b, session_b) = agent(&hub, &cookie, &csrf, &workspace, "B").await;
+    let (token_a, session_a, agent_a) = agent(&hub, &cookie, &csrf, &workspace, "A").await;
+    let (token_b, session_b, _) = agent(&hub, &cookie, &csrf, &workspace, "B").await;
 
     async fn make_task(
         hub: &Hub,
@@ -503,7 +540,7 @@ async fn git_reviews_product_path() {
         }
     };
     let first = json_at(
-        claim(same, token_a.clone(), session_a.clone(), trees[0]).await,
+        claim(same.clone(), token_a.clone(), session_a.clone(), trees[0]).await,
         StatusCode::OK,
     )
     .await;
@@ -620,6 +657,307 @@ async fn git_reviews_product_path() {
         StatusCode::OK,
     ).await;
     assert_eq!(failed["state"], "failed");
+    // List the persisted ledger through the real HTTP read fence. Optional
+    // evidence IDs are not summaries: the operation grant does not disclose them.
+    let base_ops = format!("/v1/workspaces/{workspace}/git/operations");
+    let get = |path: &str| {
+        hub.client
+            .get(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &cookie)
+            .send()
+    };
+    let page = json_at(get(&base_ops).await.unwrap(), StatusCode::OK).await;
+    let operations = page["items"].as_array().unwrap();
+    assert_eq!(operations.len(), 3);
+    for (id, state) in [
+        (lost_id.as_str(), "unknown"),
+        (confirmed_id, "confirmed"),
+        (failed_id, "failed"),
+    ] {
+        let op = operations
+            .iter()
+            .find(|v| v["external_operation_id"] == id)
+            .unwrap();
+        assert_eq!(op["state"], state);
+        assert_eq!(op["repository_id"], repository_id.to_string());
+        assert!(op.get("evidence").is_none());
+    }
+    let filtered = format!("{base_ops}?project_id={project_id}&limit=1");
+    let first = json_at(get(&filtered).await.unwrap(), StatusCode::OK).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let next = json_at(
+        get(&format!("{filtered}&page_cursor={cursor}"))
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(first["items"][0], operations[0]);
+    assert_eq!(next["items"][0], operations[1]);
+    assert_eq!(
+        json_at(
+            get(&format!("{base_ops}?limit=1&page_cursor={cursor}"))
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST
+        )
+        .await["error"]["code"],
+        "cursor_invalid"
+    );
+
+    let bound = human(
+        base_ops.clone(),
+        json!({"action":"create_branch","repository_id":repository_id,
+        "task_id":same,"reason":"task-bound intent","target_ref":"refs/heads/bound"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let task_ops = format!("{base_ops}?task_id={same}&project_id={project_id}");
+    let task_page = json_at(get(&task_ops).await.unwrap(), StatusCode::OK).await;
+    assert_eq!(task_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        task_page["items"][0]["external_operation_id"],
+        bound["external_operation_id"]
+    );
+    assert_eq!(
+        json_at(
+            get(&format!("{base_ops}?task_id={}", Uuid::new_v4()))
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND
+        )
+        .await["error"]["code"],
+        "not_found"
+    );
+    // An unsupported task-specific policy is not a disclosed task. Exercise
+    // both the explicit filter and the ordinary unfiltered collection.
+    sqlx::query("UPDATE aw.tasks SET task_scope=$2 WHERE workspace_id=$1 AND task_id=$3")
+        .bind(Uuid::parse_str(&workspace).unwrap())
+        .bind(json!({"unimplemented_scope":true}))
+        .bind(Uuid::parse_str(&same).unwrap())
+        .execute(&admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(get(&task_ops).await.unwrap(), StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(
+        json_at(get(&base_ops).await.unwrap(), StatusCode::OK).await["items"],
+        page["items"]
+    );
+    sqlx::query("UPDATE aw.tasks SET task_scope='{}'::jsonb WHERE workspace_id=$1 AND task_id=$2")
+        .bind(Uuid::parse_str(&workspace).unwrap())
+        .bind(Uuid::parse_str(&same).unwrap())
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let restricted = human(
+        format!("/v1/workspaces/{workspace}/projects"),
+        json!({"name":"Restricted Git","visibility":"restricted","review_policy":{}}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let hidden_project = Uuid::parse_str(restricted["project_id"].as_str().unwrap()).unwrap();
+    let hidden_repo = Uuid::new_v4();
+    let ws = Uuid::parse_str(&workspace).unwrap();
+    sqlx::query("INSERT INTO aw.repositories(workspace_id,repository_id,name,revision) VALUES($1,$2,'Restricted ledger fixture',1)")
+        .bind(ws).bind(hidden_repo).execute(&admin).await.unwrap();
+    sqlx::query("INSERT INTO aw.project_repositories(workspace_id,project_id,repository_id) VALUES($1,$2,$3)")
+        .bind(ws).bind(hidden_project).bind(hidden_repo).execute(&admin).await.unwrap();
+    let hidden_op = human(
+        base_ops.clone(),
+        json!({"action":"create_branch","repository_id":hidden_repo,
+        "reason":"restricted intent","target_ref":"refs/heads/limited"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let restricted_path = format!("{base_ops}?project_id={hidden_project}");
+    assert_eq!(
+        json_at(get(&restricted_path).await.unwrap(), StatusCode::OK).await["items"][0]["external_operation_id"],
+        hidden_op["external_operation_id"]
+    );
+    let owned_page = json_at(get(&restricted_path).await.unwrap(), StatusCode::OK).await;
+    assert_eq!(
+        owned_page["items"][0]["actor"]["principal_id"],
+        bootstrap["identity"]["principal_id"]
+    );
+    assert!(owned_page["items"][0]["actor"].get("owner_id").is_none());
+    let read_token = human(
+        format!("/v1/workspaces/{workspace}/credentials"),
+        json!({"principal_id":agent_a,"authority":{"scopes":["git.read"]},"expires_at":expiry()}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let read_auth = format!("Bearer {}", read_token["token"].as_str().unwrap());
+    let read_as_agent = |path: &str| {
+        hub.client
+            .get(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", &read_auth)
+            .send()
+    };
+    let until_project_grant = json_at(
+        read_as_agent(&restricted_path).await.unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(until_project_grant["error"]["code"], "not_found");
+    let grant_path = format!("/v1/workspaces/{workspace}/projects/{hidden_project}/grants");
+    let grant_to_agent = || {
+        human(
+            grant_path.clone(),
+            json!({"principal_id":agent_a,"authority":{"scopes":["git.read"]}}),
+            StatusCode::CREATED,
+        )
+    };
+    let agent_grant = grant_to_agent().await;
+    let masked = json_at(
+        read_as_agent(&restricted_path).await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let listed = masked["items"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0]["external_operation_id"],
+        hidden_op["external_operation_id"]
+    );
+    assert!(listed[0]["actor"].is_null());
+    assert!(
+        !masked
+            .to_string()
+            .contains(bootstrap["identity"]["principal_id"].as_str().unwrap())
+    );
+    let unfiltered = json_at(read_as_agent(&base_ops).await.unwrap(), StatusCode::OK).await;
+    assert!(
+        unfiltered["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["actor"].is_null())
+    );
+    assert!(
+        !unfiltered
+            .to_string()
+            .contains(bound["external_operation_id"].as_str().unwrap())
+    );
+    assert_eq!(
+        json_at(
+            read_as_agent(&task_ops).await.unwrap(),
+            StatusCode::NOT_FOUND
+        )
+        .await["error"]["code"],
+        "not_found"
+    );
+    human(
+        format!(
+            "{grant_path}/{}/revoke",
+            agent_grant["project_grant_id"].as_str().unwrap()
+        ),
+        json!({"expected_revision":"1","reason":"reader lost one grant"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        json_at(
+            read_as_agent(&restricted_path).await.unwrap(),
+            StatusCode::NOT_FOUND
+        )
+        .await["error"]["code"],
+        "not_found"
+    );
+    grant_to_agent().await;
+    assert_eq!(
+        json_at(
+            read_as_agent(&restricted_path).await.unwrap(),
+            StatusCode::OK
+        )
+        .await,
+        masked
+    );
+    let grant: Uuid = sqlx::query_scalar(
+        "SELECT grant_id FROM aw.project_grants WHERE workspace_id=$1 AND project_id=$2 AND principal_id=$3",
+    )
+    .bind(ws)
+    .bind(hidden_project)
+    .bind(Uuid::parse_str(bootstrap["identity"]["principal_id"].as_str().unwrap()).unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    human(
+        format!("/v1/workspaces/{workspace}/projects/{hidden_project}/grants/{grant}/revoke"),
+        json!({"expected_revision":"1","reason":"exercise current visibility"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        json_at(get(&restricted_path).await.unwrap(), StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(
+        json_at(
+            read_as_agent(&restricted_path).await.unwrap(),
+            StatusCode::NOT_FOUND
+        )
+        .await["error"]["code"],
+        "not_found"
+    );
+    let visible = json_at(get(&base_ops).await.unwrap(), StatusCode::OK).await;
+    assert!(
+        !visible
+            .to_string()
+            .contains(hidden_op["external_operation_id"].as_str().unwrap())
+    );
+    let other = human(
+        "/v1/workspaces".into(),
+        json!({"name":"Unrelated ledger"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let other_ops = format!(
+        "/v1/workspaces/{}/git/operations",
+        other["workspace_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        json_at(get(&other_ops).await.unwrap(), StatusCode::OK).await,
+        json!({"items":[], "next_cursor":null})
+    );
+    assert_eq!(
+        json_at(
+            get(&format!("{other_ops}?project_id={project_id}"))
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND
+        )
+        .await["error"]["code"],
+        "not_found"
+    );
+
+    for path in [
+        &other_ops,
+        &format!("/v1/workspaces/{}/git/operations", Uuid::new_v4()),
+    ] {
+        assert_eq!(
+            json_at(read_as_agent(path).await.unwrap(), StatusCode::NOT_FOUND).await["error"]["code"],
+            "not_found"
+        );
+    }
+    let invalid = hub
+        .client
+        .get(format!("{}{other_ops}", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {}", "0".repeat(64)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(invalid, StatusCode::UNAUTHORIZED).await["error"]["code"],
+        "invalid_credential"
+    );
+
     let merge = human(
         format!("/v1/workspaces/{workspace}/git/operations"),
         json!({"action": "merge", "repository_id": repository_id, "reason": "task state is not authority"}),

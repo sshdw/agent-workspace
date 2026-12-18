@@ -9,8 +9,9 @@ use std::{
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::time::timeout;
+use uuid::Uuid;
 
 const RUNTIME_DSN: &str = "AW_HUB_DATABASE_URL";
 const MIGRATION_DSN: &str = "AW_HUB_MIGRATION_DATABASE_URL";
@@ -18,9 +19,6 @@ const LISTEN_ADDR: &str = "AW_HUB_LISTEN_ADDR";
 const ADMIN_DSN: &str = "AW_FOUNDATION_ADMIN_DATABASE_URL";
 const IDENTITY_ADMIN_DSN: &str = "AW_IDENTITY_ADMIN_DATABASE_URL";
 const ORIGIN: &str = "https://hub.example.test";
-const BOOTSTRAP_SECRET: &str = "bootstrap-secret-fixture-value-ok";
-const PASSWORD: &str = "fixture passphrase exact";
-const CSRF_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const INCARNATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 /// Credential expiry inside the 30-day ceiling. A year-2099 timestamp is `invalid_request`.
@@ -64,10 +62,23 @@ fn civil_dates_match_known_unix_days() {
     assert!(expiry.ends_with(".000000Z"));
 }
 
-fn bootstrap_digest() -> String {
+fn random_key() -> [u8; 32] {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).expect("OS randomness for disposable fixture");
+    bytes
+}
+
+fn random_secret() -> String {
+    random_key()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn bootstrap_digest(secret: &str) -> String {
     let mut sha = Sha256::new();
     sha.update(b"aw/bootstrap/v1\0");
-    sha.update(BOOTSTRAP_SECRET.as_bytes());
+    sha.update(secret.as_bytes());
     sha.finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -114,14 +125,17 @@ struct Hub {
 }
 
 impl Hub {
-    async fn launch(database: &str) -> Self {
+    async fn launch(database: &str, setup_secret: &str) -> Self {
         let mut child = RunningChild::start(
             command(&["serve"])
                 .env(RUNTIME_DSN, database)
                 .env(LISTEN_ADDR, "127.0.0.1:0")
-                .env("AW_HUB_BOOTSTRAP_SECRET_DIGEST", bootstrap_digest())
+                .env(
+                    "AW_HUB_BOOTSTRAP_SECRET_DIGEST",
+                    bootstrap_digest(setup_secret),
+                )
                 .env("AW_HUB_TRUSTED_ORIGIN", ORIGIN)
-                .env("AW_HUB_CSRF_HMAC_KEY", CSRF_KEY)
+                .env("AW_HUB_CSRF_HMAC_KEY", random_secret())
                 .env("AW_HUB_DEPLOYMENT_INCARNATION", INCARNATION),
         );
         let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
@@ -241,10 +255,6 @@ fn migrate(url: &str) {
     );
 }
 
-async fn admin_sql(pool: &PgPool, sql: &'static str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
-}
-
 async fn admin_stmt(pool: &PgPool, sql: &'static str) {
     sqlx::query(sql).execute(pool).await.unwrap();
 }
@@ -259,6 +269,7 @@ async fn identity_auth_acl_and_revocation() {
     assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
     assert_eq!(url.path(), "/aw_foundation_test");
     assert_eq!(url.username(), "aw_foundation_admin");
+    // Verify the disposable CI fixture marker; the DSN is supplied by the runner.
     assert!(url.password() == Some("foundation-admin-fixture"));
     assert_eq!(url.query(), Some("sslmode=disable"));
     let mut maintenance_url = url.clone();
@@ -288,55 +299,75 @@ async fn identity_auth_acl_and_revocation() {
         .connect(fixture.as_str())
         .await
         .unwrap();
-    admin_sql(
-        &admin,
-        "
-        DO $$ BEGIN
-            CREATE ROLE aw_foundation_migration LOGIN PASSWORD 'foundation-migration-fixture';
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            CREATE ROLE aw_foundation_runtime LOGIN PASSWORD 'foundation-runtime-fixture';
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_migration;
-        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;
-        ",
+    // Unique, expiring logins avoid changing the shared CI roles used by other
+    // harnesses. Passwords are bound as data, not interpolated into SQL text.
+    let migration_role = format!("aw_fixture_migrate_{}", Uuid::new_v4().simple());
+    let runtime_role = format!("aw_fixture_runtime_{}", Uuid::new_v4().simple());
+    let migration_password = random_secret();
+    let runtime_password = random_secret();
+    let mut setup = admin.begin().await.expect("begin disposable role setup");
+    let prepared = sqlx::query(
+        "SELECT length(set_config('aw.fixture_migration_password', $1, true)),
+                length(set_config('aw.fixture_runtime_password', $2, true))",
     )
+    .bind(&migration_password)
+    .bind(&runtime_password)
+    .execute(&mut *setup)
     .await;
+    assert!(prepared.is_ok(), "configure disposable role credentials");
+    // Only UUID-derived SQL identifiers are interpolated; the database quotes
+    // the secret settings when issuing CREATE ROLE.
+    let roles = format!(
+        "DO $fixture$ BEGIN
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{migration_role}', current_setting('aw.fixture_migration_password'),
+                clock_timestamp() + interval '30 minutes');
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{runtime_role}', current_setting('aw.fixture_runtime_password'),
+                clock_timestamp() + interval '30 minutes');
+        END $fixture$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO {migration_role};
+        GRANT CREATE ON SCHEMA public TO {migration_role};",
+    );
+    let created = sqlx::raw_sql(AssertSqlSafe(roles))
+        .execute(&mut *setup)
+        .await;
+    assert!(created.is_ok(), "create expiring disposable roles");
+    setup.commit().await.expect("commit disposable role setup");
+
     let mut migration_url = url.clone();
+    migration_url.set_username(&migration_role).unwrap();
     migration_url
-        .set_username("aw_foundation_migration")
-        .unwrap();
-    migration_url
-        .set_password(Some("foundation-migration-fixture"))
+        .set_password(Some(&migration_password))
         .unwrap();
     let mut runtime_url = url.clone();
-    runtime_url.set_username("aw_foundation_runtime").unwrap();
-    runtime_url
-        .set_password(Some("foundation-runtime-fixture"))
-        .unwrap();
+    runtime_url.set_username(&runtime_role).unwrap();
+    runtime_url.set_password(Some(&runtime_password)).unwrap();
     migrate(migration_url.as_str());
-    admin_sql(
-        &admin,
-        "
-        GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
-        GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
-        GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
-            TO aw_foundation_runtime;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;
-        ",
-    )
-    .await;
+    let privileges = format!(
+        "GRANT USAGE ON SCHEMA aw TO {runtime_role};
+         GRANT SELECT ON public._sqlx_migrations TO {runtime_role};
+         GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
+            TO {runtime_role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO {runtime_role};",
+    );
+    sqlx::raw_sql(AssertSqlSafe(privileges))
+        .execute(&admin)
+        .await
+        .expect("grant disposable runtime access");
 
-    let hub = Hub::launch(runtime_url.as_str()).await;
+    let setup_secret = random_secret();
+    let owner_password = random_secret();
+    let hub = Hub::launch(runtime_url.as_str(), &setup_secret).await;
     let expires = credential_expiry();
 
     let wrong_origin = hub
         .post("/v1/auth/bootstrap")
         .header("Origin", "https://evil.example")
         .json(&json!({
-            "setup_secret": BOOTSTRAP_SECRET,
+            "setup_secret": setup_secret,
             "email": "owner@example.test",
-            "password": PASSWORD,
+            "password": owner_password,
             "display_name": "Owner",
             "workspace_name": "Primary"
         }))
@@ -349,9 +380,9 @@ async fn identity_auth_acl_and_revocation() {
         .post("/v1/auth/bootstrap")
         .header("Origin", ORIGIN)
         .json(&json!({
-            "setup_secret": BOOTSTRAP_SECRET,
+            "setup_secret": setup_secret,
             "email": "owner@example.test",
-            "password": PASSWORD,
+            "password": owner_password,
             "display_name": "Owner",
             "workspace_name": "Primary"
         }))
@@ -377,9 +408,9 @@ async fn identity_auth_acl_and_revocation() {
         .post("/v1/auth/bootstrap")
         .header("Origin", ORIGIN)
         .json(&json!({
-            "setup_secret": BOOTSTRAP_SECRET,
+            "setup_secret": setup_secret,
             "email": "other@example.test",
-            "password": PASSWORD,
+            "password": owner_password,
             "display_name": "Other",
             "workspace_name": "Second"
         }))
@@ -479,13 +510,14 @@ async fn identity_auth_acl_and_revocation() {
     let invitation = json_ok(invite, StatusCode::CREATED).await;
     let invite_secret = invitation["invite_secret"].as_str().unwrap().to_owned();
 
+    let member_password = random_secret();
     let accepted = hub
         .post("/v1/auth/invitations/accept")
         .header("Origin", ORIGIN)
         .json(&json!({
             "invite_secret": invite_secret,
             "email": "member@example.test",
-            "password": PASSWORD,
+            "password": member_password,
             "display_name": "Member"
         }))
         .send()
@@ -529,6 +561,132 @@ async fn identity_auth_acl_and_revocation() {
         .await
         .unwrap();
     json_ok(own_credential, StatusCode::CREATED).await;
+
+    // Fixed UUID ordering puts a concealed row between two visible rows. It
+    // must not consume a page slot or surface when using the owner session.
+    let a = Uuid::parse_str(&workspace_a).unwrap();
+    let b = Uuid::parse_str(&workspace_b).unwrap();
+    let public_one = Uuid::from_u128(1001);
+    let hidden = Uuid::from_u128(1002);
+    let public_two = Uuid::from_u128(1003);
+    for (ws, id, name, visibility) in [
+        (a, public_one, "First", "workspace"),
+        (a, hidden, "Restricted", "restricted"),
+        (a, public_two, "Last", "workspace"),
+        (b, public_one, "Other workspace", "workspace"),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.projects (workspace_id,project_id,name,visibility,policy,created_at)
+            VALUES ($1,$2,$3,$4,$5,clock_timestamp())",
+        )
+        .bind(ws)
+        .bind(id)
+        .bind(name)
+        .bind(visibility)
+        .bind(json!({"private_note":"never-disclose"}))
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    let projects_url = format!("/v1/workspaces/{workspace_a}/projects");
+    let get_projects = |suffix: &str, session: &str| {
+        hub.get(&format!("{projects_url}{suffix}"))
+            .header("Cookie", session)
+            .send()
+    };
+    let first = json_ok(
+        get_projects("?limit=1", &cookie).await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(first["items"][0]["project_id"], public_one.to_string());
+    assert_eq!(
+        first["items"][0]["review_policy"],
+        json!({
+            "require_review":false,"allowed_reviewer_kinds":[],"required_check_ids":[],"critical":false
+        })
+    );
+    assert!(!first.to_string().contains("private_note"));
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let next = json_ok(
+        get_projects(&format!("?limit=1&page_cursor={cursor}"), &cookie)
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(next["items"][0]["name"], "Last");
+    assert!(next["next_cursor"].is_null());
+    json_error(
+        get_projects(&format!("?limit=1&page_cursor={cursor}"), &member_cookie)
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    json_error(
+        hub.get(&projects_url)
+            .header("Authorization", format!("Bearer {bearer_a}"))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    json_error(
+        hub.get(&format!("/v1/workspaces/{workspace_b}/projects"))
+            .header("Cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
+    let grant_url = format!("{projects_url}/{hidden}/grants");
+    let grant = json_ok(
+        hub.post(&grant_url)
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(
+                &json!({"principal_id":member_principal,"authority":{"scopes":["projects.read"]}}),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let granted = json_ok(
+        get_projects("", &member_cookie).await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(granted["items"].as_array().unwrap().len(), 3);
+    assert_eq!(granted["items"][1]["project_id"], hidden.to_string());
+    let grant_id = grant["project_grant_id"].as_str().unwrap();
+    json_ok(
+        hub.post(&format!("{grant_url}/{grant_id}/revoke"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({"expected_revision":"1","reason":"collection regression"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let revoked = json_ok(
+        get_projects("", &member_cookie).await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(revoked["items"].as_array().unwrap().len(), 2);
+    assert!(!revoked.to_string().contains(&hidden.to_string()));
 
     let members = hub
         .get(&format!("/v1/workspaces/{workspace_a}/members"))
@@ -583,6 +741,122 @@ async fn identity_auth_acl_and_revocation() {
     let agent = json_ok(agent, StatusCode::CREATED).await;
     let agent_id = agent["agent_id"].as_str().unwrap().to_owned();
     assert!(agent.get("token").is_none());
+
+    // A read token alone is not a restricted project grant. Both the active
+    // root agent and its owner must have a current grant for the action.
+    let reader = json_ok(
+        hub.post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+            .header("Origin",ORIGIN).header("Cookie",&cookie).header("X-AW-CSRF",&csrf)
+            .json(&json!({"principal_id":agent_id,"authority":{"scopes":["projects.read"]},"expires_at":expires}))
+            .send().await.unwrap(),
+        StatusCode::CREATED,
+    ).await;
+    let agent_auth = format!("Bearer {}", reader["token"].as_str().unwrap());
+    let as_agent = |suffix: &str| {
+        hub.get(&format!("{projects_url}{suffix}"))
+            .header("Authorization", &agent_auth)
+            .send()
+    };
+    let grant_read = |principal: &str| {
+        hub.post(&grant_url)
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({"principal_id":principal,"authority":{"scopes":["projects.read"]}}))
+            .send()
+    };
+    let revoke_read = |grant: &Value| {
+        hub.post(&format!(
+            "{grant_url}/{}/revoke",
+            grant["project_grant_id"].as_str().unwrap()
+        ))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({"expected_revision":"1","reason":"reader grant regression"}))
+        .send()
+    };
+
+    let owner_grant = json_ok(
+        grant_read(&owner_principal).await.unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let owner_only = json_ok(as_agent("").await.unwrap(), StatusCode::OK).await;
+    assert_eq!(owner_only, revoked);
+    let agent_grant = json_ok(grant_read(&agent_id).await.unwrap(), StatusCode::CREATED).await;
+    let both = json_ok(as_agent("").await.unwrap(), StatusCode::OK).await;
+    assert_eq!(both["items"].as_array().unwrap().len(), 3);
+    assert_eq!(both["items"][1]["project_id"], hidden.to_string());
+    let before_revocation = json_ok(as_agent("?limit=1").await.unwrap(), StatusCode::OK).await;
+    let continuation = before_revocation["next_cursor"].as_str().unwrap();
+    json_ok(revoke_read(&agent_grant).await.unwrap(), StatusCode::OK).await;
+    json_error(
+        as_agent(&format!("?limit=1&page_cursor={continuation}"))
+            .await
+            .unwrap(),
+        StatusCode::CONFLICT,
+        "scope_changed",
+    )
+    .await;
+    assert_eq!(
+        json_ok(as_agent("").await.unwrap(), StatusCode::OK).await,
+        owner_only
+    );
+    json_ok(grant_read(&agent_id).await.unwrap(), StatusCode::CREATED).await;
+    assert_eq!(
+        json_ok(as_agent("").await.unwrap(), StatusCode::OK).await,
+        both
+    );
+    json_ok(revoke_read(&owner_grant).await.unwrap(), StatusCode::OK).await;
+    assert_eq!(
+        json_ok(as_agent("").await.unwrap(), StatusCode::OK).await,
+        owner_only
+    );
+
+    let other_projects = format!("/v1/workspaces/{workspace_b}/projects");
+    for path in [
+        &other_projects,
+        &format!("/v1/workspaces/{}/projects", Uuid::new_v4()),
+    ] {
+        json_error(
+            hub.get(path)
+                .header("Authorization", &agent_auth)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    let reader_id = reader["credential"]["credential_id"].as_str().unwrap();
+    json_ok(
+        hub.post(&format!(
+            "/v1/workspaces/{workspace_a}/credentials/{reader_id}/revoke"
+        ))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({"expected_revision":"1","reason":"reader token regression"}))
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    for path in [&projects_url, &other_projects] {
+        json_error(
+            hub.get(path)
+                .header("Authorization", &agent_auth)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "invalid_credential",
+        )
+        .await;
+    }
 
     let child = hub
         .post(&format!(

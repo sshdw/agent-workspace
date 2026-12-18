@@ -311,8 +311,11 @@ def run(cfg):
 
     writer.request("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                    status=404, accept="application/json, text/event-stream")
-    owner.request(base + "/inbox", status=404)
-    print("Default HTTP MCP and inbox unavailable (404); no fixture treated as parity")
+    check(owner.request(base + "/inbox") == {"items": [], "next_cursor": None},
+          "new workspace owner inbox must be empty")
+    check(reader.request(base + "/inbox", status=403)["error"]["code"] == "permission_denied",
+          "read-only bearer without inbox.read cannot list deliveries")
+    print("Default HTTP MCP unavailable (404); authorized empty inbox and denied bearer: PASS")
     review = seed_review(owner, path)
     ambiguous = Client(cfg)
     ambiguous.headers.update(Cookie=owner.headers["Cookie"], Authorization=reader.headers["Authorization"])

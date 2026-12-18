@@ -31,7 +31,7 @@ use axum::body::{Body, Bytes, HttpBody};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -40,9 +40,6 @@ const MIGRATION_DSN: &str = "AW_HUB_MIGRATION_DATABASE_URL";
 const LISTEN_ADDR: &str = "AW_HUB_LISTEN_ADDR";
 const ADMIN_DSN: &str = "AW_FOUNDATION_ADMIN_DATABASE_URL";
 const ORIGIN: &str = "https://hub.example.test";
-const BOOTSTRAP_SECRET: &str = "bootstrap-secret-fixture-value-ok";
-const PASSWORD: &str = "fixture passphrase exact";
-const CSRF_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const INCARNATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 fn credential_expiry() -> String {
@@ -72,10 +69,23 @@ fn credential_expiry() -> String {
     )
 }
 
-fn bootstrap_digest() -> String {
+fn random_key() -> [u8; 32] {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).expect("OS randomness for disposable fixture");
+    bytes
+}
+
+fn random_secret() -> String {
+    random_key()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn bootstrap_digest(secret: &str) -> String {
     let mut sha = Sha256::new();
     sha.update(b"aw/bootstrap/v1\0");
-    sha.update(BOOTSTRAP_SECRET.as_bytes());
+    sha.update(secret.as_bytes());
     sha.finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -116,14 +126,17 @@ struct Hub {
 }
 
 impl Hub {
-    async fn launch(database: &str) -> Self {
+    async fn launch(database: &str, setup_secret: &str) -> Self {
         let mut child = RunningChild(Some(
             command(&["serve"])
                 .env(RUNTIME_DSN, database)
                 .env(LISTEN_ADDR, "127.0.0.1:0")
-                .env("AW_HUB_BOOTSTRAP_SECRET_DIGEST", bootstrap_digest())
+                .env(
+                    "AW_HUB_BOOTSTRAP_SECRET_DIGEST",
+                    bootstrap_digest(setup_secret),
+                )
                 .env("AW_HUB_TRUSTED_ORIGIN", ORIGIN)
-                .env("AW_HUB_CSRF_HMAC_KEY", CSRF_KEY)
+                .env("AW_HUB_CSRF_HMAC_KEY", random_secret())
                 .env("AW_HUB_DEPLOYMENT_INCARNATION", INCARNATION)
                 .spawn()
                 .expect("start the product Hub binary"),
@@ -184,10 +197,6 @@ async fn json_at(response: reqwest::Response, status: StatusCode) -> Value {
     value
 }
 
-async fn admin_sql(pool: &PgPool, sql: &'static str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
-}
-
 async fn admin_stmt(pool: &PgPool, sql: &'static str) {
     sqlx::query(sql).execute(pool).await.unwrap();
 }
@@ -212,6 +221,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
     assert_eq!(url.path(), "/aw_foundation_test");
     assert_eq!(url.username(), "aw_foundation_admin");
+    // Verify the disposable CI fixture marker; the DSN is supplied by the runner.
     assert!(url.password() == Some("foundation-admin-fixture"));
     assert_eq!(url.query(), Some("sslmode=disable"));
     let mut maintenance_url = url.clone();
@@ -241,46 +251,67 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         .connect(fixture.as_str())
         .await
         .unwrap();
-    admin_sql(
-        &admin,
-        "
-        DO $$ BEGIN
-            CREATE ROLE aw_foundation_migration LOGIN PASSWORD 'foundation-migration-fixture';
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            CREATE ROLE aw_foundation_runtime LOGIN PASSWORD 'foundation-runtime-fixture';
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        GRANT CREATE ON DATABASE aw_foundation_test TO aw_foundation_migration;
-        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;
-        ",
+    // Unique, expiring logins avoid changing the shared CI roles used by other
+    // harnesses. Passwords are bound as data, not interpolated into SQL text.
+    let migration_role = format!("aw_fixture_migrate_{}", Uuid::new_v4().simple());
+    let runtime_role = format!("aw_fixture_runtime_{}", Uuid::new_v4().simple());
+    let migration_password = random_secret();
+    let runtime_password = random_secret();
+    let mut setup = admin.begin().await.expect("begin disposable role setup");
+    let prepared = sqlx::query(
+        "SELECT length(set_config('aw.fixture_migration_password', $1, true)),
+                length(set_config('aw.fixture_runtime_password', $2, true))",
     )
+    .bind(&migration_password)
+    .bind(&runtime_password)
+    .execute(&mut *setup)
     .await;
+    assert!(prepared.is_ok(), "configure disposable role credentials");
+    // Only UUID-derived SQL identifiers are interpolated; the database quotes
+    // the secret settings when issuing CREATE ROLE.
+    let roles = format!(
+        "DO $fixture$ BEGIN
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{migration_role}', current_setting('aw.fixture_migration_password'),
+                clock_timestamp() + interval '30 minutes');
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{runtime_role}', current_setting('aw.fixture_runtime_password'),
+                clock_timestamp() + interval '30 minutes');
+        END $fixture$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO {migration_role};
+        GRANT CREATE ON SCHEMA public TO {migration_role};",
+    );
+    let created = sqlx::raw_sql(AssertSqlSafe(roles))
+        .execute(&mut *setup)
+        .await;
+    assert!(created.is_ok(), "create expiring disposable roles");
+    setup.commit().await.expect("commit disposable role setup");
+
     let mut migration_url = url.clone();
+    migration_url.set_username(&migration_role).unwrap();
     migration_url
-        .set_username("aw_foundation_migration")
-        .unwrap();
-    migration_url
-        .set_password(Some("foundation-migration-fixture"))
+        .set_password(Some(&migration_password))
         .unwrap();
     let mut runtime_url = url.clone();
-    runtime_url.set_username("aw_foundation_runtime").unwrap();
-    runtime_url
-        .set_password(Some("foundation-runtime-fixture"))
-        .unwrap();
+    runtime_url.set_username(&runtime_role).unwrap();
+    runtime_url.set_password(Some(&runtime_password)).unwrap();
     migrate(migration_url.as_str());
-    admin_sql(
-        &admin,
-        "
-        GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
-        GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
-        GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
-            TO aw_foundation_runtime;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;
-        ",
-    )
-    .await;
+    let privileges = format!(
+        "GRANT USAGE ON SCHEMA aw TO {runtime_role};
+         GRANT SELECT ON public._sqlx_migrations TO {runtime_role};
+         GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
+            TO {runtime_role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO {runtime_role};",
+    );
+    sqlx::raw_sql(AssertSqlSafe(privileges))
+        .execute(&admin)
+        .await
+        .expect("grant disposable runtime access");
 
-    let hub = Hub::launch(runtime_url.as_str()).await;
+    let setup_secret = random_secret();
+    let owner_password = random_secret();
+    let cursor_key = random_key();
+    let hub = Hub::launch(runtime_url.as_str(), &setup_secret).await;
     let expires = credential_expiry();
     let created = hub
         .client
@@ -289,9 +320,9 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         .header("Content-Type", "application/json")
         .header("Origin", ORIGIN)
         .json(&json!({
-            "setup_secret": BOOTSTRAP_SECRET,
+            "setup_secret": setup_secret,
             "email": "owner@example.test",
-            "password": PASSWORD,
+            "password": owner_password,
             "display_name": "Owner",
             "workspace_name": "Primary"
         }))
@@ -630,7 +661,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
             proof: browser(browser_proof),
             workspace_id: workspace_uuid,
             task_id: loss_uuid,
-            cursor_key: CURSOR_KEY,
+            cursor_key,
         })
         .await
         .unwrap();
@@ -695,7 +726,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
             task_id: loss_uuid,
             cursor: Some(loss_cursor.to_owned()),
             last_event_id: None,
-            cursor_key: CURSOR_KEY,
+            cursor_key,
         },
         &package.0,
     )
@@ -854,11 +885,34 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         workspace: Uuid::parse_str(&workspace).unwrap(),
         project: Uuid::parse_str(&project_id).unwrap(),
         task: Uuid::parse_str(&id).unwrap(),
+        cursor_key,
         token: Proof {
             class: ProofClass::Bearer,
             hex: token,
         },
     };
+    // Valid workspace-bound credentials cannot distinguish another workspace
+    // from an absent one. An unrecognized credential still returns 401.
+    let foreign = || format!("{}/v1/workspaces/{}/inbox", hub.base, Uuid::new_v4());
+    let unknown_bearer = random_secret();
+    for (bearer, status, code) in [
+        (&fixture.token.hex[..], StatusCode::NOT_FOUND, "not_found"),
+        (
+            unknown_bearer.as_str(),
+            StatusCode::UNAUTHORIZED,
+            "invalid_credential",
+        ),
+    ] {
+        let denied = hub
+            .client
+            .get(foreign())
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_at(denied, status).await["error"]["code"], code);
+    }
     let proof = cookie.split_once('=').unwrap().1;
     let snapshot = fixture
         .tasks
@@ -866,7 +920,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
             proof: browser(proof),
             workspace_id: *fixture.workspace.as_bytes(),
             task_id: *fixture.task.as_bytes(),
-            cursor_key: CURSOR_KEY,
+            cursor_key,
         })
         .await
         .unwrap();
@@ -878,6 +932,18 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         .page_scope(Uuid::parse_str(&release_id).unwrap())
         .await;
     fixture.limited_page_authority(credential_id).await;
+    fixture
+        .inbox_scope(proof, Uuid::parse_str(&agent_id).unwrap(), credential_id)
+        .await;
+    fixture
+        .inbox_retention(
+            &hub,
+            &cookie,
+            Uuid::parse_str(&agent_id).unwrap(),
+            credential_id,
+            Uuid::parse_str(&release_id).unwrap(),
+        )
+        .await;
     fixture.events(&db, proof, cursor).await;
     fixture.finite_responses().await;
     let agent = Uuid::parse_str(&agent_id).unwrap();
@@ -893,7 +959,6 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     db.close().await;
 }
 
-const CURSOR_KEY: [u8; 32] = [7; 32];
 const WAIT: Duration = Duration::from_secs(5);
 
 fn browser(hex: &str) -> Proof {
@@ -926,6 +991,7 @@ struct Transport<'a> {
     project: Uuid,
     task: Uuid,
     token: Proof,
+    cursor_key: [u8; 32],
 }
 
 impl Transport<'_> {
@@ -1031,7 +1097,7 @@ impl Transport<'_> {
             task_id: *self.task.as_bytes(),
             cursor: Some(cursor.to_owned()),
             last_event_id: None,
-            cursor_key: CURSOR_KEY,
+            cursor_key: self.cursor_key,
         }
     }
 
@@ -1106,7 +1172,7 @@ impl Transport<'_> {
                 target,
                 limit: 200,
                 cursor: None,
-                cursor_key: CURSOR_KEY,
+                cursor_key: self.cursor_key,
                 incarnation: [4; 16],
             })
             .await?;
@@ -1181,6 +1247,462 @@ impl Transport<'_> {
         assert_eq!(linked(&rows), None);
         set_scope(json!({})).await.unwrap();
         set_parent(None).await.unwrap();
+    }
+
+    async fn inbox_page(
+        &self,
+        proof: &Proof,
+        limit: i64,
+        cursor: Option<String>,
+    ) -> Result<Body, TaskFailure> {
+        let (json, guard) = self
+            .tasks
+            .list_task_page(ListTaskPage {
+                proof: Proof {
+                    class: proof.class,
+                    hex: proof.hex.clone(),
+                },
+                workspace_id: *self.workspace.as_bytes(),
+                target: TaskCollection::Inbox,
+                limit,
+                cursor,
+                cursor_key: self.cursor_key,
+                incarnation: [4; 16],
+            })
+            .await?;
+        let response = disclosure::page_json(guard, json.into());
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        Ok(response.into_body())
+    }
+
+    async fn inbox_scope(&self, browser_proof: &str, other: Uuid, token: Uuid) {
+        let owner: Uuid = sqlx::query_scalar(
+            "SELECT owner_principal_id FROM aw.principals WHERE workspace_id=$1 AND principal_id=$2"
+        ).bind(self.workspace).bind(other).fetch_one(self.admin).await.unwrap();
+        let web = browser(browser_proof);
+        assert!(matches!(
+            self.inbox_page(&self.token, 1, None).await,
+            Err(TaskFailure::PermissionDenied)
+        ));
+        let original: Value = sqlx::query_scalar(
+            "SELECT permission_ceiling FROM aw.api_tokens WHERE workspace_id=$1 AND api_token_id=$2"
+        ).bind(self.workspace).bind(token).fetch_one(self.admin).await.unwrap();
+        let ceiling = |v: Value| {
+            sqlx::query(
+            "UPDATE aw.api_tokens SET permission_ceiling=$3 WHERE workspace_id=$1 AND api_token_id=$2"
+        ).bind(self.workspace).bind(token).bind(v).execute(self.admin)
+        };
+        ceiling(json!({"scopes":["workspace.read","inbox.read","messages.read","tasks.read"]}))
+            .await
+            .unwrap();
+
+        let group = Uuid::new_v4();
+        let addressed = |id: Uuid| {
+            sqlx::query(
+            "INSERT INTO aw.messages(workspace_id,message_id,author_principal_id,audience,kind,body,created_at)
+             VALUES($1,$2,$3,'addressed','notice','Synthetic test notice',now())"
+        ).bind(self.workspace).bind(id).bind(owner).execute(self.admin)
+        };
+        let group_message = Uuid::new_v4();
+        let direct_message = Uuid::new_v4();
+        let other_message = Uuid::new_v4();
+        for id in [group_message, direct_message, other_message] {
+            addressed(id).await.unwrap();
+        }
+        for (id, who) in [(direct_message, owner), (other_message, other)] {
+            sqlx::query("INSERT INTO aw.message_recipients VALUES($1,$2,$3,DEFAULT)")
+                .bind(self.workspace)
+                .bind(id)
+                .bind(who)
+                .execute(self.admin)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO aw.workspace_groups(workspace_id,group_id,name) VALUES ($1,$2,'Synthetic readers')")
+            .bind(self.workspace).bind(group).execute(self.admin).await.unwrap();
+        sqlx::query("INSERT INTO aw.message_recipient_groups(workspace_id,message_id,group_id) VALUES($1,$2,$3)")
+            .bind(self.workspace).bind(group_message).bind(group).execute(self.admin).await.unwrap();
+        sqlx::query("INSERT INTO aw.message_group_recipient_snapshots VALUES($1,$2,$3,$4)")
+            .bind(self.workspace)
+            .bind(group_message)
+            .bind(group)
+            .bind(owner)
+            .execute(self.admin)
+            .await
+            .unwrap();
+        for who in [owner, other] {
+            sqlx::query("INSERT INTO aw.workspace_group_members VALUES($1,$2,$3,now())")
+                .bind(self.workspace)
+                .bind(group)
+                .bind(who)
+                .execute(self.admin)
+                .await
+                .unwrap();
+        }
+        let insert = |who: Uuid,
+                      id: Uuid,
+                      msg: Option<Uuid>,
+                      target: Option<Uuid>,
+                      event: Option<Uuid>| {
+            sqlx::query(
+            "INSERT INTO aw.inbox_items(workspace_id,recipient_principal_id,inbox_item_id,kind,message_id,target_type,target_id,event_id,dedup_key,created_at)
+             VALUES($1,$2,$3,'notification',$4,CASE WHEN $5::uuid IS NULL THEN NULL ELSE 'task' END,$5,$6,$3::text,now())"
+        ).bind(self.workspace).bind(who).bind(id).bind(msg).bind(target).bind(event).execute(self.admin)
+        };
+        let mut good = Vec::new();
+        for (msg, target) in [
+            (Some(group_message), None),
+            (Some(direct_message), None),
+            (None, Some(self.task)),
+        ] {
+            let id = Uuid::new_v4();
+            insert(owner, id, msg, target, None).await.unwrap();
+            good.push(id);
+        }
+        // Recipient alone is not a right to disclose another recipient's source
+        // message. Nor may a current group member retroactively join its snapshot.
+        insert(owner, Uuid::new_v4(), Some(other_message), None, None)
+            .await
+            .unwrap();
+        insert(other, Uuid::new_v4(), Some(group_message), None, None)
+            .await
+            .unwrap();
+        let other_id = Uuid::new_v4();
+        insert(other, other_id, Some(other_message), None, None)
+            .await
+            .unwrap();
+        let event: Uuid=sqlx::query_scalar("SELECT event_id FROM aw.outbox_events WHERE workspace_id=$1 AND event_type='task.changed' AND aggregate_id=$2 LIMIT 1")
+            .bind(self.workspace).bind(self.task).fetch_one(self.admin).await.unwrap();
+        let event_item = Uuid::new_v4();
+        insert(owner, event_item, None, None, Some(event))
+            .await
+            .unwrap();
+        good.push(event_item);
+        // The historical UUID is not evidence that the recipient can see an event.
+        insert(owner, Uuid::new_v4(), None, None, Some(Uuid::new_v4()))
+            .await
+            .unwrap();
+
+        async fn decode(mut body: Body) -> Value {
+            serde_json::from_slice(&next(&mut body).await.unwrap().unwrap()).unwrap()
+        }
+        async fn values(
+            f: &Transport<'_>,
+            proof: &Proof,
+            limit: i64,
+            cursor: Option<String>,
+        ) -> Value {
+            decode(f.inbox_page(proof, limit, cursor).await.unwrap()).await
+        }
+        let ids = |v: &Value| -> Vec<Uuid> {
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| Uuid::parse_str(x["inbox_item_id"].as_str().unwrap()).unwrap())
+                .collect()
+        };
+        let all = values(self, &web, 50, None).await;
+        let group_item = good[0];
+        let task_item = good[2];
+        good.sort();
+        assert_eq!(ids(&all), good);
+        assert!(
+            all["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["read_status"] == "unread"
+                    && x["delivery_status"] == "pending"
+                    && x["processing_status"] == "not_required")
+        );
+        assert_eq!(
+            ids(&values(self, &self.token, 50, None).await),
+            vec![other_id]
+        );
+        // Recipient identity plus the owner's restricted project grant is
+        // insufficient for an agent. Both current principals must be admitted.
+        let agent_task = Uuid::new_v4();
+        insert(other, agent_task, None, Some(self.task), None)
+            .await
+            .unwrap();
+        assert!(!ids(&values(self, &self.token, 50, None).await).contains(&agent_task));
+        let grant = Uuid::new_v4();
+        sqlx::query("INSERT INTO aw.project_grants(workspace_id,grant_id,project_id,principal_id,granted_by_principal_id,permission_scope,created_at)
+                     VALUES($1,$2,$3,$4,$5,$6,now())")
+            .bind(self.workspace).bind(grant).bind(self.project).bind(other).bind(owner)
+            .bind(json!({"scopes":["tasks.read"]})).execute(self.admin).await.unwrap();
+        assert!(ids(&values(self, &self.token, 50, None).await).contains(&agent_task));
+        let held = self.inbox_page(&self.token, 50, None).await.unwrap();
+        sqlx::query(
+            "UPDATE aw.project_grants SET revoked_at=now() WHERE workspace_id=$1 AND grant_id=$2",
+        )
+        .bind(self.workspace)
+        .bind(grant)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        rejected(held).await;
+        assert!(!ids(&values(self, &self.token, 50, None).await).contains(&agent_task));
+        let first = values(self, &web, 2, None).await;
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        let second = values(self, &web, 2, Some(cursor.clone())).await;
+        assert_eq!([ids(&first), ids(&second)].concat(), good);
+        assert!(second["next_cursor"].is_null());
+        assert!(matches!(
+            self.inbox_page(&self.token, 2, Some(cursor.clone())).await,
+            Err(TaskFailure::Cursor)
+        ));
+        let held = self.inbox_page(&web, 50, None).await.unwrap();
+        sqlx::query("DELETE FROM aw.workspace_group_members WHERE workspace_id=$1 AND group_id=$2 AND principal_id=$3")
+            .bind(self.workspace).bind(group).bind(owner).execute(self.admin).await.unwrap();
+        rejected(held).await;
+        assert!(matches!(
+            self.inbox_page(&web, 2, Some(cursor)).await,
+            Err(TaskFailure::Conflict(TaskConflict::ScopeChanged))
+        ));
+        assert!(!ids(&values(self, &web, 50, None).await).contains(&group_item));
+        // A linked object's access is rechecked even when the recipient has not changed.
+        let held = self.inbox_page(&web, 50, None).await.unwrap();
+        sqlx::query("UPDATE aw.tasks SET task_scope='{\"restricted\":true}'::jsonb WHERE workspace_id=$1 AND task_id=$2")
+            .bind(self.workspace).bind(self.task).execute(self.admin).await.unwrap();
+        rejected(held).await;
+        let narrowed = ids(&values(self, &web, 50, None).await);
+        assert!(!narrowed.contains(&task_item) && !narrowed.contains(&event_item));
+        // Linking an already addressed message to that same hidden task must
+        // suppress the delivery; the message body/mentions are never disclosed.
+        sqlx::query("INSERT INTO aw.message_links VALUES ($1,$2,'task',$3)")
+            .bind(self.workspace)
+            .bind(direct_message)
+            .bind(self.task)
+            .execute(self.admin)
+            .await
+            .unwrap();
+        assert!(ids(&values(self, &web, 50, None).await).is_empty());
+        sqlx::query(
+            "UPDATE aw.tasks SET task_scope='{}'::jsonb WHERE workspace_id=$1 AND task_id=$2",
+        )
+        .bind(self.workspace)
+        .bind(self.task)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        ceiling(original).await.unwrap();
+    }
+
+    async fn inbox_retention(
+        &self,
+        hub: &Hub,
+        cookie: &str,
+        other: Uuid,
+        token: Uuid,
+        other_task: Uuid,
+    ) {
+        let web = browser(cookie.split_once('=').unwrap().1);
+        let owner: Uuid = sqlx::query_scalar(
+            "SELECT owner_principal_id FROM aw.principals WHERE workspace_id=$1 AND principal_id=$2",
+        ).bind(self.workspace).bind(other).fetch_one(self.admin).await.unwrap();
+        // The first task change precedes the existing replay cursor; the latest
+        // one remains present after compaction and tests a mismatched source.
+        let (event, through): (Uuid, i64) = sqlx::query_as(
+            "SELECT event_id,event_position FROM aw.outbox_events WHERE workspace_id=$1
+             AND aggregate_id=$2 AND event_type='task.changed' ORDER BY event_position LIMIT 1",
+        )
+        .bind(self.workspace)
+        .bind(self.task)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        let latest: Uuid = sqlx::query_scalar(
+            "SELECT event_id FROM aw.outbox_events WHERE workspace_id=$1
+             AND aggregate_id=$2 AND event_type='task.changed' ORDER BY event_position DESC LIMIT 1",
+        ).bind(self.workspace).bind(self.task).fetch_one(self.admin).await.unwrap();
+        assert_ne!(latest, event);
+
+        let insert = |who: Uuid,
+                      id: Uuid,
+                      target: Option<Uuid>,
+                      source: Uuid,
+                      status: &'static str| {
+            sqlx::query(
+            "INSERT INTO aw.inbox_items(workspace_id,recipient_principal_id,inbox_item_id,kind,target_type,
+                target_id,event_id,dedup_key,requires_ack,created_at,processed_at,processing_expired_at)
+             VALUES($1,$2,$3,'event',CASE WHEN $4::uuid IS NULL THEN NULL ELSE 'task' END,
+                $4,$5,$3::text,true,now(),CASE WHEN $6='acknowledged' THEN now() END,
+                CASE WHEN $6='expired' THEN now() END)",
+        ).bind(self.workspace).bind(who).bind(id).bind(target).bind(source).bind(status).execute(self.admin)
+        };
+        let scenarios = [
+            ("pending", Uuid::new_v4()),
+            ("acknowledged", Uuid::new_v4()),
+            ("expired", Uuid::new_v4()),
+        ];
+        for (status, id) in scenarios {
+            insert(owner, id, Some(self.task), event, status)
+                .await
+                .unwrap();
+        }
+        let only_event = Uuid::new_v4();
+        insert(owner, only_event, None, event, "pending")
+            .await
+            .unwrap();
+        let mismatched = Uuid::new_v4();
+        insert(owner, mismatched, Some(other_task), latest, "pending")
+            .await
+            .unwrap();
+        let other_recipient = Uuid::new_v4();
+        insert(other, other_recipient, Some(self.task), event, "pending")
+            .await
+            .unwrap();
+
+        fn find(page: &Value, id: Uuid) -> Option<&Value> {
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["inbox_item_id"] == json!(id))
+        }
+        async fn read_body(mut body: Body) -> Value {
+            serde_json::from_slice(&next(&mut body).await.unwrap().unwrap()).unwrap()
+        }
+        let owner_page = || async {
+            let response = hub
+                .client
+                .get(format!(
+                    "{}/v1/workspaces/{}/inbox",
+                    hub.base, self.workspace
+                ))
+                .header("X-AW-Version", "1.0")
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            json_at(response, StatusCode::OK).await
+        };
+        let stored = || {
+            sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(i) FROM aw.inbox_items i WHERE workspace_id=$1 AND event_id=$2 ORDER BY inbox_item_id",
+        ).bind(self.workspace).bind(event).fetch_all(self.admin)
+        };
+        let before = stored().await.unwrap();
+        let live = owner_page().await;
+        assert!(find(&live, only_event).is_some());
+        assert!(find(&live, mismatched).is_none() && find(&live, other_recipient).is_none());
+        for (status, id) in scenarios {
+            let row = find(&live, id).expect("live obligation");
+            assert_eq!(row["event_id"], json!(event));
+            assert_eq!(row["processing_status"], status);
+        }
+
+        let buffered = self.inbox_page(&web, 50, None).await.unwrap();
+        let mut tx = self.admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id=$1 FOR UPDATE")
+            .bind(self.workspace)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let trimmed = sqlx::query(
+            "DELETE FROM aw.outbox_events WHERE workspace_id=$1 AND event_position<=$2",
+        )
+        .bind(self.workspace)
+        .bind(through)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(trimmed.rows_affected() > 0);
+        sqlx::query("UPDATE aw.workspace_clocks SET retained_through=$2 WHERE workspace_id=$1")
+            .bind(self.workspace)
+            .bind(through)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        rejected(buffered).await;
+        let retained = owner_page().await;
+        assert!(find(&retained, only_event).is_none());
+        assert!(
+            find(&retained, mismatched).is_none() && find(&retained, other_recipient).is_none()
+        );
+        for (status, id) in scenarios {
+            let row = find(&retained, id).expect("retained obligation on current canonical task");
+            let mut expected = find(&live, id).unwrap().clone();
+            expected.as_object_mut().unwrap().remove("event_id");
+            assert_eq!(row, &expected);
+            assert_eq!(row["processing_status"], status);
+            assert_eq!(row["linked_entity"], json!({"kind":"task","id":self.task}));
+        }
+
+        let original: Value = sqlx::query_scalar(
+            "SELECT permission_ceiling FROM aw.api_tokens WHERE workspace_id=$1 AND api_token_id=$2",
+        ).bind(self.workspace).bind(token).fetch_one(self.admin).await.unwrap();
+        let ceiling = |v: Value| {
+            sqlx::query("UPDATE aw.api_tokens SET permission_ceiling=$3 WHERE workspace_id=$1 AND api_token_id=$2")
+            .bind(self.workspace).bind(token).bind(v).execute(self.admin)
+        };
+        ceiling(json!({"scopes":["inbox.read","events.read","tasks.read"]}))
+            .await
+            .unwrap();
+        let agent_page =
+            || async { read_body(self.inbox_page(&self.token, 50, None).await.unwrap()).await };
+        // A bearer ceiling is not a project grant. A different recipient's
+        // retained obligations cannot appear even after obtaining a grant.
+        assert!(find(&agent_page().await, other_recipient).is_none());
+        let grant = Uuid::new_v4();
+        sqlx::query("INSERT INTO aw.project_grants(workspace_id,grant_id,project_id,principal_id,granted_by_principal_id,permission_scope,created_at)
+                     VALUES($1,$2,$3,$4,$5,$6,now())")
+            .bind(self.workspace).bind(grant).bind(self.project).bind(other).bind(owner)
+            .bind(json!({"scopes":["tasks.read","events.read"]})).execute(self.admin).await.unwrap();
+        let allowed = agent_page().await;
+        assert!(
+            find(&allowed, other_recipient)
+                .expect("authorized recipient")
+                .get("event_id")
+                .is_none()
+        );
+        assert!(
+            scenarios
+                .iter()
+                .all(|(_, id)| find(&allowed, *id).is_none())
+        );
+        let buffered = self.inbox_page(&self.token, 50, None).await.unwrap();
+        ceiling(json!({"scopes":["inbox.read","tasks.read"]}))
+            .await
+            .unwrap();
+        rejected(buffered).await;
+        assert!(find(&agent_page().await, other_recipient).is_none());
+        ceiling(original).await.unwrap();
+
+        let held = self.inbox_page(&web, 50, None).await.unwrap();
+        let restrict = |scope: Value| {
+            sqlx::query("UPDATE aw.tasks SET task_scope=$3 WHERE workspace_id=$1 AND task_id=$2")
+                .bind(self.workspace)
+                .bind(self.task)
+                .bind(scope)
+                .execute(self.admin)
+        };
+        restrict(json!({"restricted":true})).await.unwrap();
+        rejected(held).await;
+        let narrowed = owner_page().await;
+        assert!(
+            scenarios
+                .iter()
+                .all(|(_, id)| find(&narrowed, *id).is_none())
+        );
+        assert!(find(&narrowed, mismatched).is_none());
+        restrict(json!({})).await.unwrap();
+        // The earlier transport tests provision their own agent project grant.
+        sqlx::query("DELETE FROM aw.project_grants WHERE workspace_id=$1 AND grant_id=$2")
+            .bind(self.workspace)
+            .bind(grant)
+            .execute(self.admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored().await.unwrap(),
+            before,
+            "listing/compaction must not mutate delivery state"
+        );
     }
 
     async fn limited_page_authority(&self, token: Uuid) {
@@ -1455,7 +1977,7 @@ impl Transport<'_> {
                 },
                 limit: 1,
                 cursor,
-                cursor_key: CURSOR_KEY,
+                cursor_key: self.cursor_key,
                 incarnation: [4; 16],
             })
         };
