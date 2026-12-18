@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased · Development only
+
+- Added a local Linux x86-64 build, integrity check and private evidence index for the [TASK-12 draft](deploy/release/README.md). The package version (0.1.0) is distinct from the REST wire version (1.0). No release tag, signature or distribution approval.
+- The single-host TASK-10 runner exercises a shared Hub. Its SPA checks now require the seeded task and review through the authorized collection reads. This is not two-machine acceptance. Events still use bounded JSON polling; public SSE, production HTTP MCP and stdio MCP are unavailable. Runner process control remains unsupported.
+- **OQ-007 remains open.** Antigravity CLI 1.5.19 exposed both windows in the earlier isolated probe only. Product Antigravity and Claude Code quota telemetry are NOT_RUN. Codex App Server telemetry is non-production. Neither fixture data nor probe results satisfy E2E-25. See [provider evidence](docs/04-integrations/PROVIDER-COMPATIBILITY.md).
+- Production validation, rollback and restore, dependency notices, mandatory acceptance evidence and independent human approval remain outstanding.
+
 ## Stage 9
 
 - TASK-09 adds the Human UI SPA under `apps/web` with SCREENS.md routes, cookie session and CSRF client wiring, snapshot plus bounded `streamEvents` polling (no browser SSE), reported versus verified Git labels, and an honest OQ-007 usage limitation banner. `npm run typecheck`, `npm test`, and `npm run build` in `apps/web` pass on this host (Node 26; engines still pin Node 24.16.0). Browser visual QA and E2E-16/22 are NOT_RUN.

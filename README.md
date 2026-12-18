@@ -2,7 +2,7 @@
 
 Agent Workspace is a vendor-neutral design for coordinating people, independent agents, and subprocess workers through a self-hosted Team Hub. The Hub is designed to remain deterministic and available for ordinary coordination without LLM orchestration.
 
-The repository currently holds Stage 0 specifications, test fixtures, and isolated verification PoCs. Planned Hub, CLI, Runner, and SPA components have no production implementation in this repository.
+This development branch contains the Rust Hub, CLI, a limited Runner and the React SPA. It is **not a production release**. The [single-host diagnostic](docs/07-engineering/integration-evidence/TASK-10.md) and [local draft builder](deploy/release/README.md) exercise development paths only. See the [release checklist](docs/08-operations/RELEASE-CHECKLIST.md) and [remaining limitations](CHANGELOG.md).
 
 ## Start here
 
