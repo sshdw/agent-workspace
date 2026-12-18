@@ -812,6 +812,73 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
             || released["recovery"]["completeness"] == "unknown"
     );
     assert!(released["recovery"].get("artifacts").is_none());
+    let summaries = format!(
+        "{}/v1/workspaces/{workspace}/tasks/{release_id}/recovery",
+        hub.base
+    );
+    let index = hub
+        .client
+        .get(&summaries)
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(index.headers()["cache-control"], "no-store");
+    let index = json_at(index, StatusCode::OK).await;
+    assert!(index["next_cursor"].is_null());
+    let summaries_read = index["items"].as_array().unwrap();
+    assert_eq!(summaries_read.len(), 1);
+    let summary = &summaries_read[0];
+    for key in [
+        "recovery_id",
+        "task_id",
+        "attempt_id",
+        "revision",
+        "status",
+        "completeness",
+        "cause",
+        "missing",
+        "created_at",
+    ] {
+        assert_eq!(summary[key], released["recovery"][key], "{key}");
+    }
+    assert_eq!(summary.as_object().unwrap().len(), 9);
+    let unauthenticated = hub
+        .client
+        .get(&summaries)
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    let empty = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{task_id}/recovery",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let empty = json_at(empty, StatusCode::OK).await;
+    assert_eq!(empty["items"], json!([]));
+    assert!(empty["next_cursor"].is_null());
+    let invalid_cursor = hub
+        .client
+        .get(format!(
+            "{summaries}?page_cursor=invalid-cursor-external-value"
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let invalid_cursor = json_at(invalid_cursor, StatusCode::BAD_REQUEST).await;
+    assert_eq!(invalid_cursor["error"]["code"], "cursor_invalid");
+
     let jobs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM aw.jobs
          WHERE workspace_id = $1 AND job_kind = 'task_recovery' AND dedup_key = $2 AND state = 'ready'",

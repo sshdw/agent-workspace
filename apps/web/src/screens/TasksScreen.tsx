@@ -5,7 +5,7 @@ import "@xyflow/react/dist/style.css";
 import { hubGet } from "../api/client.ts";
 import { QueryState } from "../components/QueryState.tsx";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
-import { usePermissions } from "../hooks/usePermissions.ts";
+import { TaskCreateForm } from "../components/TaskCreateForm.tsx";
 import { TaskDetailScreen } from "./TaskDetailScreen.tsx";
 
 function taskListQuery(workspaceId: string, projectId: string | null) {
@@ -33,7 +33,6 @@ export function TasksScreen() {
 
 function TasksListView() {
   const { workspaceId, projectId } = useWorkspace();
-  const { can } = usePermissions();
   const query = useQuery({
     ...taskListQuery(workspaceId!, projectId),
     enabled: Boolean(workspaceId),
@@ -44,19 +43,16 @@ function TasksListView() {
       heading="Tasks"
       isLoading={Boolean(workspaceId && query.isLoading)}
       error={workspaceId ? query.error : new Error("Select a workspace.")}
-      isEmpty={Boolean(query.data && (query.data.items?.length ?? 0) === 0)}
-      emptyMessage="No tasks match these filters."
+      isEmpty={false}
+      emptyMessage=""
       onRetry={() => void query.refetch()}
     >
       <p>
         <Link className="aw-task-link" to="/tasks/graph">Graph view</Link>
-        {can("tasks.create") ? (
-          <>
-            {" "}
-            · <span>Create task (use API when authorized)</span>
-          </>
-        ) : null}
       </p>
+      {Array.isArray(query.data?.items) ? <TaskCreateForm initiallyOpen={query.data.items.length === 0} /> : null}
+      {!Array.isArray(query.data?.items) ? <p role="status">Waiting for the task list.</p>
+        : query.data.items.length === 0 ? <p role="status">No tasks match these filters.</p> : (
       <div className="aw-task-list">
         <table className="aw-table aw-task-table" role="table" aria-label="Tasks">
           <thead role="rowgroup">
@@ -91,6 +87,7 @@ function TasksListView() {
           </tbody>
         </table>
       </div>
+      )}
     </QueryState>
   );
 }
