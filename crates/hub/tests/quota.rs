@@ -157,23 +157,15 @@ fn stamp_from_unix(unix: u64) -> String {
     )
 }
 
-fn now_stamp() -> String {
-    stamp_from_unix(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn expiry() -> String {
-    stamp_from_unix(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 7 * 86_400,
-    )
+    stamp_from_unix(now_unix() + 7 * 86_400)
 }
 
 #[tokio::test]
@@ -425,7 +417,10 @@ async fn quota_windows_dedup_freshness_budgets_and_claim_gate() {
             .contains("OQ-007")
     );
 
-    let fresh = now_stamp();
+    let now = now_unix();
+    let fresh = stamp_from_unix(now);
+    // The pool and both reports must share a fixed window that has not reset yet.
+    let weekly_reset = stamp_from_unix(now + 7 * 86_400);
     let pool = |name: &str, kind: &str, semantics: &str, duration: i64, reset: Option<&str>| {
         json!({
             "name": name,
@@ -449,13 +444,7 @@ async fn quota_windows_dedup_freshness_budgets_and_claim_gate() {
     .await;
     let weekly = mutate(
         format!("/v1/workspaces/{workspace}/quota/pools"),
-        pool(
-            "weekly",
-            "weekly",
-            "fixed",
-            604_800,
-            Some("2026-12-08T00:00:00.000000Z"),
-        ),
+        pool("weekly", "weekly", "fixed", 604_800, Some(&weekly_reset)),
     )
     .await;
     let unknown = mutate(
@@ -485,6 +474,7 @@ async fn quota_windows_dedup_freshness_budgets_and_claim_gate() {
     .await;
     assert_eq!(shared["window"]["kind"], "five_hour");
     assert_eq!(weekly["window"]["kind"], "weekly");
+    assert_eq!(weekly["window"]["reset_at"], weekly_reset);
     let shared_id = shared["pool_id"].as_str().unwrap();
     let weekly_id = weekly["pool_id"].as_str().unwrap();
 
@@ -756,7 +746,7 @@ async fn quota_windows_dedup_freshness_budgets_and_claim_gate() {
         "weekly",
         "fixed",
         604_800,
-        Some("2026-12-08T00:00:00.000000Z"),
+        Some(&weekly_reset),
         "documented_output",
     );
     mutate(
@@ -769,12 +759,20 @@ async fn quota_windows_dedup_freshness_budgets_and_claim_gate() {
         }),
     )
     .await;
-    json_at(
+    let weekly_first = json_at(
         observe(weekly_id, weekly_obs.clone()).await,
         StatusCode::CREATED,
     )
     .await;
-    json_at(observe(weekly_id, weekly_obs).await, StatusCode::CREATED).await;
+    assert_eq!(weekly_first["confidence"], "verified");
+    assert_eq!(weekly_first["freshness"], "fresh");
+    assert_eq!(weekly_first["window"]["reset_at"], weekly_reset);
+    assert!(weekly_first["observation_id"].is_string());
+    let weekly_retry = json_at(observe(weekly_id, weekly_obs).await, StatusCode::CREATED).await;
+    assert_eq!(
+        weekly_retry["observation_id"],
+        weekly_first["observation_id"]
+    );
 
     json_at(
         observe(
