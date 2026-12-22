@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import subprocess
 from threading import Timer
 from urllib.parse import urlsplit
@@ -24,7 +25,9 @@ def preview(cfg):
     startup.start()
     try:
         for line in proc.stdout:
-            if cfg["origin"] in line:
+            # Vite applies terminal colors within the URL, including to the port.
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            if line.split()[-2:] == ["Local:", f"{cfg['origin']}/"]:
                 startup.cancel()
                 yield
                 return
