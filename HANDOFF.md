@@ -1,6 +1,6 @@
 # Repository handoff
 
-- Status: Stage 0 complete — implementation handoff to Developer #2
+- Status: Agent Workspace release continuation
 - Owner: Product owner
 - Revision: 3
 - Date: 2026-11-28
@@ -11,7 +11,7 @@ The English [Concept, Revision 2](AGENT-WORKSPACE-CONCEPT.md) is the normative p
 
 Use the [documentation index](docs/00-governance/DOC-INDEX.md) and [Developer #2 handoff](docs/07-engineering/DEV2-HANDOFF.md). Consult the [roadmap](docs/07-engineering/IMPLEMENTATION-ROADMAP.md), [task registry](docs/07-engineering/TASK-REGISTRY.md) and [requirement traceability](docs/00-governance/REQUIREMENT-TRACEABILITY.md) before choosing work.
 
-The owner approved the technology baseline, same-worktree overlap/override policy and scheduling hold model. **Stage 0 implementation readiness is complete** (Waves 0–5 on `main`, PR #3 merged). **Product implementation starts with Developer #2 at TASK-01** per [DEV2 handoff](docs/07-engineering/DEV2-HANDOFF.md). **OQ-007** is partially satisfied for Antigravity live window observation; it remains an evidence gate for **v1.0 production** adapter approval and E2E-25. [ADR-0001](docs/02-architecture/ADR/ADR-0001-TECH-STACK.md) · [ADR-0004](docs/02-architecture/ADR/ADR-0004-DOMAIN-BOUNDARIES.md) · [Open questions](docs/00-governance/OPEN-QUESTIONS.md) · [Provider evidence](docs/04-integrations/PROVIDER-COMPATIBILITY.md)
+The owner approved the technology baseline, same-worktree overlap/override policy and scheduling hold model. **Stage 0 implementation readiness is complete** (Waves 0–5 on `main`, PR #3 merged). The [task registry](docs/07-engineering/TASK-REGISTRY.md) records TASK-01–07 as done, TASK-08 done for the fixture path, TASK-09 in progress, and TASK-10–12 as draft. Resume from the relevant package and its prerequisites, not the historical Stage 0 starting point. **OQ-007** is partially satisfied for Antigravity live window observation; it remains an evidence gate for **v1.0 production** adapter approval and E2E-25. [ADR-0001](docs/02-architecture/ADR/ADR-0001-TECH-STACK.md) · [ADR-0004](docs/02-architecture/ADR/ADR-0004-DOMAIN-BOUNDARIES.md) · [Open questions](docs/00-governance/OPEN-QUESTIONS.md) · [Provider evidence](docs/04-integrations/PROVIDER-COMPATIBILITY.md)
 
 Run the executable Stage 0 checks separately from verification PoCs and pending product acceptance. Preserve audited tool versions and exact outcomes. A PoC or validation pass does not establish product or provider readiness. [Stage 0 checks](tests/stage0/README.md) · [Pending product suite](tests/pending/README.md)
 

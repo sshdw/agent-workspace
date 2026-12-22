@@ -1,12 +1,14 @@
 # Developer #2 handoff
 
-- Status: Stage 0 implementation handoff candidate
+- Status: Release continuation; Stage 0 evidence retained below
 - Owner: Product owner
 - Revision: 3
 - Date: 2026-11-28
 - Entry points: [Concept §§45–50](../../AGENT-WORKSPACE-CONCEPT.md), [AGENTS.md](../../AGENTS.md), [task registry](TASK-REGISTRY.md)
 
-Begin with the [canonical concept](../../AGENT-WORKSPACE-CONCEPT.md), [release scope](../01-product/RELEASE-SCOPE.md), [decision log](../../DECISION-LOG.md), [contract index](../00-governance/DOC-INDEX.md) and [module boundaries](../02-architecture/MODULE-BOUNDARIES.md). Confirm the exact accepted Stage 0 revision and package status before creating product code. The proposed first package is [TASK-01-FOUNDATION](tasks/TASK-01-FOUNDATION.md). The roadmap controls order and the early canonical Stage 3 task slice. [Implementation roadmap](IMPLEMENTATION-ROADMAP.md)
+Begin with the [canonical concept](../../AGENT-WORKSPACE-CONCEPT.md), [release scope](../01-product/RELEASE-SCOPE.md), [decision log](../../DECISION-LOG.md), [task registry](TASK-REGISTRY.md), [review gates](REVIEW-GATES.md), and [release checklist](../08-operations/RELEASE-CHECKLIST.md). Follow package prerequisites and verify implementation and evidence for the exact candidate before advancing a gate. The registry records TASK-01–07 as done, TASK-08 done for the fixture path, TASK-09 in progress, and TASK-10–12 as draft. TASK-09 browser visual QA and E2E-16/22 remain NOT_RUN; live provider usage and E2E-25 remain blocked on OQ-007. TASK-08 live provider and cross-host evidence remain NOT_RUN. See the registry for the limits of each status.
+
+The optional local planning pack is at `.ai/RELEASE-PLAN/`; it is not a source of approved contracts. Resolve conflicts through the established governance process.
 
 ## Evidence already available
 
@@ -14,13 +16,13 @@ Begin with the [canonical concept](../../AGENT-WORKSPACE-CONCEPT.md), [release s
 - The independently reviewed Wave 2 contract candidate passed its [Ubuntu PostgreSQL and document run](https://github.com/sshdw/agent-workspace/actions/runs/46159733108) on commit `1a5719abe4c6532f9e6342e87b65ee56121450c5`. This validates the tested schema constraints and documents. Product concurrency, recovery, auth and runtime acceptance remain pending.
 - The [Git primitive PoC](../../verification/git-worktree/README.md) verifies exact worktree identity, same-branch independent checkouts and portable patch application on the recorded environment. Product overlap policy and host connector evidence remain pending.
 - Codex remains a pilot MCP client. Its App Server quota read is **research only** (not a production telemetry source). **Antigravity CLI 1.5.19** has **live** Five Hour and Weekly rows via owner-executed `agy -p "/usage"` (2026-11-28); reproduce with `verification/provider-quota/check-antigravity.ps1`. **Claude Code** status-line probe remains `NOT_RUN`. **OQ-007** is **partially closed** for Stage 0; it stays open for TASK-07 Hub adapter, E2E-25, and release sign-off. Implement honest `unknown`/`stale` everywhere else. [Provider evidence](../04-integrations/PROVIDER-COMPATIBILITY.md) · [Release checklist](../08-operations/RELEASE-CHECKLIST.md) · [TASK-07](tasks/TASK-07-USAGE.md) · [TASK-12](tasks/TASK-12-RELEASE.md)
-- **Stage 0 is complete** after merge of the Antigravity evidence update. **Do not start product code here.** Developer #2 begins at [TASK-01-FOUNDATION](tasks/TASK-01-FOUNDATION.md) on a dedicated branch after reading this handoff and confirming package prerequisites.
+- **Historical Stage 0 handoff:** Stage 0 completed after the Antigravity evidence update; TASK-01 was the initial implementation package. Its current status is recorded in the [task registry](TASK-REGISTRY.md).
 - Stage 0 operations baseline lives in [deployment](../08-operations/DEPLOYMENT.md), [observability](../08-operations/OBSERVABILITY.md), [SLO/capacity](../08-operations/SLO-CAPACITY.md), [runbooks](../08-operations/RUNBOOKS.md), [incident response](../08-operations/INCIDENT-RESPONSE.md). Product install and drill evidence is still `NOT_RUN`.
-- All twelve implementation packages are drafted under [tasks/](tasks/). Follow [TASK-REGISTRY.md](TASK-REGISTRY.md) for prerequisites; TASK-02 is the first package after Stage 0 owner approval and TASK-01 readiness.
+- The twelve implementation packages are under [tasks/](tasks/). Follow [TASK-REGISTRY.md](TASK-REGISTRY.md) for current statuses and prerequisites.
 
 ## Division of work
 
-Developer #1 guards the Stage 0 baseline, integration evidence, operations, review and acceptance. Developer #2 can author foundation and identity implementation slices after ownership is assigned and package prerequisites are satisfied. Start parallel work only on the independent lanes the roadmap identifies. Use separate branches or worktrees and explicit ownership. Do not let one person or agent independently approve its own changes.
+Developer #1 guards the Stage 0 baseline, integration evidence, operations, review and acceptance. Assign current implementation slices after ownership and package prerequisites are confirmed. Start parallel work only on the independent lanes the roadmap identifies. Use separate branches or worktrees and explicit ownership. Do not let one person or agent independently approve its own changes.
 
 Start each pull request by checking task scope, package contract and actual file tree. Run the relevant exact commands and store non-secret evidence. Share a reproducible evidence summary via the pull request and the durable documentation when it changes a claim. The test strategy distinguishes current contracts, isolated PoCs and pending runtime acceptance. [Test strategy](TEST-STRATEGY.md) · [Review gates](REVIEW-GATES.md)
 
