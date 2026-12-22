@@ -80,10 +80,31 @@ def inspect_spa(cfg, email, password, workspace, task, review):
             link = page.get_by_role("link", name="Integration sample", exact=True)
             if not link.is_visible() or link.get_attribute("href") != "/tasks/" + task:
                 raise RuntimeError("SPA did not render the seeded task link")
+            focused = page.locator(":focus")
+            graph_focused = page.get_by_role("link", name="Graph view", exact=True).and_(focused)
+            task_focused = link.and_(focused)
+            # Traverse the workspace shell without assigning focus programmatically.
+            for _ in range(24):
+                page.keyboard.press("Tab")
+                if graph_focused.count() == 1:
+                    break
+            else:
+                raise RuntimeError("Tab did not reach the task list's Graph view link")
+
+            page.keyboard.press("Tab")
+            if task_focused.count() != 1:
+                raise RuntimeError("Tab did not move from Graph view to the seeded task link")
+            page.keyboard.press("Shift+Tab")
+            if graph_focused.count() != 1:
+                raise RuntimeError("Shift+Tab did not move from the seeded task link to Graph view")
+            page.keyboard.press("Tab")
+            if task_focused.count() != 1:
+                raise RuntimeError("Tab did not return to the seeded task link")
+
             # Client-side navigation does not reset the previous document's load state.
             with page.expect_response(lambda r: urlsplit(r.url).path == detail + "/context"), \
                     page.expect_response(lambda r: urlsplit(r.url).path == detail + "/reviews"):
-                link.click()
+                page.keyboard.press("Enter")
             page.wait_for_url(origin + "/tasks/" + task)
             assert_read(detail + "/reviews", "review_id", review)
             row = page.locator("li").filter(has=page.get_by_test_id("review-validity-label"))
@@ -98,5 +119,6 @@ def inspect_spa(cfg, email, password, workspace, task, review):
             print(f"Chromium {browser.version}: sign-in, workspace, task title and context GET observed")
             print("SPA task list: GET 200, Integration sample link rendered: PASS")
             print("SPA task reviews: GET 200, requested Current rendered: PASS")
+            print("SPA task list keyboard smoke: Tab, Shift+Tab and Enter: PASS")
         finally:
             browser.close()
