@@ -52,19 +52,30 @@ def consume(pattern, source, label):
 
 
 def openapi_operations(document):
+    if not isinstance(document, dict):
+        raise ValueError("OpenAPI: expected a document mapping")
+    paths = document.get("paths")
+    if not isinstance(paths, dict):
+        raise ValueError("OpenAPI: expected a paths mapping")
     operations = {}
-    for path, item in document["paths"].items():
+    for path, item in paths.items():
+        if not isinstance(path, str):
+            raise ValueError(f"OpenAPI: unsupported path {path!r}")
         if path.startswith("x-"):
             continue
         if not re.fullmatch(PATH, path):
             raise ValueError(f"OpenAPI: unsupported path {path!r}")
+        if not isinstance(item, dict):
+            raise ValueError(f"OpenAPI {path}: expected a Path Item mapping")
         for method, operation in item.items():
+            if not isinstance(method, str):
+                raise ValueError(f"OpenAPI {path}: unsupported Path Item key {method!r}")
             if method in PATH_ITEM_FIELDS or method.startswith("x-"):
                 continue
             if method not in METHODS or not isinstance(operation, dict):
                 raise ValueError(f"OpenAPI {path}: unsupported Path Item key {method!r}")
             operation_id = operation.get("operationId")
-            if not operation_id or operation_id in operations:
+            if not isinstance(operation_id, str) or not operation_id.strip() or operation_id in operations:
                 raise ValueError(f"OpenAPI {method.upper()} {path}: invalid or duplicate operationId")
             operations[operation_id] = (method.upper(), path)
     if not operations:
@@ -141,36 +152,87 @@ def fixture_bindings(source):
     return bindings
 
 
-# Baseline missing operations, grouped by the scope of the corresponding
-# packages in docs/07-engineering/tasks/. These are trace references, not waivers.
+# P0.3 baseline keyed by the exact OpenAPI operation ID, HTTP method and path.
+# TASK-* IDs refer to docs/07-engineering/tasks. P1.5, P1.9, and P3.1 refer to
+# the release execution plan (P3.1 is WS3-P1). None indicates an owner assignment
+# is still required for the contracted route.
 KNOWN_MISSING = {
-    "TASK-02-IDENTITY": """
-        archiveGroup archiveRepository closeAgentSession connectRepository
-        createGroup createServicePrincipal deregisterAgent getAgent getAgentSession
-        getProject heartbeatAgentSession listAgentSessions listChildAgents listCredentials
-        listGroups listProjectGrants listRepositories revokeServicePrincipal updateAgent
-        updateGroup updateMember updateProject
-    """,
-    "TASK-03-GATEWAY": "invokeRemoteMcp listAudit",
-    "TASK-04-COORDINATION": """
-        acquireTaskLocks archiveTask blockTask cancelTask failTask listTaskLocks listTaskResults
-        reopenTask retryTask unblockTask updateTask
-    """,
-    "TASK-05-RELIABILITY": """
-        ackInboxEvent decideSalvage getAgentControl getMessage getTaskCheckpoint handoffTask
-        listAgentControls listDeadLetters listMessages listSubscriptions listTaskCheckpoints
-        markInboxDelivered markInboxRead proposeSalvage reconcileTaskRecovery redriveDeadLetter
-        reportAgentControl requestAgentControl sendMessage subscribe unsubscribe
-    """,
-    "TASK-06-KNOWLEDGE-ARTIFACTS": """
-        abortArtifactUpload archiveArtifact archiveFolder createFolder getArtifact getArtifactUpload
-        listArtifacts listArtifactVersions listFolders listKnowledge listKnowledgeVersions
-        updateArtifact updateFolder
-    """,
-    None: """
-        exportAudit getWorkspaceCreationOperation listIntegrations listTimeline registerIntegration
-        reportIntegration updateIntegration
-    """,
+    ("abortArtifactUpload", "POST", "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/abort"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("ackInboxEvent", "POST", "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/ack"): 'TASK-05-RELIABILITY',
+    ("acquireTaskLocks", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
+    ("archiveArtifact", "POST", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/archive"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("archiveFolder", "POST", "/v1/workspaces/{workspace_id}/folders/{folder_id}/archive"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("archiveGroup", "POST", "/v1/workspaces/{workspace_id}/groups/{group_id}/archive"): 'TASK-02-IDENTITY',
+    ("archiveRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories/{repository_id}/archive"): 'TASK-02-IDENTITY',
+    ("archiveTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/archive"): 'TASK-04-COORDINATION',
+    ("blockTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/block"): 'TASK-04-COORDINATION',
+    ("cancelTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/cancel"): 'TASK-04-COORDINATION',
+    ("closeAgentSession", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/close"): 'TASK-02-IDENTITY',
+    ("connectRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories"): 'TASK-02-IDENTITY',
+    ("createFolder", "POST", "/v1/workspaces/{workspace_id}/folders"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("createGroup", "POST", "/v1/workspaces/{workspace_id}/groups"): 'TASK-02-IDENTITY',
+    ("createServicePrincipal", "POST", "/v1/workspaces/{workspace_id}/service-principals"): 'TASK-02-IDENTITY',
+    ("decideSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage/{salvage_id}/decide"): 'TASK-05-RELIABILITY',
+    ("deregisterAgent", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/deregister"): 'TASK-02-IDENTITY',
+    ("exportAudit", "GET", "/v1/workspaces/{workspace_id}/audit/export"): 'P1.5',
+    ("failTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/fail"): 'TASK-04-COORDINATION',
+    ("getAgent", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}"): 'TASK-02-IDENTITY',
+    ("getAgentControl", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}"): 'TASK-05-RELIABILITY',
+    ("getAgentSession", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}"): 'TASK-02-IDENTITY',
+    ("getArtifact", "GET", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("getArtifactUpload", "GET", "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("getMessage", "GET", "/v1/workspaces/{workspace_id}/messages/{message_id}"): 'TASK-05-RELIABILITY',
+    ("getProject", "GET", "/v1/workspaces/{workspace_id}/projects/{project_id}"): 'TASK-02-IDENTITY',
+    ("getTaskCheckpoint", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints/{checkpoint_id}"): 'TASK-05-RELIABILITY',
+    ("getWorkspaceCreationOperation", "GET", "/v1/workspace-creation-operations/{operation_id}"): 'P1.9',
+    ("handoffTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/handoff"): 'TASK-05-RELIABILITY',
+    ("heartbeatAgentSession", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/heartbeat"): 'TASK-02-IDENTITY',
+    ("invokeRemoteMcp", "POST", "/mcp"): 'TASK-03-GATEWAY',
+    ("listAgentControls", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
+    ("listAgentSessions", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions"): 'TASK-02-IDENTITY',
+    ("listArtifactVersions", "GET", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("listArtifacts", "GET", "/v1/workspaces/{workspace_id}/artifacts"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("listAudit", "GET", "/v1/workspaces/{workspace_id}/audit"): 'TASK-03-GATEWAY',
+    ("listChildAgents", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/children"): 'TASK-02-IDENTITY',
+    ("listCredentials", "GET", "/v1/workspaces/{workspace_id}/credentials"): 'TASK-02-IDENTITY',
+    ("listDeadLetters", "GET", "/v1/workspaces/{workspace_id}/events/dead-letters"): 'TASK-05-RELIABILITY',
+    ("listFolders", "GET", "/v1/workspaces/{workspace_id}/folders"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("listGroups", "GET", "/v1/workspaces/{workspace_id}/groups"): 'TASK-02-IDENTITY',
+    ("listIntegrations", "GET", "/v1/workspaces/{workspace_id}/integrations"): 'P1.5',
+    ("listKnowledge", "GET", "/v1/workspaces/{workspace_id}/knowledge"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("listKnowledgeVersions", "GET", "/v1/workspaces/{workspace_id}/knowledge/{knowledge_id}/versions"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("listMessages", "GET", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',
+    ("listProjectGrants", "GET", "/v1/workspaces/{workspace_id}/projects/{project_id}/grants"): 'TASK-02-IDENTITY',
+    ("listRepositories", "GET", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories"): 'TASK-02-IDENTITY',
+    ("listSubscriptions", "GET", "/v1/workspaces/{workspace_id}/subscriptions"): 'TASK-05-RELIABILITY',
+    ("listTaskCheckpoints", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints"): 'TASK-05-RELIABILITY',
+    ("listTaskLocks", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
+    ("listTaskResults", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/results"): 'TASK-04-COORDINATION',
+    ("listTimeline", "GET", "/v1/workspaces/{workspace_id}/timeline"): 'P1.5',
+    ("markInboxDelivered", "POST", "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/delivered"): 'TASK-05-RELIABILITY',
+    ("markInboxRead", "POST", "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/read"): 'TASK-05-RELIABILITY',
+    ("proposeSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage"): 'TASK-05-RELIABILITY',
+    ("reconcileTaskRecovery", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/reconcile"): 'TASK-05-RELIABILITY',
+    ("redriveDeadLetter", "POST", "/v1/workspaces/{workspace_id}/events/dead-letters/{dead_letter_id}/redrive"): 'TASK-05-RELIABILITY',
+    ("registerIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations"): 'P3.1',
+    ("reopenTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/reopen"): 'TASK-04-COORDINATION',
+    ("reportAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}/report"): 'TASK-05-RELIABILITY',
+    ("reportIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations/{integration_id}/report"): 'P3.1',
+    ("requestAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
+    ("retryTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/retry"): 'TASK-04-COORDINATION',
+    ("revokeServicePrincipal", "POST", "/v1/workspaces/{workspace_id}/service-principals/{principal_id}/revoke"): 'TASK-02-IDENTITY',
+    ("sendMessage", "POST", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',
+    ("subscribe", "POST", "/v1/workspaces/{workspace_id}/subscriptions"): 'TASK-05-RELIABILITY',
+    ("unblockTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/unblock"): 'TASK-04-COORDINATION',
+    ("unsubscribe", "POST", "/v1/workspaces/{workspace_id}/subscriptions/{subscription_id}/revoke"): 'TASK-05-RELIABILITY',
+    ("updateAgent", "PATCH", "/v1/workspaces/{workspace_id}/agents/{agent_id}"): 'TASK-02-IDENTITY',
+    ("updateArtifact", "PATCH", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("updateFolder", "PATCH", "/v1/workspaces/{workspace_id}/folders/{folder_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
+    ("updateGroup", "PATCH", "/v1/workspaces/{workspace_id}/groups/{group_id}"): 'TASK-02-IDENTITY',
+    ("updateIntegration", "PATCH", "/v1/workspaces/{workspace_id}/integrations/{integration_id}"): 'P3.1',
+    ("updateMember", "PATCH", "/v1/workspaces/{workspace_id}/members/{membership_id}"): 'TASK-02-IDENTITY',
+    ("updateProject", "PATCH", "/v1/workspaces/{workspace_id}/projects/{project_id}"): 'TASK-02-IDENTITY',
+    ("updateTask", "PATCH", "/v1/workspaces/{workspace_id}/tasks/{task_id}"): 'TASK-04-COORDINATION',
 }
 
 
@@ -199,25 +261,31 @@ def report(strict):
         source = read_source(HUB / f"{module}.rs")
         routes.update(builder_routes(source, function, f"{module}.rs::{function}"))
     bindings = fixture_bindings(read_source(HUB / "mcp.rs"))
-    missing_operations, missing_bindings = compare(operations, routes, bindings)
+    return report_comparison(operations, routes, bindings, strict)
 
-    baseline = {
-        operation_id: task
-        for task, operation_ids in KNOWN_MISSING.items()
-        for operation_id in operation_ids.split()
+
+def report_comparison(operations, routes, bindings, strict):
+    missing_operations, missing_bindings = compare(operations, routes, bindings)
+    gaps = {
+        (operation_id, method, path)
+        for operation_id, (method, path) in missing_operations.items()
     }
-    for operation_id, (method, path) in sorted(missing_operations.items()):
-        status = "NEW" if operation_id not in baseline else "KNOWN"
-        task = baseline.get(operation_id)
-        trace = f" [{task}]" if task else " [task trace unassigned]"
+    unexpected = gaps - KNOWN_MISSING.keys()
+    for operation_id, method, path in sorted(gaps):
+        gap = (operation_id, method, path)
+        status = "NEW" if gap in unexpected else "KNOWN"
+        trace = ""
+        if gap in KNOWN_MISSING:
+            task = KNOWN_MISSING[gap]
+            trace = f" [{task}]" if task else " [BLOCKED: owner must assign a backend task]"
         scope = " [HTTP MCP fixture only]" if (method, path) == ("POST", "/mcp") else ""
         print(f"{status} OpenAPI {method} {path} ({operation_id}){trace}{scope}")
     for tool, (operation_id, route) in sorted(missing_bindings.items()):
         target = " ".join(route) if route else "unknown OpenAPI operationId"
         print(f"NEW MCP fixture binding {tool} -> {operation_id}: {target}")
-    stale = baseline.keys() - missing_operations.keys()
-    for operation_id in sorted(stale):
-        print(f"STALE baseline entry: {operation_id}")
+    stale = KNOWN_MISSING.keys() - gaps
+    for operation_id, method, path in sorted(stale):
+        print(f"STALE baseline entry: {method} {path} ({operation_id})")
 
     print(f"OpenAPI operations: {len(operations)}; explicit production routes: {len(routes)}; "
           f"MCP fixture bindings: {len(bindings)}")
@@ -227,7 +295,6 @@ def report(strict):
         failed = bool(missing_operations or missing_bindings or stale)
         print(f"Strict parity {'FAIL' if failed else 'PASS'}")
     else:
-        unexpected = missing_operations.keys() - baseline.keys()
         failed = bool(unexpected or missing_bindings or stale)
         print(f"Baseline comparison {'FAIL' if failed else 'PASS'}")
     return int(failed)
