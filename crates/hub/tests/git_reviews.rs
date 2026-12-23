@@ -792,6 +792,127 @@ async fn git_reviews_product_path() {
     )
     .await;
     let read_auth = format!("Bearer {}", read_token["token"].as_str().unwrap());
+
+    // The project repository read has its own bounded cursor and projection.
+    let second_repo = Uuid::new_v4();
+    let archived_repo = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.repositories
+             (workspace_id, repository_id, name, revision, external_identity, archived_at)
+         VALUES ($1, $2, 'second', 2, 'https://private.example.test/repository', NULL),
+                ($1, $3, 'archived', 1, NULL, now())",
+    )
+    .bind(ws)
+    .bind(second_repo)
+    .bind(archived_repo)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.project_repositories (workspace_id, project_id, repository_id)
+         VALUES ($1, $2, $3), ($1, $2, $4)",
+    )
+    .bind(ws)
+    .bind(Uuid::parse_str(&project_id).unwrap())
+    .bind(second_repo)
+    .bind(archived_repo)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let repos =
+        |project: &str| format!("/v1/workspaces/{workspace}/projects/{project}/repositories");
+    let repo_path = repos(&project_id);
+    let first_path = format!("{repo_path}?limit=1");
+    let response = get(&first_path).await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let first = json_at(response, StatusCode::OK).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let next_path = format!("{first_path}&page_cursor={cursor}");
+    let next = json_at(get(&next_path).await.unwrap(), StatusCode::OK).await;
+    let mut expected = [(repository_id, "git", "1"), (second_repo, "second", "2")];
+    expected.sort_by_key(|(id, _, _)| *id);
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(id, name, revision)| {
+            json!({"repository_id":id,"project_id":project_id,"name":name,
+                "revision":revision,"status":"active"})
+        })
+        .collect();
+    assert_eq!(first, json!({"items":[expected[0]],"next_cursor":cursor}));
+    assert_eq!(next, json!({"items":[expected[1]],"next_cursor":null}));
+    assert_eq!(
+        json_at(get(&repo_path).await.unwrap(), StatusCode::OK).await,
+        json!({"items":expected,"next_cursor":null})
+    );
+    let hidden_repo_path = repos(&hidden_project.to_string());
+    assert_eq!(
+        json_at(
+            get(&format!("{hidden_repo_path}?limit=1&page_cursor={cursor}"))
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST
+        )
+        .await["error"]["code"],
+        "cursor_invalid"
+    );
+    assert_eq!(
+        json_at(
+            get(&repos(&Uuid::new_v4().to_string())).await.unwrap(),
+            StatusCode::NOT_FOUND
+        )
+        .await["error"]["code"],
+        "not_found"
+    );
+
+    let projects_only = human(
+        format!("/v1/workspaces/{workspace}/credentials"),
+        json!({"principal_id":agent_a,"authority":{"scopes":["projects.read"]},"expires_at":expiry()}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let both_reads = human(
+        format!("/v1/workspaces/{workspace}/credentials"),
+        json!({"principal_id":agent_a,"authority":{"scopes":["projects.read","git.read"]},"expires_at":expiry()}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let bearer_get = |path: &str, auth: &str| {
+        hub.client
+            .get(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", auth)
+            .send()
+    };
+    let projects_auth = format!("Bearer {}", projects_only["token"].as_str().unwrap());
+    for auth in [&read_auth, &projects_auth] {
+        assert_eq!(
+            json_at(
+                bearer_get(&repo_path, auth).await.unwrap(),
+                StatusCode::FORBIDDEN
+            )
+            .await["error"]["code"],
+            "permission_denied"
+        );
+    }
+    let combined_auth = format!("Bearer {}", both_reads["token"].as_str().unwrap());
+    assert_eq!(
+        json_at(
+            bearer_get(&repo_path, &combined_auth).await.unwrap(),
+            StatusCode::OK
+        )
+        .await,
+        json!({"items":expected,"next_cursor":null})
+    );
+    for (path, status, code) in [
+        (&hidden_repo_path, StatusCode::NOT_FOUND, "not_found"),
+        (&next_path, StatusCode::BAD_REQUEST, "cursor_invalid"),
+    ] {
+        assert_eq!(
+            json_at(bearer_get(path, &combined_auth).await.unwrap(), status).await["error"]["code"],
+            code
+        );
+    }
+
     let read_as_agent = |path: &str| {
         hub.client
             .get(format!("{}{path}", hub.base))
@@ -814,6 +935,10 @@ async fn git_reviews_product_path() {
         )
     };
     let agent_grant = grant_to_agent().await;
+    assert_eq!(
+        json_at(get(&next_path).await.unwrap(), StatusCode::CONFLICT).await["error"]["code"],
+        "scope_changed"
+    );
     let masked = json_at(
         read_as_agent(&restricted_path).await.unwrap(),
         StatusCode::OK,
@@ -920,6 +1045,14 @@ async fn git_reviews_product_path() {
     let other_ops = format!(
         "/v1/workspaces/{}/git/operations",
         other["workspace_id"].as_str().unwrap()
+    );
+    let other_repos = format!(
+        "/v1/workspaces/{}/projects/{project_id}/repositories",
+        other["workspace_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        json_at(get(&other_repos).await.unwrap(), StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
     );
     assert_eq!(
         json_at(get(&other_ops).await.unwrap(), StatusCode::OK).await,

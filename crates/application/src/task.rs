@@ -224,6 +224,9 @@ pub enum TaskCollection {
     Project {
         project_id: [u8; 16],
     },
+    Repositories {
+        project_id: [u8; 16],
+    },
     ExternalOperations {
         project_id: Option<[u8; 16]>,
         task_id: Option<[u8; 16]>,

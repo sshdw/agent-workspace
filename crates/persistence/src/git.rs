@@ -113,6 +113,47 @@ async fn projects_for_repo(
     .map_err(task::unavailable)
 }
 
+/// The requested project must already have passed the collection disclosure gate.
+pub(crate) async fn repository_page_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    project: Uuid,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<(Uuid, Value)>, TaskFailure> {
+    let rows = sqlx::query_as::<_, (Uuid, String, i64)>(
+        "SELECT r.repository_id, r.name, r.revision
+         FROM aw.project_repositories pr
+         JOIN aw.repositories r USING (workspace_id, repository_id)
+         WHERE pr.workspace_id = $1 AND pr.project_id = $2 AND r.archived_at IS NULL
+           AND char_length(r.name) BETWEEN 1 AND 200
+           AND ($3::uuid IS NULL OR pr.repository_id > $3)
+         ORDER BY pr.repository_id LIMIT $4",
+    )
+    .bind(workspace)
+    .bind(project)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, revision)| {
+            (
+                id,
+                json!({
+                    "repository_id": id,
+                    "project_id": project,
+                    "name": name,
+                    "revision": revision.to_string(),
+                    "status": "active",
+                }),
+            )
+        })
+        .collect())
+}
+
 async fn choose_project(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
