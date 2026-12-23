@@ -917,6 +917,7 @@ fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
 enum CollectionRoute {
     Inbox,
     Projects,
+    Project(Uuid),
     ExternalOperations,
     Agents,
     Tasks,
@@ -982,6 +983,23 @@ pub(super) async fn list_projects(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Projects)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn get_project(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, project_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::Project(page_uuid(&project_id)?),
+            ))
+        },
+    );
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1093,6 +1111,7 @@ async fn list_page(
         route,
         CollectionRoute::Inbox
             | CollectionRoute::Projects
+            | CollectionRoute::Project(_)
             | CollectionRoute::ExternalOperations
             | CollectionRoute::Recoveries(_)
     )
@@ -1143,6 +1162,10 @@ fn page_command(
         TaskCollection::Inbox
     } else if matches!(route, CollectionRoute::Projects) {
         TaskCollection::Projects
+    } else if let CollectionRoute::Project(project_id) = route {
+        TaskCollection::Project {
+            project_id: *project_id.as_bytes(),
+        }
     } else if matches!(route, CollectionRoute::ExternalOperations) {
         TaskCollection::ExternalOperations {
             project_id: params.remove("project_id").map(parse_id).transpose()?,
@@ -1208,14 +1231,18 @@ fn page_command(
             },
         }
     };
-    let limit = page_limit(
-        params
-            .remove("limit")
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| invalid)?,
-    )?;
-    let cursor = params.remove("page_cursor").map(str::to_owned);
+    let (limit, cursor) = if matches!(route, CollectionRoute::Project(_)) {
+        (1, None)
+    } else {
+        let limit = page_limit(
+            params
+                .remove("limit")
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| invalid)?,
+        )?;
+        (limit, params.remove("page_cursor").map(str::to_owned))
+    };
     if !params.is_empty() {
         return Err(invalid);
     }

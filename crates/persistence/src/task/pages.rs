@@ -90,6 +90,7 @@ impl Page {
         let scope = match &command.target {
             TaskCollection::Inbox => json!(["inbox"]),
             TaskCollection::Projects => json!(["projects"]),
+            TaskCollection::Project { project_id } => json!(["project", project_id]),
             TaskCollection::ExternalOperations {
                 project_id,
                 task_id,
@@ -161,7 +162,7 @@ impl Page {
         let read = match &self.target {
             TaskCollection::Recoveries { .. } => Action::RecoveryRead,
             TaskCollection::Inbox => Action::InboxRead,
-            TaskCollection::Projects => Action::ProjectsRead,
+            TaskCollection::Projects | TaskCollection::Project { .. } => Action::ProjectsRead,
             TaskCollection::ExternalOperations { .. } => Action::GitRead,
             TaskCollection::Agents { .. } => Action::AgentsRead,
             TaskCollection::Search { .. } => Action::WorkspaceRead,
@@ -207,6 +208,7 @@ impl Page {
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
             TaskCollection::Projects => None,
+            TaskCollection::Project { project_id } => Some(uuid_of(*project_id)),
             TaskCollection::ExternalOperations {
                 project_id,
                 task_id,
@@ -268,6 +270,7 @@ impl Page {
             if matches!(
                 self.target,
                 TaskCollection::Projects
+                    | TaskCollection::Project { .. }
                     | TaskCollection::ExternalOperations { .. }
                     | TaskCollection::Recoveries { .. }
             ) {
@@ -411,6 +414,15 @@ impl Page {
             .map(|raw| page.decode(raw))
             .transpose()?;
         match &self.target {
+            TaskCollection::Project { .. } => {
+                let rows =
+                    crate::identity::project_page_rows(tx, self.workspace, &projects, None, 1)
+                        .await?;
+                rows.into_iter()
+                    .next()
+                    .map(|(_, project)| project.to_string())
+                    .ok_or(TaskFailure::NotFound)
+            }
             TaskCollection::Projects
             | TaskCollection::ExternalOperations { .. }
             | TaskCollection::Recoveries { .. } => {
