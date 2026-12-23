@@ -2,7 +2,8 @@
 
 From the repo root: python -B tests/stage0/check_route_parity.py [--strict]
 Default mode checks for drift from the recorded baseline. Strict mode fails
-on all missing operations or bindings. Unknown source shapes exit 2.
+on all missing operations or bindings. Undocumented production routes fail
+in both modes. Unknown source shapes exit 2.
 This checks explicit method/path declarations without starting the Hub.
 """
 import argparse
@@ -244,7 +245,8 @@ def compare(operations, routes, bindings):
         for tool, operation_id in bindings.items()
         if operations.get(operation_id) not in routes
     }
-    return missing_operations, missing_bindings
+    undocumented_routes = routes.difference(operations.values())
+    return missing_operations, missing_bindings, undocumented_routes
 
 
 def read_source(path):
@@ -264,7 +266,7 @@ def report(strict):
 
 
 def report_comparison(operations, routes, bindings, strict):
-    missing_operations, missing_bindings = compare(operations, routes, bindings)
+    missing_operations, missing_bindings, undocumented_routes = compare(operations, routes, bindings)
     gaps = {
         (operation_id, method, path)
         for operation_id, (method, path) in missing_operations.items()
@@ -279,6 +281,8 @@ def report_comparison(operations, routes, bindings, strict):
             trace = f" [{task}]" if task else " [BLOCKED: owner must assign a backend task]"
         scope = " [HTTP MCP fixture only]" if (method, path) == ("POST", "/mcp") else ""
         print(f"{status} OpenAPI {method} {path} ({operation_id}){trace}{scope}")
+    for method, path in sorted(undocumented_routes):
+        print(f"NEW undocumented production route: {method} {path}")
     for tool, (operation_id, route) in sorted(missing_bindings.items()):
         target = " ".join(route) if route else "unknown OpenAPI operationId"
         print(f"NEW MCP fixture binding {tool} -> {operation_id}: {target}")
@@ -289,12 +293,13 @@ def report_comparison(operations, routes, bindings, strict):
     print(f"OpenAPI operations: {len(operations)}; explicit production routes: {len(routes)}; "
           f"MCP fixture bindings: {len(bindings)}")
     print(f"Missing OpenAPI routes: {len(missing_operations)}; "
-          f"MCP fixture bindings without a REST route: {len(missing_bindings)}")
+          f"MCP fixture bindings without a REST route: {len(missing_bindings)}; "
+          f"Undocumented production routes: {len(undocumented_routes)}")
+    failed = bool(unexpected or missing_bindings or stale or undocumented_routes)
     if strict:
-        failed = bool(missing_operations or missing_bindings or stale)
+        failed = failed or bool(missing_operations)
         print(f"Strict parity {'FAIL' if failed else 'PASS'}")
     else:
-        failed = bool(unexpected or missing_bindings or stale)
         print(f"Baseline comparison {'FAIL' if failed else 'PASS'}")
     return int(failed)
 
