@@ -44,6 +44,7 @@ pub struct TaskAdapter {
 #[derive(Default)]
 pub struct LeaseExpiryScan {
     after: Option<(OffsetDateTime, Uuid, Uuid)>,
+    through: Option<OffsetDateTime>,
 }
 
 impl TaskAdapter {
@@ -58,10 +59,13 @@ impl TaskAdapter {
         scan: &mut LeaseExpiryScan,
     ) -> Result<usize, TaskFailure> {
         const BATCH: i64 = 32;
-        let candidates: Vec<(OffsetDateTime, Uuid, Uuid, Uuid)> = sqlx::query_as(
-            "SELECT expires_at, workspace_id, task_id, lease_id
+        // Freeze the sweep at the first page's database time. Newly due leases
+        // cannot keep extending the range ahead of an earlier failed candidate.
+        let candidates: Vec<(OffsetDateTime, Uuid, Uuid, Uuid, OffsetDateTime)> = sqlx::query_as(
+            "SELECT expires_at, workspace_id, task_id, lease_id, sweep.cutoff
              FROM aw.task_leases
-             WHERE ended_at IS NULL AND expires_at <= statement_timestamp()
+             CROSS JOIN (SELECT COALESCE($5::timestamptz, statement_timestamp()) AS cutoff) sweep
+             WHERE ended_at IS NULL AND expires_at <= sweep.cutoff
                AND (expires_at, workspace_id, task_id) >
                    (COALESCE($1::timestamptz, '-infinity'::timestamptz), $2, $3)
              ORDER BY expires_at, workspace_id, task_id LIMIT $4",
@@ -70,13 +74,17 @@ impl TaskAdapter {
         .bind(scan.after.map(|key| key.1))
         .bind(scan.after.map(|key| key.2))
         .bind(BATCH)
+        .bind(scan.through)
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;
         let last_page = candidates.len() < BATCH as usize;
         let mut expired = 0;
         let mut failure = None;
-        for (deadline, workspace, task, lease) in candidates {
+        for (deadline, workspace, task, lease, cutoff) in candidates {
+            // Advance before the await so a cancelled tick can move past a
+            // blocked clock. Any uncommitted candidate returns on the next sweep.
+            scan.through = Some(cutoff);
             scan.after = Some((deadline, workspace, task));
             match self.expire_candidate(workspace, task, lease).await {
                 Ok(true) => expired += 1,
@@ -85,7 +93,7 @@ impl TaskAdapter {
             }
         }
         if last_page {
-            scan.after = None;
+            *scan = LeaseExpiryScan::default();
         }
         failure.map_or(Ok(expired), Err)
     }

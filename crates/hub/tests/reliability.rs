@@ -1127,6 +1127,21 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
             Uuid::parse_str(&release_id).unwrap(),
         )
         .await;
+    // Claim before the replay checks log out the browser session. Stop the
+    // serving Hub so its worker cannot race the controlled scan below.
+    let mut tasks = Vec::new();
+    for i in 0..65 {
+        let title = format!("Sweep {i}");
+        let task = make_task(&hub, &cookie, &csrf, &workspace, &project_id, &title).await;
+        claim(&hub, &cookie, &csrf, &workspace, &task).await;
+        tasks.push(Uuid::parse_str(&task).unwrap());
+    }
+    drop(hub);
+    tasks.sort_unstable();
+    fixture
+        .expiry_sweep_retries(&tasks, runtime_url.as_str())
+        .await;
+
     fixture.events(&db, proof, cursor).await;
     fixture.finite_responses().await;
     let agent = Uuid::parse_str(&agent_id).unwrap();
@@ -1178,6 +1193,100 @@ struct Transport<'a> {
 }
 
 impl Transport<'_> {
+    async fn expiry_sweep_retries(&self, tasks: &[Uuid], runtime: &str) {
+        // Equal deadlines put the 33 original candidates in task ID order.
+        let (original, later) = tasks.split_at(33);
+        sqlx::query(
+            "UPDATE aw.task_leases SET issued_at = now() - interval '2 seconds',
+                expires_at = CASE WHEN task_id = ANY($2) THEN now() - interval '1 second'
+                                  ELSE now() + interval '2 minutes' END
+             WHERE workspace_id = $1 AND task_id = ANY($3) AND ended_at IS NULL",
+        )
+        .bind(self.workspace)
+        .bind(original)
+        .bind(tasks)
+        .execute(self.admin)
+        .await
+        .unwrap();
+
+        // Cancel the first tick only once its oldest candidate is waiting.
+        let mut scan = LeaseExpiryScan::default();
+        let mut clock = self.admin.begin().await.unwrap();
+        let blocker = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE",
+        )
+        .bind(self.workspace)
+        .fetch_one(&mut *clock)
+        .await
+        .unwrap();
+        tokio::select! {
+            result = self.tasks.expire_due_leases(&mut scan) => panic!("unexpected tick: {result:?}"),
+            _ = self.wait_for_reader(blocker, "%workspace_clocks%FOR UPDATE%") => {}
+        }
+        clock.rollback().await.unwrap();
+
+        // The next full page's first lease hits a real lock timeout. Other
+        // candidates can commit, and the error must remain observable.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(runtime)
+            .await
+            .unwrap();
+        admin_stmt(&pool, "SET lock_timeout = '100ms'").await;
+        let scanner = TaskAdapter::new(pool);
+        let mut lock = self.admin.begin().await.unwrap();
+        sqlx::query(
+            "SELECT 1 FROM aw.task_leases WHERE workspace_id = $1 AND task_id = $2 FOR UPDATE",
+        )
+        .bind(self.workspace)
+        .bind(original[1])
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+        assert!(matches!(
+            timeout(WAIT, scanner.expire_due_leases(&mut scan))
+                .await
+                .unwrap(),
+            Err(TaskFailure::Unavailable)
+        ));
+        lock.rollback().await.unwrap();
+        let pending: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT task_id FROM aw.task_leases
+             WHERE workspace_id = $1 AND task_id = ANY($2) AND ended_at IS NULL ORDER BY task_id",
+        )
+        .bind(self.workspace)
+        .bind(original)
+        .fetch_all(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(pending, original[..2]);
+
+        // A fresh full page becomes due after the sweep began. It must not
+        // postpone wrapping to the cancelled and failed candidates.
+        sqlx::query(
+            "UPDATE aw.task_leases SET expires_at = statement_timestamp()
+             WHERE workspace_id = $1 AND task_id = ANY($2) AND ended_at IS NULL",
+        )
+        .bind(self.workspace)
+        .bind(later)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(scanner.expire_due_leases(&mut scan).await.unwrap(), 0);
+        assert_eq!(scanner.expire_due_leases(&mut scan).await.unwrap(), 32);
+        let retried: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.task_leases
+             WHERE workspace_id = $1 AND task_id = ANY($2) AND state = 'expired'",
+        )
+        .bind(self.workspace)
+        .bind(&original[..2])
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(retried, 2);
+        assert_eq!(scanner.expire_due_leases(&mut scan).await.unwrap(), 2);
+    }
+
     async fn stale_expiry_candidates(&self) {
         let mut clock = self.admin.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE")
