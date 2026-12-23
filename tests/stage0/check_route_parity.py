@@ -183,7 +183,6 @@ KNOWN_MISSING = {
     ("getArtifact", "GET", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("getArtifactUpload", "GET", "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("getMessage", "GET", "/v1/workspaces/{workspace_id}/messages/{message_id}"): 'TASK-05-RELIABILITY',
-    ("getProject", "GET", "/v1/workspaces/{workspace_id}/projects/{project_id}"): 'TASK-02-IDENTITY',
     ("getTaskCheckpoint", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints/{checkpoint_id}"): 'TASK-05-RELIABILITY',
     ("getWorkspaceCreationOperation", "GET", "/v1/workspace-creation-operations/{operation_id}"): 'P1.9',
     ("handoffTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/handoff"): 'TASK-05-RELIABILITY',

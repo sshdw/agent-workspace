@@ -594,6 +594,11 @@ async fn identity_auth_acl_and_revocation() {
             .header("Cookie", session)
             .send()
     };
+    let get_project = |workspace: &str, project: Uuid, session: &str| {
+        hub.get(&format!("/v1/workspaces/{workspace}/projects/{project}"))
+            .header("Cookie", session)
+            .send()
+    };
     let first = json_ok(
         get_projects("?limit=1", &cookie).await.unwrap(),
         StatusCode::OK,
@@ -607,6 +612,31 @@ async fn identity_auth_acl_and_revocation() {
         })
     );
     assert!(!first.to_string().contains("private_note"));
+    let direct = get_project(&workspace_a, public_one, &cookie)
+        .await
+        .unwrap();
+    assert!(direct.headers().contains_key("x-request-id"));
+    assert_eq!(json_ok(direct, StatusCode::OK).await, first["items"][0]);
+    let other = json_ok(
+        get_project(&workspace_b, public_one, &cookie)
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(other["name"], "Other workspace");
+    for (workspace, project, session) in [
+        (workspace_a.as_str(), hidden, cookie.as_str()),
+        (workspace_b.as_str(), public_two, cookie.as_str()),
+        (workspace_b.as_str(), public_one, member_cookie.as_str()),
+    ] {
+        json_error(
+            get_project(workspace, project, session).await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
     let cursor = first["next_cursor"].as_str().unwrap();
     let next = json_ok(
         get_projects(&format!("?limit=1&page_cursor={cursor}"), &cookie)
@@ -667,6 +697,16 @@ async fn identity_auth_acl_and_revocation() {
     .await;
     assert_eq!(granted["items"].as_array().unwrap().len(), 3);
     assert_eq!(granted["items"][1]["project_id"], hidden.to_string());
+    assert_eq!(
+        json_ok(
+            get_project(&workspace_a, hidden, &member_cookie)
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await,
+        granted["items"][1]
+    );
     let grant_id = grant["project_grant_id"].as_str().unwrap();
     json_ok(
         hub.post(&format!("{grant_url}/{grant_id}/revoke"))
@@ -687,6 +727,14 @@ async fn identity_auth_acl_and_revocation() {
     .await;
     assert_eq!(revoked["items"].as_array().unwrap().len(), 2);
     assert!(!revoked.to_string().contains(&hidden.to_string()));
+    json_error(
+        get_project(&workspace_a, hidden, &member_cookie)
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
 
     let members = hub
         .get(&format!("/v1/workspaces/{workspace_a}/members"))
