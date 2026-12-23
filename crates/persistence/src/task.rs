@@ -40,9 +40,76 @@ pub struct TaskAdapter {
     pool: PgPool,
 }
 
+/// Scheduling hint only. Restarting a scan from the oldest deadline is safe.
+#[derive(Default)]
+pub struct LeaseExpiryScan {
+    after: Option<(OffsetDateTime, Uuid, Uuid)>,
+}
+
 impl TaskAdapter {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Scan one page of the expiry index without locking leases ahead of their
+    /// workspace clocks. A bad row or a busy clock must not pin the first page.
+    pub async fn expire_due_leases(
+        &self,
+        scan: &mut LeaseExpiryScan,
+    ) -> Result<usize, TaskFailure> {
+        const BATCH: i64 = 32;
+        let candidates: Vec<(OffsetDateTime, Uuid, Uuid, Uuid)> = sqlx::query_as(
+            "SELECT expires_at, workspace_id, task_id, lease_id
+             FROM aw.task_leases
+             WHERE ended_at IS NULL AND expires_at <= statement_timestamp()
+               AND (expires_at, workspace_id, task_id) >
+                   (COALESCE($1::timestamptz, '-infinity'::timestamptz), $2, $3)
+             ORDER BY expires_at, workspace_id, task_id LIMIT $4",
+        )
+        .bind(scan.after.map(|key| key.0))
+        .bind(scan.after.map(|key| key.1))
+        .bind(scan.after.map(|key| key.2))
+        .bind(BATCH)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let last_page = candidates.len() < BATCH as usize;
+        let mut expired = 0;
+        let mut failure = None;
+        for (deadline, workspace, task, lease) in candidates {
+            scan.after = Some((deadline, workspace, task));
+            match self.expire_candidate(workspace, task, lease).await {
+                Ok(true) => expired += 1,
+                Ok(false) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        if last_page {
+            scan.after = None;
+        }
+        failure.map_or(Ok(expired), Err)
+    }
+
+    async fn expire_candidate(
+        &self,
+        workspace_id: Uuid,
+        task_id: Uuid,
+        lease_id: Uuid,
+    ) -> Result<bool, TaskFailure> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        lock_clock(&mut tx, workspace_id, true).await?;
+        let at = decision_time(&mut tx).await?;
+        let Some(rows) =
+            expire_matching_lease(&mut tx, workspace_id, task_id, Some(lease_id), at).await?
+        else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(false);
+        };
+        outbox::insert_lease_expiry(&mut tx, workspace_id, lease_id, at, &outbox_facts(&rows))
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(true)
     }
 }
 
@@ -915,17 +982,7 @@ async fn commit_effect(
     )
     .await
     .map_err(unavailable)?;
-    let facts: Vec<Fact<'_>> = effect
-        .facts
-        .iter()
-        .map(|fact| Fact {
-            event_type: fact.0,
-            aggregate_type: fact.1,
-            aggregate_id: fact.2,
-            aggregate_version: fact.3,
-            change: fact.4,
-        })
-        .collect();
+    let facts = outbox_facts(&effect.facts);
     outbox::insert_facts(
         &mut tx,
         outbox::OutboxWrite {
@@ -1029,6 +1086,18 @@ struct ClosedAttempt {
 }
 
 type FactRow = (&'static str, &'static str, Uuid, i64, &'static str);
+
+fn outbox_facts<'a>(rows: &[(&'a str, &'a str, Uuid, i64, &'a str)]) -> Vec<Fact<'a>> {
+    rows.iter()
+        .map(|fact| Fact {
+            event_type: fact.0,
+            aggregate_type: fact.1,
+            aggregate_id: fact.2,
+            aggregate_version: fact.3,
+            change: fact.4,
+        })
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn close_lease(
@@ -1237,10 +1306,20 @@ async fn expire_if_due(
     task_id: Uuid,
     at: OffsetDateTime,
 ) -> Result<Option<Vec<FactRow>>, TaskFailure> {
+    expire_matching_lease(tx, workspace_id, task_id, None, at).await
+}
+
+async fn expire_matching_lease(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    expected_lease: Option<Uuid>,
+    at: OffsetDateTime,
+) -> Result<Option<Vec<FactRow>>, TaskFailure> {
     let Some(lease) = live_lease(tx, workspace_id, task_id).await? else {
         return Ok(None);
     };
-    if lease.expires_at > at {
+    if expected_lease.is_some_and(|id| id != lease.lease_id) || lease.expires_at > at {
         return Ok(None);
     }
     finish_loss(
@@ -3775,7 +3854,9 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
         )
         .await;
     }
-    let _ = expire_if_due(&mut tx, workspace_id, task_id, at).await?;
+    let mut facts = expire_if_due(&mut tx, workspace_id, task_id, at)
+        .await?
+        .unwrap_or_default();
     let lease = live_lease(&mut tx, workspace_id, task_id).await?;
     let (retained, renew_until, recovery_id, next_state) =
         if command.disposition == "release_for_recovery" {
@@ -3812,6 +3893,7 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
     .map_err(unavailable)?;
     let revision =
         save_revision(&mut tx, workspace_id, task_id, at, next_state, recovery_id).await?;
+    facts.push(("task.changed", "task", task_id, revision, "updated"));
     let record = load_task(&mut tx, workspace_id, task_id, false)
         .await?
         .ok_or(TaskFailure::Unavailable)?;
@@ -3833,7 +3915,7 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
             action: "tasks.pause",
             version: revision,
             session_id: None,
-            facts: vec![("task.changed", "task", task_id, revision, "updated")],
+            facts,
         },
         at,
     )
