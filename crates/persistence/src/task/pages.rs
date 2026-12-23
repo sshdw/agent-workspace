@@ -91,6 +91,7 @@ impl Page {
             TaskCollection::Inbox => json!(["inbox"]),
             TaskCollection::Projects => json!(["projects"]),
             TaskCollection::Project { project_id } => json!(["project", project_id]),
+            TaskCollection::Repositories { project_id } => json!(["repositories", project_id]),
             TaskCollection::ExternalOperations {
                 project_id,
                 task_id,
@@ -159,16 +160,17 @@ impl Page {
         deadline: &mut OffsetDateTime,
     ) -> Result<String, TaskFailure> {
         let is_search = matches!(&self.target, TaskCollection::Search { .. });
-        let read = match &self.target {
-            TaskCollection::Recoveries { .. } => Action::RecoveryRead,
-            TaskCollection::Inbox => Action::InboxRead,
-            TaskCollection::Projects | TaskCollection::Project { .. } => Action::ProjectsRead,
-            TaskCollection::ExternalOperations { .. } => Action::GitRead,
-            TaskCollection::Agents { .. } => Action::AgentsRead,
-            TaskCollection::Search { .. } => Action::WorkspaceRead,
-            TaskCollection::Tasks { .. } | TaskCollection::Reviews { .. } => Action::TasksRead,
+        let reads: &[Action] = match &self.target {
+            TaskCollection::Recoveries { .. } => &[Action::RecoveryRead],
+            TaskCollection::Inbox => &[Action::InboxRead],
+            TaskCollection::Projects | TaskCollection::Project { .. } => &[Action::ProjectsRead],
+            TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
+            TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
+            TaskCollection::Agents { .. } => &[Action::AgentsRead],
+            TaskCollection::Search { .. } => &[Action::WorkspaceRead],
+            TaskCollection::Tasks { .. } | TaskCollection::Reviews { .. } => &[Action::TasksRead],
         };
-        if !access.allows(read) {
+        if reads.iter().any(|action| !access.allows(*action)) {
             return Err(TaskFailure::PermissionDenied);
         }
         let mut authority = self.authority.clone();
@@ -208,7 +210,8 @@ impl Page {
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
             TaskCollection::Projects => None,
-            TaskCollection::Project { project_id } => Some(uuid_of(*project_id)),
+            TaskCollection::Project { project_id }
+            | TaskCollection::Repositories { project_id } => Some(uuid_of(*project_id)),
             TaskCollection::ExternalOperations {
                 project_id,
                 task_id,
@@ -271,6 +274,7 @@ impl Page {
                 self.target,
                 TaskCollection::Projects
                     | TaskCollection::Project { .. }
+                    | TaskCollection::Repositories { .. }
                     | TaskCollection::ExternalOperations { .. }
                     | TaskCollection::Recoveries { .. }
             ) {
@@ -282,7 +286,7 @@ impl Page {
                     if matches!(self.target, TaskCollection::Recoveries { .. }) {
                         &[Action::RecoveryRead, Action::TasksRead]
                     } else {
-                        std::slice::from_ref(&read)
+                        reads
                     },
                     at,
                     deadline,
@@ -424,6 +428,7 @@ impl Page {
                     .ok_or(TaskFailure::NotFound)
             }
             TaskCollection::Projects
+            | TaskCollection::Repositories { .. }
             | TaskCollection::ExternalOperations { .. }
             | TaskCollection::Recoveries { .. } => {
                 let until = after.as_ref().map_or(self.agent_cursor_until, |k| k.1);
@@ -438,6 +443,16 @@ impl Page {
                             tx,
                             self.workspace,
                             &projects,
+                            after_id,
+                            self.limit + 1,
+                        )
+                        .await?
+                    }
+                    TaskCollection::Repositories { project_id } => {
+                        crate::git::repository_page_rows(
+                            tx,
+                            self.workspace,
+                            uuid_of(*project_id),
                             after_id,
                             self.limit + 1,
                         )
