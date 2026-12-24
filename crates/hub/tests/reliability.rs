@@ -606,50 +606,182 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         "precondition_required"
     );
 
-    let checkpoint = hub
-        .client
-        .post(format!(
-            "{}/v1/workspaces/{workspace}/tasks/{task_id}/checkpoints",
+    async fn checkpoint_response(response: reqwest::Response, status: StatusCode) -> Value {
+        let actual = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(actual, status, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    let checkpoints_uri = |workspace: &str, task: &str| {
+        format!(
+            "{}/v1/workspaces/{workspace}/tasks/{task}/checkpoints",
             hub.base
-        ))
-        .header("X-AW-Version", "1.0")
-        .header("Content-Type", "application/json")
-        .header("Origin", ORIGIN)
-        .header("Cookie", &cookie)
-        .header("X-AW-CSRF", &csrf)
-        .header("Idempotency-Key", Uuid::new_v4().to_string())
-        .json(&json!({
-            "ownership": {
-                "attempt_id": attempt_id,
-                "lease_id": lease_id,
-                "generation": "1"
-            },
-            "expected_revision": claimed["task"]["revision"],
-            "completed": ["claimed"],
-            "current": "checkpoint without bytes",
-            "remaining": ["recover"],
-            "dirty_state": "unknown"
-        }))
-        .send()
+        )
+    };
+    let checkpoints = checkpoints_uri(&workspace, &task_id);
+    let save_checkpoint = |revision: Value, progress: &str, dirty_state: &str, blocker: Value| {
+        hub.client
+            .post(&checkpoints)
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "ownership": {
+                    "attempt_id": attempt_id,
+                    "lease_id": lease_id,
+                    "generation": "1"
+                },
+                "expected_revision": revision,
+                "completed": ["claimed"],
+                "current": progress,
+                "remaining": ["recover"],
+                "dirty_state": dirty_state,
+                "blocker": blocker,
+            }))
+            .send()
+    };
+    let checkpoint = checkpoint_response(
+        save_checkpoint(
+            claimed["task"]["revision"].clone(),
+            "checkpoint without bytes",
+            "unknown",
+            Value::Null,
+        )
         .await
-        .unwrap();
-    let checkpoint = json_at(checkpoint, StatusCode::CREATED).await;
+        .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
     assert_eq!(checkpoint["attempt_id"], attempt_id);
     assert_eq!(checkpoint["generation"], "1");
     assert_eq!(checkpoint["completeness"], "unknown");
     assert!(checkpoint.get("git").is_none());
     assert!(checkpoint.get("artifacts").is_none());
-    let bound: (String, i64) = sqlx::query_as(
-        "SELECT attempt_id::text, generation FROM aw.checkpoints
-         WHERE workspace_id = $1 AND checkpoint_id = $2",
+    let workspace_id = Uuid::parse_str(&workspace).unwrap();
+    let bound: (String, i64, i64) = sqlx::query_as(
+        "SELECT c.attempt_id::text, c.generation, t.revision
+         FROM aw.checkpoints c JOIN aw.tasks t USING (workspace_id, task_id)
+         WHERE c.workspace_id = $1 AND c.checkpoint_id = $2",
     )
-    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(workspace_id)
     .bind(Uuid::parse_str(checkpoint["checkpoint_id"].as_str().unwrap()).unwrap())
     .fetch_one(&admin)
     .await
     .unwrap();
     assert_eq!(bound.0, attempt_id);
     assert_eq!(bound.1, 1);
+    let newer = checkpoint_response(
+        save_checkpoint(
+            json!(bound.2.to_string()),
+            "identified work that needs recovery",
+            "unavailable",
+            json!("missing bytes"),
+        )
+        .await
+        .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(newer["revision"], "2");
+    assert_eq!(newer["completeness"], "partial");
+    let mut expected = [newer, checkpoint];
+    for row in &mut expected {
+        assert!(row["author"].is_object());
+        row["author"] = Value::Null;
+    }
+    let get_checkpoints = |path: &str| {
+        hub.client
+            .get(path)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &cookie)
+            .send()
+    };
+    let first_uri = format!("{checkpoints}?limit=1");
+    let first = get_checkpoints(&first_uri).await.unwrap();
+    assert_eq!(first.headers()["cache-control"], "no-store");
+    let first = checkpoint_response(first, StatusCode::OK).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(first["items"], json!([expected[0]]));
+    let continuation = format!("{first_uri}&page_cursor={cursor}");
+    assert_eq!(
+        checkpoint_response(
+            get_checkpoints(&continuation).await.unwrap(),
+            StatusCode::OK
+        )
+        .await,
+        json!({"items": [expected[1]], "next_cursor": null}),
+    );
+    assert_eq!(
+        checkpoint_response(get_checkpoints(&checkpoints).await.unwrap(), StatusCode::OK).await,
+        json!({"items": expected, "next_cursor": null}),
+    );
+    let empty_uri = checkpoints_uri(&workspace, &release_id);
+    assert_eq!(
+        checkpoint_response(get_checkpoints(&empty_uri).await.unwrap(), StatusCode::OK).await,
+        json!({"items": [], "next_cursor": null}),
+    );
+    for path in [
+        format!("{empty_uri}?limit=1&page_cursor={cursor}"),
+        format!("{checkpoints}?limit=2&page_cursor={cursor}"),
+    ] {
+        assert_eq!(
+            checkpoint_response(
+                get_checkpoints(&path).await.unwrap(),
+                StatusCode::BAD_REQUEST
+            )
+            .await["error"]["code"],
+            "cursor_invalid",
+        );
+    }
+    let task_uuid = Uuid::parse_str(&task_id).unwrap();
+    let set_task_scope = |scope: Value| {
+        sqlx::query("UPDATE aw.tasks SET task_scope = $3 WHERE workspace_id = $1 AND task_id = $2")
+            .bind(workspace_id)
+            .bind(task_uuid)
+            .bind(scope)
+            .execute(&admin)
+    };
+    set_task_scope(json!({"restricted": true})).await.unwrap();
+    for path in [
+        checkpoints.clone(),
+        checkpoints_uri(&workspace, &Uuid::new_v4().to_string()),
+    ] {
+        let response = get_checkpoints(&path).await.unwrap();
+        assert_eq!(
+            checkpoint_response(response, StatusCode::NOT_FOUND).await["error"]["code"],
+            "not_found"
+        );
+    }
+    set_task_scope(json!({})).await.unwrap();
+    assert_eq!(
+        hub.client
+            .get(&checkpoints)
+            .header("X-AW-Version", "1.0")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    sqlx::query(
+        "UPDATE aw.workspace_clocks SET authz_epoch = authz_epoch + 1 WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        checkpoint_response(
+            get_checkpoints(&continuation).await.unwrap(),
+            StatusCode::CONFLICT
+        )
+        .await["error"]["code"],
+        "scope_changed",
+    );
 
     let db = PgPool::connect(runtime_url.as_str()).await.unwrap();
     let transport_tasks = TaskAdapter::new(db.clone());
@@ -929,6 +1061,19 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     let credential_id =
         Uuid::parse_str(issued["credential"]["credential_id"].as_str().unwrap()).unwrap();
     let token = issued["token"].as_str().unwrap().to_owned();
+    let foreign_checkpoints = checkpoints_uri(&Uuid::new_v4().to_string(), &task_id);
+    let foreign = hub
+        .client
+        .get(foreign_checkpoints)
+        .header("X-AW-Version", "1.0")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(foreign, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
     let hidden = hub
         .client
         .get(format!(

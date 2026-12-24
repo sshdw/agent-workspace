@@ -25,7 +25,8 @@ struct BoundPage<'a> {
 }
 
 // Signed seek keys refer only to an already disclosed row. Tasks use
-// (-priority or 0, creation time, UUID) and results use (expiry, publication time, UUID).
+// (-priority or 0, creation time, UUID). Checkpoints and results use
+// (expiry, descending server timestamp, UUID).
 struct Key(i64, OffsetDateTime, Uuid);
 
 impl BoundPage<'_> {
@@ -103,6 +104,7 @@ impl Page {
                 agent_id,
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
+            TaskCollection::Checkpoints { task_id } => json!(["checkpoints", task_id]),
             TaskCollection::Results { task_id } => json!(["results", task_id]),
             TaskCollection::Recoveries { task_id } => json!(["recoveries", task_id]),
             TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
@@ -170,6 +172,7 @@ impl Page {
             TaskCollection::Agents { .. } => &[Action::AgentsRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::Tasks { .. }
+            | TaskCollection::Checkpoints { .. }
             | TaskCollection::Results { .. }
             | TaskCollection::Reviews { .. } => &[Action::TasksRead],
         };
@@ -238,7 +241,8 @@ impl Page {
             }
             TaskCollection::Tasks { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
-            TaskCollection::Results { task_id }
+            TaskCollection::Checkpoints { task_id }
+            | TaskCollection::Results { task_id }
             | TaskCollection::Reviews { task_id }
             | TaskCollection::Recoveries { task_id } => Some(
                 sqlx::query_scalar(
@@ -281,6 +285,7 @@ impl Page {
                     | TaskCollection::Project { .. }
                     | TaskCollection::Repositories { .. }
                     | TaskCollection::ExternalOperations { .. }
+                    | TaskCollection::Checkpoints { .. }
                     | TaskCollection::Results { .. }
                     | TaskCollection::Recoveries { .. }
             ) {
@@ -527,7 +532,7 @@ impl Page {
                 )
                 .await
             }
-            TaskCollection::Results { task_id } => {
+            TaskCollection::Checkpoints { task_id } | TaskCollection::Results { task_id } => {
                 let until = match &after {
                     Some(key) => from_epoch_us(i128::from(key.0))?,
                     None => self.agent_cursor_until,
@@ -536,7 +541,12 @@ impl Page {
                     return Err(TaskFailure::Gone("cursor_expired"));
                 }
                 *deadline = (*deadline).min(until);
-                results(tx, &page, after, uuid_of(*task_id), until).await
+                let task_id = uuid_of(*task_id);
+                if matches!(self.target, TaskCollection::Checkpoints { .. }) {
+                    checkpoints(tx, &page, after, task_id, until).await
+                } else {
+                    results(tx, &page, after, task_id, until).await
+                }
             }
             TaskCollection::Reviews { task_id } => {
                 reviews(tx, &page, after, uuid_of(*task_id)).await
@@ -685,6 +695,71 @@ async fn tasks(
         }
         last = Some(Key(rank, created_at, id));
         items.push(body);
+    }
+    Ok(page.finish(items, None))
+}
+
+async fn checkpoints(
+    tx: &mut Transaction<'_, Postgres>,
+    page: &BoundPage<'_>,
+    after: Option<Key>,
+    task: Uuid,
+    until: OffsetDateTime,
+) -> Result<String, TaskFailure> {
+    // Each checkpoint's attempt and generation are bound to the authorized
+    // task by a composite foreign key. Historical attempts remain visible.
+    let rows = sqlx::query(
+        "SELECT checkpoint_id, attempt_id, generation, version, recovery_completeness,
+                created_at, progress
+         FROM aw.checkpoints
+         WHERE workspace_id = $1 AND task_id = $2
+           AND ($3::timestamptz IS NULL OR created_at < $3
+                OR (created_at = $3 AND checkpoint_id > $4))
+         ORDER BY created_at DESC, checkpoint_id ASC LIMIT $5",
+    )
+    .bind(page.workspace)
+    .bind(task)
+    .bind(after.as_ref().map(|key| key.1))
+    .bind(after.map(|key| key.2))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let mut items = Vec::new();
+    let mut last = None;
+    for row in rows {
+        if items.len() == page.limit as usize {
+            return Ok(page.finish(items, last.as_ref()));
+        }
+        let id: Uuid = row.try_get("checkpoint_id").map_err(unavailable)?;
+        let created_at = row.try_get("created_at").map_err(unavailable)?;
+        let mut item = json!({
+            "checkpoint_id": id,
+            "task_id": task,
+            "attempt_id": row.try_get::<Uuid, _>("attempt_id").map_err(unavailable)?,
+            "generation": row.try_get::<i64, _>("generation").map_err(unavailable)?.to_string(),
+            "revision": row.try_get::<i64, _>("version").map_err(unavailable)?.to_string(),
+            "created_at": format_ts(created_at),
+            "completeness": row.try_get::<String, _>("recovery_completeness").map_err(unavailable)?,
+            "author": null,
+        });
+        // tasks.read covers task progress. Actor and evidence references need
+        // their own authorization, so project only the saved task fields.
+        let mut progress: Value = row.try_get("progress").map_err(unavailable)?;
+        for field in [
+            "completed",
+            "current",
+            "remaining",
+            "dirty_state",
+            "blocker",
+        ] {
+            let value = progress[field].take();
+            if !value.is_null() {
+                item[field] = value;
+            }
+        }
+        last = Some(Key(timestamp_micros(until), created_at, id));
+        items.push(item);
     }
     Ok(page.finish(items, None))
 }
