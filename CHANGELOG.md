@@ -2,6 +2,7 @@
 
 ## Unreleased · Development only
 
+- Task event polling refreshes the authorized snapshot and resumes from its cursor after `410 cursor_expired` or `409 scope_changed`. Recovery clears stale event sync state and paces retries after failures.
 - Fixed OpenAPI type generation on Windows by invoking the installed CLI with Node.
 - At historical development baseline `ff90866fa7fe2837b352e0c2602afeee7d3ad10d` (2026-12-24), the added `getProject`, `listRepositories` and `listTaskResults` routes provide scoped reads. Repository listing requires project and Git read permissions; task result listing omits artifact, Git and evidence details and masks the author.
 - Linux Product CI runs static route and HTTP MCP fixture-target checks, including a guard for undocumented production routes. At that baseline the inventory recorded 176 operations, 103 explicit production routes, 73 missing routes and six fixture bindings with REST targets; strict parity fails on the known gaps. These checks do not establish runtime behavior or full MCP catalog parity.
