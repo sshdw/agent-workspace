@@ -1,5 +1,7 @@
 # TASK-11 | Development restore rehearsal
 
+**Historical boundary — not candidate evidence.** This record is bound to PR #19 fixture baseline `5782e62264d333bc01ae7c02fc7c0690f08ba9a6`; observations must not be carried forward as evidence for a later candidate without a fresh authorized run.
+
 **2026-12-17 · Critical · REQ-09, REQ-11, REQ-16 · E2E-20 NOT_RUN.** This is
 preparation against the reviewed TASK-10 fixture on PR #19,
 `5782e62264d333bc01ae7c02fc7c0690f08ba9a6`, not a production gate. Use the

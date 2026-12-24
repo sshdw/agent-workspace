@@ -1,5 +1,7 @@
 # TASK-09 routing: synthetic browser evidence
 
+**Historical boundary — not candidate evidence.** This record is bound to PR #25 baseline `f22520edd54db825115967e4f8e7ec01d3467ec1` and capture snapshot `75ab722904c81de6eda777fba9cec7b70707cc83`; observations must not be carried forward as evidence for a later candidate without a fresh authorized run.
+
 The comparison uses real Chromium 156.0.8078.79, Hub, and PostgreSQL 18.7.
 The baseline is `f22520edd54db825115967e4f8e7ec01d3467ec1` (PR #25); the capture
 code snapshot is `75ab722904c81de6eda777fba9cec7b70707cc83`.
