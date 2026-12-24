@@ -148,8 +148,18 @@ pub(super) async fn hits(
          ORDER BY rank, id, kind_order LIMIT $13"
     )
     .bind(page.workspace).bind(&projects.by_kind[TASK]).bind(&projects.by_kind[KNOWLEDGE]).bind(&projects.by_kind[ARTIFACT])
-    .bind(project.is_none() && enabled[KNOWLEDGE] && access.allows(Action::KnowledgeRead))
-    .bind(project.is_none() && enabled[ARTIFACT] && access.allows(Action::ArtifactsRead))
+    .bind(
+        project.is_none()
+            && enabled[KNOWLEDGE]
+            && disclosure::evaluate_workspace_visibility(access, &[Action::KnowledgeRead])
+                == Gate::Allowed,
+    )
+    .bind(
+        project.is_none()
+            && enabled[ARTIFACT]
+            && disclosure::evaluate_workspace_visibility(access, &[Action::ArtifactsRead])
+                == Gate::Allowed,
+    )
     .bind(knowledge_kind).bind(literal_contains(query)).bind(query)
     .bind(after.as_ref().map(|k| k.0)).bind(after.as_ref().map(|k| k.2))
     .bind(after.as_ref().map(|k| k.1.unix_timestamp() as i32)).bind(page.limit + 1)
@@ -193,6 +203,67 @@ pub(super) async fn hits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::disclosure::{
+        ProjectGrantRecord, ProjectVisibility, evaluate_scope_visibility,
+    };
+    use aw_domain::workspace::Role;
+
+    struct SearchCandidate {
+        kind_order: i32,
+        action: Action,
+        id: Uuid,
+        project: Option<ProjectVisibility>,
+        title: &'static str,
+        content: Option<&'static str>,
+    }
+
+    fn rank_of(query: &str, title: &str) -> i64 {
+        let needle = query.to_ascii_lowercase();
+        let lower_title = title.to_ascii_lowercase();
+        if lower_title == needle {
+            0
+        } else if lower_title.contains(&needle) {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn authorized_ranked_page(
+        actor: &Access,
+        grants: &[ProjectGrantRecord],
+        at: OffsetDateTime,
+        query: &str,
+        limit: usize,
+        candidates: &[SearchCandidate],
+    ) -> (Vec<(i64, Uuid, i32)>, bool) {
+        let needle = query.to_ascii_lowercase();
+        let mut visible: Vec<(i64, Uuid, i32)> = candidates
+            .iter()
+            .filter(|candidate| {
+                evaluate_scope_visibility(candidate.project, actor, &[candidate.action], grants, at)
+                    .gate
+                    == Gate::Allowed
+            })
+            .filter(|candidate| {
+                candidate.title.to_ascii_lowercase().contains(&needle)
+                    || candidate
+                        .content
+                        .is_some_and(|body| body.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|candidate| {
+                (
+                    rank_of(query, candidate.title),
+                    candidate.id,
+                    candidate.kind_order,
+                )
+            })
+            .collect();
+        visible.sort();
+        let has_more = visible.len() > limit;
+        visible.truncate(limit);
+        (visible, has_more)
+    }
 
     #[test]
     fn canonical_kinds_and_existing_knowledge_subtypes_do_not_cross() {
@@ -201,5 +272,113 @@ mod tests {
         assert_eq!(wanted(Some("artifact")), [false, false, true]);
         assert_eq!(wanted(Some("note")), [false, true, false]);
         assert_eq!(literal_contains("100%_!"), "%100!%!_!!%");
+    }
+
+    #[test]
+    fn hidden_higher_ranked_hit_does_not_affect_visible_rank_count_or_order() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(30);
+        let owner_id = Uuid::from_u128(1);
+        let agent_id = Uuid::from_u128(2);
+        let actor = Access {
+            principal_id: agent_id,
+            kind: PrincipalKind::Agent,
+            class: ProofClass::Bearer,
+            role: None,
+            owner_role: Some(Role::Member),
+            owner_principal_id: Some(owner_id),
+            scopes: vec![
+                "workspace.read".to_owned(),
+                "knowledge.read".to_owned(),
+                "artifacts.read".to_owned(),
+                "tasks.read".to_owned(),
+            ],
+            token_id: Some(Uuid::from_u128(3)),
+            user_id: None,
+            web_session_id: None,
+        };
+        let hidden_exact_id = Uuid::from_u128(10);
+        let visible_title_id = Uuid::from_u128(20);
+        let visible_body_id = Uuid::from_u128(30);
+        let visible_only = vec![
+            SearchCandidate {
+                kind_order: 1,
+                action: Action::KnowledgeRead,
+                id: visible_title_id,
+                project: Some(ProjectVisibility::Workspace),
+                title: "alpha runbook guide",
+                content: None,
+            },
+            SearchCandidate {
+                kind_order: 1,
+                action: Action::KnowledgeRead,
+                id: visible_body_id,
+                project: None,
+                title: "general notes",
+                content: Some("mentions alpha in content"),
+            },
+        ];
+        let mut with_hidden_exact = vec![SearchCandidate {
+            kind_order: 1,
+            action: Action::KnowledgeRead,
+            id: hidden_exact_id,
+            project: Some(ProjectVisibility::Restricted),
+            title: "alpha",
+            content: Some("alpha"),
+        }];
+        with_hidden_exact.extend(visible_only.iter().map(|c| SearchCandidate {
+            kind_order: c.kind_order,
+            action: c.action,
+            id: c.id,
+            project: c.project,
+            title: c.title,
+            content: c.content,
+        }));
+
+        let owner_only = vec![ProjectGrantRecord {
+            principal_id: owner_id,
+            permission_scope: json!({ "scopes": ["projects.read"] }),
+            parent_grant_id: None,
+            revoked: false,
+            expires_at: None,
+        }];
+        let agent_only = vec![ProjectGrantRecord {
+            principal_id: agent_id,
+            permission_scope: json!({ "scopes": ["knowledge.read"] }),
+            parent_grant_id: None,
+            revoked: false,
+            expires_at: None,
+        }];
+
+        // With neither, owner-only, or agent-only grant on the restricted project,
+        // the hidden rank-0 exact match must not affect rank, count, order, or overflow.
+        let baseline = authorized_ranked_page(&actor, &[], now, "alpha", 1, &visible_only);
+        assert_eq!(baseline, (vec![(1, visible_title_id, 1)], true));
+        for grants in [&[][..], &owner_only[..], &agent_only[..]] {
+            assert_eq!(
+                authorized_ranked_page(&actor, grants, now, "alpha", 1, &with_hidden_exact),
+                baseline
+            );
+            assert_eq!(
+                authorized_ranked_page(&actor, grants, now, "alpha", 10, &with_hidden_exact),
+                (
+                    vec![(1, visible_title_id, 1), (2, visible_body_id, 1)],
+                    false
+                )
+            );
+        }
+
+        // Only when BOTH owner and agent hold direct grants does the exact hit rank first.
+        let both = [owner_only, agent_only].concat();
+        assert_eq!(
+            authorized_ranked_page(&actor, &both, now, "alpha", 10, &with_hidden_exact),
+            (
+                vec![
+                    (0, hidden_exact_id, 1),
+                    (1, visible_title_id, 1),
+                    (2, visible_body_id, 1),
+                ],
+                false
+            )
+        );
     }
 }

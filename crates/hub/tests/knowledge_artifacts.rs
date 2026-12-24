@@ -1015,6 +1015,415 @@ async fn knowledge_versions_context_and_artifact_bytes() {
         .await
         .unwrap();
     assert_eq!(withdrawn.status(), StatusCode::NOT_FOUND);
+
+    verify_canonical_visibility_d8a(&hub, &admin, &workspace, &cookie, &csrf).await;
+}
+
+/// End-to-end BLK-18 / D8 A verification: Knowledge detail, Artifact detail/download,
+/// Search, and Collections share ONE canonical project-visibility evaluator.
+async fn verify_canonical_visibility_d8a(
+    hub: &Hub,
+    admin: &PgPool,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let post_human = |path: String, body: Value, status: StatusCode| async move {
+        let response = hub
+            .client
+            .post(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        json_at(response, status).await
+    };
+
+    let restricted_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "D8A Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let workspace_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "D8A Workspace", "visibility": "workspace", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed an exact-title (rank 0) hit in the restricted project and a lower-ranked
+    // (rank 1) hit in the workspace-visible project, plus artifacts and tasks.
+    let restricted_knowledge = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "d8a-sentinel",
+            "reason": "Exact title hit inside restricted project.",
+            "project_id": restricted_project,
+            "body": "restricted body for d8a-sentinel"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let restricted_k_id = restricted_knowledge["knowledge_id"].as_str().unwrap();
+    let restricted_kv_id = restricted_knowledge["knowledge_version_id"]
+        .as_str()
+        .unwrap();
+
+    let workspace_knowledge = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "guide covering d8a-sentinel details",
+            "reason": "Lower-ranked visible hit inside workspace project.",
+            "project_id": workspace_project,
+            "body": "visible workspace knowledge"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace_k_id = workspace_knowledge["knowledge_id"].as_str().unwrap();
+
+    let publish_artifact = |project_id: &str, name: &str, bytes: &[u8]| {
+        let prefix = prefix.clone();
+        let project_id = project_id.to_owned();
+        let name = name.to_owned();
+        let bytes = bytes.to_vec();
+        async move {
+            let sha = hex(&Sha256::digest(&bytes));
+            let upload = post_human(
+                format!("{prefix}/artifact-uploads"),
+                json!({
+                    "name": name,
+                    "media_type": "text/plain",
+                    "size_bytes": bytes.len().to_string(),
+                    "sha256": sha,
+                    "project_id": project_id
+                }),
+                StatusCode::CREATED,
+            )
+            .await;
+            let upload_id = upload["upload_id"].as_str().unwrap();
+            let staged = hub
+                .client
+                .put(format!(
+                    "{}{prefix}/artifact-uploads/{upload_id}/content",
+                    hub.base
+                ))
+                .header("X-AW-Version", "1.0")
+                .header("Content-Type", "application/octet-stream")
+                .header("Origin", ORIGIN)
+                .header("Cookie", cookie)
+                .header("X-AW-CSRF", csrf)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .body(bytes)
+                .send()
+                .await
+                .unwrap();
+            json_at(staged, StatusCode::OK).await;
+            let published = post_human(
+                format!("{prefix}/artifact-uploads/{upload_id}/publish"),
+                json!({}),
+                StatusCode::CREATED,
+            )
+            .await;
+            (
+                published["artifact_id"].as_str().unwrap().to_owned(),
+                published["artifact_version_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        }
+    };
+    let (restricted_art_id, restricted_art_ver) = publish_artifact(
+        &restricted_project,
+        "d8a-restricted.txt",
+        b"restricted-bytes",
+    )
+    .await;
+    let (workspace_art_id, workspace_art_ver) =
+        publish_artifact(&workspace_project, "d8a-workspace.txt", b"workspace-bytes").await;
+
+    post_human(
+        format!("{prefix}/tasks"),
+        json!({
+            "project_id": restricted_project,
+            "title": "d8a-restricted-task",
+            "description": "Task inside restricted project",
+            "priority": 1,
+            "acceptance_criteria": ["canonical visibility"]
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    // Create an agent owned by the workspace owner (owner already holds direct grant on restricted_project).
+    let agent = post_human(
+        format!("{prefix}/agents"),
+        json!({ "display_name": "D8A Visibility Agent" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_id = agent["agent_id"].as_str().unwrap().to_owned();
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let full_token = post_human(
+        format!("{prefix}/credentials"),
+        json!({
+            "principal_id": agent_id,
+            "authority": {
+                "scopes": [
+                    "workspace.read", "projects.read", "tasks.read",
+                    "knowledge.read", "artifacts.read"
+                ]
+            },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let narrow_token = post_human(
+        format!("{prefix}/credentials"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["workspace.read", "tasks.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let agent_get = |path: &str, token: &str| {
+        let url = format!("{}{path}", hub.base);
+        let token = token.to_owned();
+        async move {
+            hub.client
+                .get(url)
+                .header("X-AW-Version", "1.0")
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Workspace-visible project is allowed when actor ceiling permits, denied when ceiling forbids.
+    json_at(
+        agent_get(&format!("{prefix}/knowledge/{workspace_k_id}"), &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    json_at(
+        agent_get(
+            &format!("{prefix}/artifacts/{workspace_art_id}/versions/{workspace_art_ver}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        json_at(
+            agent_get(
+                &format!("{prefix}/knowledge/{workspace_k_id}"),
+                &narrow_token
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+        )
+        .await["error"]["code"],
+        "permission_denied"
+    );
+    assert_eq!(
+        json_at(
+            agent_get(
+                &format!("{prefix}/artifacts/{workspace_art_id}/versions/{workspace_art_ver}"),
+                &narrow_token,
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+        )
+        .await["error"]["code"],
+        "permission_denied"
+    );
+
+    let restricted_paths = [
+        format!("{prefix}/knowledge/{restricted_k_id}"),
+        format!("{prefix}/knowledge/{restricted_k_id}/versions/{restricted_kv_id}"),
+        format!("{prefix}/artifacts/{restricted_art_id}/versions/{restricted_art_ver}"),
+        format!("{prefix}/artifacts/{restricted_art_id}/versions/{restricted_art_ver}/content"),
+        format!("{prefix}/projects/{restricted_project}"),
+        format!("{prefix}/tasks?project_id={restricted_project}"),
+    ];
+    let search_sentinel = format!("{prefix}/search?q=d8a-sentinel&limit=10");
+
+    // (a) Owner-only grant: agent has NO direct grant -> hidden across detail, download,
+    // collection, and search; hidden exact-title hit does not affect visible search results.
+    for path in &restricted_paths {
+        let hidden = json_at(agent_get(path, &full_token).await, StatusCode::NOT_FOUND).await;
+        assert_eq!(hidden["error"]["code"], "not_found", "{path}");
+    }
+    let owner_only_search = json_at(
+        agent_get(&search_sentinel, &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    let items = owner_only_search["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["ref"]["id"], workspace_k_id);
+    assert!(owner_only_search["next_cursor"].is_null());
+
+    // (b) Both owner + agent direct grants -> allowed across Knowledge detail, Artifact
+    // detail/download, Collection, and Search (exact-title hit now ranks first).
+    let agent_grant = post_human(
+        format!("{prefix}/projects/{restricted_project}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": {
+                "scopes": ["projects.read", "tasks.read", "knowledge.read", "artifacts.read"]
+            }
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_grant_id = agent_grant["project_grant_id"].as_str().unwrap();
+
+    for path in &restricted_paths {
+        let response = agent_get(path, &full_token).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let both_search = json_at(
+        agent_get(&search_sentinel, &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    let both_items = both_search["items"].as_array().unwrap();
+    assert_eq!(both_items.len(), 2);
+    assert_eq!(both_items[0]["ref"]["id"], restricted_k_id);
+    assert_eq!(both_items[1]["ref"]["id"], workspace_k_id);
+
+    // Structured grant (non-action-list-only) must NOT grant access across any path.
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let agent_grant_uuid = Uuid::parse_str(agent_grant_id).unwrap();
+    sqlx::query(
+        "UPDATE aw.project_grants SET permission_scope = $3
+         WHERE workspace_id = $1 AND grant_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(agent_grant_uuid)
+    .bind(json!({
+        "scopes": ["projects.read", "tasks.read", "knowledge.read", "artifacts.read"],
+        "task_ids": []
+    }))
+    .execute(admin)
+    .await
+    .unwrap();
+    for path in &restricted_paths {
+        let hidden = json_at(agent_get(path, &full_token).await, StatusCode::NOT_FOUND).await;
+        assert_eq!(hidden["error"]["code"], "not_found", "structured: {path}");
+    }
+    let structured_search = json_at(
+        agent_get(&search_sentinel, &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(structured_search["items"].as_array().unwrap().len(), 1);
+    assert_eq!(structured_search["items"][0]["ref"]["id"], workspace_k_id);
+    // Restore clean flat grant for next matrix cells.
+    sqlx::query(
+        "UPDATE aw.project_grants SET permission_scope = $3
+         WHERE workspace_id = $1 AND grant_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(agent_grant_uuid)
+    .bind(json!({
+        "scopes": ["projects.read", "tasks.read", "knowledge.read", "artifacts.read"]
+    }))
+    .execute(admin)
+    .await
+    .unwrap();
+
+    // (c) Agent-only grant (revoke owner's grant while agent's grant stays active) -> hidden everywhere.
+    let owner_principal: Uuid = sqlx::query_scalar(
+        "SELECT owner_principal_id FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&agent_id).unwrap())
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let owner_grant_id: Uuid = sqlx::query_scalar(
+        "SELECT grant_id FROM aw.project_grants
+         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3 AND revoked_at IS NULL",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&restricted_project).unwrap())
+    .bind(owner_principal)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants/{owner_grant_id}/revoke"),
+        json!({ "expected_revision": "1", "reason": "BLK-18 agent-only matrix cell" }),
+        StatusCode::OK,
+    )
+    .await;
+    for path in &restricted_paths {
+        let hidden = json_at(agent_get(path, &full_token).await, StatusCode::NOT_FOUND).await;
+        assert_eq!(hidden["error"]["code"], "not_found", "agent-only: {path}");
+    }
+    let agent_only_search = json_at(
+        agent_get(&search_sentinel, &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(agent_only_search["items"].as_array().unwrap().len(), 1);
+    assert_eq!(agent_only_search["items"][0]["ref"]["id"], workspace_k_id);
+
+    // (d) Neither grant (revoke agent's grant too) -> hidden everywhere.
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants/{agent_grant_id}/revoke"),
+        json!({ "expected_revision": "1", "reason": "BLK-18 neither-grant matrix cell" }),
+        StatusCode::OK,
+    )
+    .await;
+    for path in &restricted_paths {
+        let hidden = json_at(agent_get(path, &full_token).await, StatusCode::NOT_FOUND).await;
+        assert_eq!(hidden["error"]["code"], "not_found", "neither: {path}");
+    }
+    let neither_search = json_at(
+        agent_get(&search_sentinel, &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(neither_search["items"].as_array().unwrap().len(), 1);
+    assert_eq!(neither_search["items"][0]["ref"]["id"], workspace_k_id);
 }
 
 fn hex(bytes: &[u8]) -> String {

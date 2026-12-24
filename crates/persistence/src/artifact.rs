@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::local_store::{self, StoreError};
 use crate::mutate::{self, Mutation};
-use crate::task::{self, Gate};
+use crate::task;
 
 const MAX_BLOB: i64 = 64 * 1024 * 1024;
 
@@ -932,18 +932,8 @@ async fn require_artifact(
     action: aw_domain::identity::Action,
     at: time::OffsetDateTime,
 ) -> Result<(), TaskFailure> {
-    let gate = match project_id {
-        Some(project_id) => {
-            task::gate_project(tx, access, workspace_id, project_id, action, at).await?
-        }
-        None => {
-            if access.allows(action) {
-                Gate::Allowed
-            } else {
-                Gate::Hidden
-            }
-        }
-    };
+    let gate =
+        task::disclosure::gate_scope(tx, access, workspace_id, project_id, action, at).await?;
     task::apply_gate(gate)
 }
 

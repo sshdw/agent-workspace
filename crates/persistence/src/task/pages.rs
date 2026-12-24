@@ -279,70 +279,44 @@ impl Page {
                 }
                 continue;
             }
-            if matches!(
-                self.target,
-                TaskCollection::Projects
-                    | TaskCollection::Project { .. }
-                    | TaskCollection::Repositories { .. }
-                    | TaskCollection::ExternalOperations { .. }
-                    | TaskCollection::Checkpoints { .. }
-                    | TaskCollection::Results { .. }
-                    | TaskCollection::Recoveries { .. }
-            ) {
-                match disclosure::gate_collection_project_actions(
-                    tx,
-                    access,
-                    self.workspace,
-                    id,
-                    if matches!(self.target, TaskCollection::Recoveries { .. }) {
-                        &[Action::RecoveryRead, Action::TasksRead]
-                    } else {
-                        reads
-                    },
-                    at,
-                    deadline,
-                )
-                .await
-                {
-                    Ok(()) => projects.push(id),
-                    Err(TaskFailure::NotFound) if filter.is_none() => continue,
-                    Err(error) => return Err(error),
-                }
-                if let TaskCollection::ExternalOperations { task_id, .. } = &self.target {
-                    match disclosure::gate_collection_project_actions(
-                        tx,
-                        access,
-                        self.workspace,
-                        id,
-                        &[Action::TasksRead],
-                        at,
-                        deadline,
-                    )
-                    .await
-                    {
-                        Ok(()) => git_task_projects.push(id),
-                        Err(TaskFailure::PermissionDenied | TaskFailure::NotFound)
-                            if task_id.is_none() => {}
-                        Err(TaskFailure::PermissionDenied) => return Err(TaskFailure::NotFound),
-                        Err(error) => return Err(error),
-                    }
-                }
-                continue;
-            }
-            match disclosure::gate_project(
+            let required = if matches!(self.target, TaskCollection::Recoveries { .. }) {
+                &[Action::RecoveryRead, Action::TasksRead][..]
+            } else {
+                reads
+            };
+            match disclosure::gate_project_actions(
                 tx,
                 access,
                 self.workspace,
                 id,
-                Action::TasksRead,
+                required,
                 at,
                 deadline,
             )
             .await
             {
                 Ok(()) => projects.push(id),
-                Err(TaskFailure::NotFound) if filter.is_none() => (),
+                Err(TaskFailure::NotFound) if filter.is_none() => continue,
                 Err(error) => return Err(error),
+            }
+            if let TaskCollection::ExternalOperations { task_id, .. } = &self.target {
+                match disclosure::gate_project_actions(
+                    tx,
+                    access,
+                    self.workspace,
+                    id,
+                    &[Action::TasksRead],
+                    at,
+                    deadline,
+                )
+                .await
+                {
+                    Ok(()) => git_task_projects.push(id),
+                    Err(TaskFailure::PermissionDenied | TaskFailure::NotFound)
+                        if task_id.is_none() => {}
+                    Err(TaskFailure::PermissionDenied) => return Err(TaskFailure::NotFound),
+                    Err(error) => return Err(error),
+                }
             }
         }
         // Grant expiry can narrow the effective project set without changing
