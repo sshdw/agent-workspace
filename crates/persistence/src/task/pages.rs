@@ -1,4 +1,4 @@
-//! Authorized agent, task, review, and search collections with scoped keyset pagination.
+//! Authorized collections with scoped keyset pagination.
 mod agents;
 mod communication;
 mod recovery;
@@ -24,8 +24,8 @@ struct BoundPage<'a> {
     scope: [u8; 32],
 }
 
-// Signed seek keys refer only to an already disclosed row. A review uses its UUID
-// alone; tasks use (-priority or 0, creation time, UUID).
+// Signed seek keys refer only to an already disclosed row. Tasks use
+// (-priority or 0, creation time, UUID) and results use (expiry, publication time, UUID).
 struct Key(i64, OffsetDateTime, Uuid);
 
 impl BoundPage<'_> {
@@ -103,6 +103,7 @@ impl Page {
                 agent_id,
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
+            TaskCollection::Results { task_id } => json!(["results", task_id]),
             TaskCollection::Recoveries { task_id } => json!(["recoveries", task_id]),
             TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
             TaskCollection::Search {
@@ -168,7 +169,9 @@ impl Page {
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
             TaskCollection::Agents { .. } => &[Action::AgentsRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
-            TaskCollection::Tasks { .. } | TaskCollection::Reviews { .. } => &[Action::TasksRead],
+            TaskCollection::Tasks { .. }
+            | TaskCollection::Results { .. }
+            | TaskCollection::Reviews { .. } => &[Action::TasksRead],
         };
         if reads.iter().any(|action| !access.allows(*action)) {
             return Err(TaskFailure::PermissionDenied);
@@ -235,7 +238,9 @@ impl Page {
             }
             TaskCollection::Tasks { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
-            TaskCollection::Reviews { task_id } | TaskCollection::Recoveries { task_id } => Some(
+            TaskCollection::Results { task_id }
+            | TaskCollection::Reviews { task_id }
+            | TaskCollection::Recoveries { task_id } => Some(
                 sqlx::query_scalar(
                     "SELECT project_id FROM aw.tasks
                  WHERE workspace_id = $1 AND task_id = $2 AND archived_at IS NULL
@@ -276,6 +281,7 @@ impl Page {
                     | TaskCollection::Project { .. }
                     | TaskCollection::Repositories { .. }
                     | TaskCollection::ExternalOperations { .. }
+                    | TaskCollection::Results { .. }
                     | TaskCollection::Recoveries { .. }
             ) {
                 match disclosure::gate_collection_project_actions(
@@ -521,6 +527,17 @@ impl Page {
                 )
                 .await
             }
+            TaskCollection::Results { task_id } => {
+                let until = match &after {
+                    Some(key) => from_epoch_us(i128::from(key.0))?,
+                    None => self.agent_cursor_until,
+                };
+                if until <= at {
+                    return Err(TaskFailure::Gone("cursor_expired"));
+                }
+                *deadline = (*deadline).min(until);
+                results(tx, &page, after, uuid_of(*task_id), until).await
+            }
             TaskCollection::Reviews { task_id } => {
                 reviews(tx, &page, after, uuid_of(*task_id)).await
             }
@@ -668,6 +685,51 @@ async fn tasks(
         }
         last = Some(Key(rank, created_at, id));
         items.push(body);
+    }
+    Ok(page.finish(items, None))
+}
+
+async fn results(
+    tx: &mut Transaction<'_, Postgres>,
+    page: &BoundPage<'_>,
+    after: Option<Key>,
+    task: Uuid,
+    until: OffsetDateTime,
+) -> Result<String, TaskFailure> {
+    let rows: Vec<(Uuid, Uuid, i64, String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT result_id, attempt_id, version, summary, published_at
+         FROM aw.task_results
+         WHERE workspace_id = $1 AND task_id = $2
+           AND ($3::timestamptz IS NULL OR published_at < $3
+                OR (published_at = $3 AND result_id > $4))
+         ORDER BY published_at DESC, result_id ASC LIMIT $5",
+    )
+    .bind(page.workspace)
+    .bind(task)
+    .bind(after.as_ref().map(|key| key.1))
+    .bind(after.map(|key| key.2))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let mut items = Vec::new();
+    let mut last = None;
+    for (id, attempt, version, summary, published_at) in rows {
+        if items.len() == page.limit as usize {
+            return Ok(page.finish(items, last.as_ref()));
+        }
+        last = Some(Key(timestamp_micros(until), published_at, id));
+        // Task read authority covers the result summary and its task-bound
+        // attempt. Separate actor and evidence fields require their own visibility.
+        items.push(result_document(
+            id,
+            task,
+            attempt,
+            version,
+            summary,
+            Value::Null,
+            published_at,
+        ));
     }
     Ok(page.finish(items, None))
 }

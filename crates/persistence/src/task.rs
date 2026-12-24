@@ -632,6 +632,26 @@ async fn actor_value(
     Ok(actor)
 }
 
+fn result_document(
+    result_id: Uuid,
+    task_id: Uuid,
+    attempt_id: Uuid,
+    version: i64,
+    summary: String,
+    author: Value,
+    published_at: OffsetDateTime,
+) -> Value {
+    json!({
+        "result_id": result_id.to_string(),
+        "task_id": task_id.to_string(),
+        "attempt_id": attempt_id.to_string(),
+        "revision": version.to_string(),
+        "summary": summary,
+        "author": author,
+        "created_at": format_ts(published_at),
+    })
+}
+
 async fn task_document(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
@@ -2183,15 +2203,15 @@ impl TaskStore for TaskAdapter {
         let Some((attempt_id, version, summary, author, published)) = row else {
             return Err(TaskFailure::NotFound);
         };
-        let body = json!({
-            "result_id": result_id.to_string(),
-            "task_id": task_id.to_string(),
-            "attempt_id": attempt_id.to_string(),
-            "revision": version.to_string(),
-            "summary": summary,
-            "author": actor_value(&mut tx, workspace_id, author, None).await?,
-            "created_at": format_ts(published),
-        });
+        let body = result_document(
+            result_id,
+            task_id,
+            attempt_id,
+            version,
+            summary,
+            actor_value(&mut tx, workspace_id, author, None).await?,
+            published,
+        );
         let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         Ok(TaskOutcome {
