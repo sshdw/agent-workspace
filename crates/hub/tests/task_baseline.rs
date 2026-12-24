@@ -917,17 +917,62 @@ async fn task_claim_fence_receipt_and_two_clients() {
             .header("X-AW-Version", "1.0")
             .bearer_auth(&token)
     };
-    let bearer = json_at(
-        bearer_get(&format!("{results_url}?limit=1"))
+    let first_page_url = format!("{results_url}?limit=1");
+    let hidden = json_at(
+        bearer_get(&first_page_url).send().await.unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(hidden["error"]["code"], "not_found");
+
+    let grant_url = format!(
+        "{}/v1/workspaces/{workspace}/projects/{project_id}/grants",
+        hub.base
+    );
+    let grant_post = |path: &str| {
+        hub.client
+            .post(path)
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+    };
+    let grant = grant_post(&grant_url)
+        .json(&json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["tasks.read"] },
+            "reason": "Authorize the results collection fixture"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let grant = json_at(grant, StatusCode::CREATED).await;
+    let stale = json_at(
+        browser_get(&format!("{first_page_url}&page_cursor={cursor}"))
             .send()
             .await
             .unwrap(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], "scope_changed");
+
+    let fresh = json_at(
+        browser_get(&first_page_url).send().await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let fresh_cursor = fresh["next_cursor"].as_str().unwrap();
+    let bearer = json_at(
+        bearer_get(&first_page_url).send().await.unwrap(),
         StatusCode::OK,
     )
     .await;
     assert_eq!(bearer["items"], first["items"]);
     let error = json_at(
-        bearer_get(&format!("{results_url}?limit=1&page_cursor={cursor}"))
+        bearer_get(&format!("{first_page_url}&page_cursor={fresh_cursor}"))
             .send()
             .await
             .unwrap(),
@@ -944,22 +989,26 @@ async fn task_claim_fence_receipt_and_two_clients() {
         StatusCode::NOT_FOUND
     );
 
-    sqlx::query(
-        "UPDATE aw.workspace_clocks SET authz_epoch = authz_epoch + 1 WHERE workspace_id = $1",
-    )
-    .bind(Uuid::parse_str(&workspace).unwrap())
-    .execute(&admin)
-    .await
-    .unwrap();
-    let stale = json_at(
-        browser_get(&format!("{results_url}?limit=1&page_cursor={cursor}"))
+    let grant_id = grant["project_grant_id"].as_str().unwrap();
+    let revoked = grant_post(&format!("{grant_url}/{grant_id}/revoke"))
+        .json(&json!({
+            "expected_revision": grant["revision"],
+            "reason": "Restore the original fixture authority"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_at(revoked, StatusCode::OK).await["status"], "revoked");
+    let bearer_cursor = bearer["next_cursor"].as_str().unwrap();
+    let hidden = json_at(
+        bearer_get(&format!("{first_page_url}&page_cursor={bearer_cursor}"))
             .send()
             .await
             .unwrap(),
-        StatusCode::CONFLICT,
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(stale["error"]["code"], "scope_changed");
+    assert_eq!(hidden["error"]["code"], "not_found");
 
     let (code, expired_claim) = aw(
         &hub.base,
