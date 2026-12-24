@@ -13,41 +13,35 @@ async fn filter_project(
     at: OffsetDateTime,
     deadline: &mut OffsetDateTime,
 ) -> Result<(), TaskFailure> {
-    let visibility: Option<String> = sqlx::query_scalar(
-        "SELECT visibility FROM aw.projects WHERE workspace_id=$1 AND project_id=$2 AND archived_at IS NULL",
-    ).bind(workspace).bind(project).fetch_optional(&mut **tx).await.map_err(unavailable)?;
-    match visibility.as_deref() {
-        Some("workspace") => return Ok(()),
-        Some("restricted") => (),
-        _ => return Err(TaskFailure::NotFound),
-    }
-    let principal = actor.owner_principal_id.unwrap_or(actor.principal_id);
-    let grants: Vec<(Value, Option<Uuid>, Option<OffsetDateTime>)> = sqlx::query_as(
-        "SELECT permission_scope, parent_grant_id, expires_at FROM aw.project_grants
-         WHERE workspace_id=$1 AND project_id=$2 AND principal_id=$3 AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > $4)",
+    disclosure::gate_project_actions(
+        tx,
+        actor,
+        workspace,
+        project,
+        &[Action::AgentsRead],
+        at,
+        deadline,
+    )
+    .await?;
+    let grants: Vec<(Value, Option<Uuid>)> = sqlx::query_as(
+        "SELECT permission_scope, parent_grant_id FROM aw.project_grants
+         WHERE workspace_id=$1 AND project_id=$2
+           AND (principal_id=$3 OR principal_id=$4) AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > $5)",
     )
     .bind(workspace)
     .bind(project)
-    .bind(principal)
+    .bind(actor.principal_id)
+    .bind(actor.owner_principal_id)
     .bind(at)
     .fetch_all(&mut **tx)
     .await
     .map_err(unavailable)?;
     if grants
         .iter()
-        .any(|(v, parent, _)| parent.is_some() || !action_list_only(v))
+        .any(|(v, parent)| parent.is_some() || !action_list_only(v))
     {
         return Err(TaskFailure::NotFound);
-    }
-    let expiry = grants
-        .iter()
-        .filter(|(v, _, _)| access::grant_covers(&read_scopes(v), Action::AgentsRead))
-        .map(|(_, _, expiry)| *expiry)
-        .max_by_key(|e| (e.is_none(), *e))
-        .ok_or(TaskFailure::NotFound)?;
-    if let Some(expiry) = expiry {
-        *deadline = (*deadline).min(expiry);
     }
     Ok(())
 }

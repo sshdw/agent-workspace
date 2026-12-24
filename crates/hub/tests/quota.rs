@@ -372,6 +372,19 @@ async fn quota_windows_dedup_freshness_budgets_and_claim_gate() {
     }
     let (agent_a, token_a, session_a) = agent(&hub, &cookie, &csrf, &workspace, "A").await;
     let (agent_b, token_b, session_b) = agent(&hub, &cookie, &csrf, &workspace, "B").await;
+    // D8 A (BLK-18): restricted projects require direct active grants for both
+    // the agent and its owner.
+    for agent_id in [&agent_a, &agent_b] {
+        mutate(
+            format!("/v1/workspaces/{workspace}/projects/{project_id}/grants"),
+            json!({
+                "principal_id": agent_id,
+                "authority": { "scopes": ["tasks.read", "tasks.claim"] },
+                "reason": "Authorize quota fixture agent on restricted Quota project"
+            }),
+        )
+        .await;
+    }
 
     let negotiated = hub
         .client

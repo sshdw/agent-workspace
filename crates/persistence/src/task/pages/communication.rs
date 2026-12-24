@@ -71,7 +71,7 @@ async fn scopes(
             if !actions.iter().all(|a| actor.allows(*a)) {
                 continue;
             }
-            match disclosure::gate_collection_project_actions(
+            match disclosure::gate_project_actions(
                 tx, actor, workspace, project, actions, at, deadline,
             )
             .await

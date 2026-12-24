@@ -165,7 +165,7 @@ impl Access {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Gate {
     Allowed,
     Hidden,
@@ -424,31 +424,6 @@ async fn load_session(
     })
 }
 
-async fn grants_cover(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: Uuid,
-    project_id: Uuid,
-    principal_id: Uuid,
-    action: Action,
-    at: OffsetDateTime,
-) -> Result<bool, TaskFailure> {
-    let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT permission_scope FROM aw.project_grants
-         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3
-           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4)",
-    )
-    .bind(workspace_id)
-    .bind(project_id)
-    .bind(principal_id)
-    .bind(at)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    Ok(rows
-        .iter()
-        .any(|scope| access::grant_covers(&read_scopes(scope), action)))
-}
-
 pub(crate) async fn gate_project(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
@@ -457,63 +432,11 @@ pub(crate) async fn gate_project(
     action: Action,
     at: OffsetDateTime,
 ) -> Result<Gate, TaskFailure> {
-    let row: Option<(String, Option<OffsetDateTime>)> = sqlx::query_as(
-        "SELECT visibility, archived_at FROM aw.projects
-         WHERE workspace_id = $1 AND project_id = $2",
+    Ok(
+        disclosure::gate_project_visibility(tx, access, workspace_id, project_id, &[action], at)
+            .await?
+            .gate,
     )
-    .bind(workspace_id)
-    .bind(project_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    let Some((visibility, archived)) = row else {
-        return Ok(Gate::Hidden);
-    };
-    if archived.is_some() {
-        return Ok(Gate::Hidden);
-    }
-    let workspace_visible = visibility == "workspace";
-    let actor_action = grants_cover(
-        tx,
-        workspace_id,
-        project_id,
-        access.principal_id,
-        action,
-        at,
-    )
-    .await?;
-    let owner_action = match access.owner_principal_id {
-        Some(owner) => grants_cover(tx, workspace_id, project_id, owner, action, at).await?,
-        None => false,
-    };
-    let actor_read = grants_cover(
-        tx,
-        workspace_id,
-        project_id,
-        access.principal_id,
-        Action::TasksRead,
-        at,
-    )
-    .await?;
-    let owner_read = match access.owner_principal_id {
-        Some(owner) => {
-            grants_cover(tx, workspace_id, project_id, owner, Action::TasksRead, at).await?
-        }
-        None => false,
-    };
-    let visible = (workspace_visible && access.allows(Action::TasksRead))
-        || actor_read
-        || owner_read
-        || actor_action
-        || owner_action;
-    if !visible {
-        return Ok(Gate::Hidden);
-    }
-    if access.allows(action) && (workspace_visible || actor_action || owner_action) {
-        Ok(Gate::Allowed)
-    } else {
-        Ok(Gate::Denied)
-    }
 }
 
 pub(crate) fn apply_gate(gate: Gate) -> Result<(), TaskFailure> {
@@ -3741,6 +3664,9 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
         tx.commit().await.map_err(unavailable)?;
         return Ok(prior);
     }
+    if !access.allows(Action::TasksPause) {
+        return Err(TaskFailure::PermissionDenied);
+    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
     };
@@ -5505,6 +5431,9 @@ async fn get_recovery(pool: &PgPool, command: ReadRecovery) -> Result<TaskOutcom
     let task_id = uuid_of(command.task_id);
     let recovery_id = uuid_of(command.recovery_id);
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, false).await?;
+    if !access.allows(Action::RecoveryRead) {
+        return Err(TaskFailure::PermissionDenied);
+    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
         return Err(TaskFailure::NotFound);
     };

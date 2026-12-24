@@ -389,6 +389,33 @@ async fn coordination_graph_readiness_and_advisory_locks() {
         agent(&hub, &cookie, &csrf, &workspace, "Alpha", &expires).await;
     let (_agent_b, token_b, session_b) =
         agent(&hub, &cookie, &csrf, &workspace, "Beta", &expires).await;
+    // D8 A (BLK-18): restricted projects require direct active grants for both
+    // the agent and its owner. Grant Alpha and Beta access to Coord (not Hidden).
+    for agent_id in [&_agent_a, &_agent_b] {
+        let granted = hub
+            .client
+            .post(format!(
+                "{}/v1/workspaces/{workspace}/projects/{project_id}/grants",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "principal_id": agent_id,
+                "authority": { "scopes": [
+                    "tasks.read", "tasks.claim", "resources.declare", "resources.read"
+                ] },
+                "reason": "Authorize coordination fixture agent on restricted Coord project"
+            }))
+            .send()
+            .await
+            .unwrap();
+        json_at(granted, StatusCode::CREATED).await;
+    }
 
     async fn task(
         hub: &Hub,

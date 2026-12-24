@@ -372,6 +372,37 @@ async fn task_claim_fence_receipt_and_two_clients() {
         .as_str()
         .unwrap()
         .to_owned();
+    // D8 A (BLK-18): a restricted project requires direct active grants for both
+    // the agent and its owner. Provision the agent grant for the baseline flow.
+    let grant_url = format!(
+        "{}/v1/workspaces/{workspace}/projects/{project_id}/grants",
+        hub.base
+    );
+    let grant_post = |path: &str| {
+        hub.client
+            .post(path)
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+    };
+    let initial_grant = json_at(
+        grant_post(&grant_url)
+            .json(&json!({
+                "principal_id": agent_id,
+                "authority": { "scopes": [
+                    "tasks.read", "tasks.update", "tasks.claim", "tasks.result", "operations.read"
+                ] },
+                "reason": "Authorize the agent on the restricted baseline project"
+            }))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
     let issued = hub
         .client
         .post(format!(
@@ -838,6 +869,25 @@ async fn task_claim_fence_receipt_and_two_clients() {
     .unwrap();
     assert_eq!(inserted.rows_affected(), 2);
 
+    // Temporarily revoke the agent's grant before minting the browser cursor so
+    // the results collection test exercises missing-grant concealment and grant/revoke transitions.
+    let initial_grant_id = initial_grant["project_grant_id"].as_str().unwrap();
+    assert_eq!(
+        json_at(
+            grant_post(&format!("{grant_url}/{initial_grant_id}/revoke"))
+                .json(&json!({
+                    "expected_revision": initial_grant["revision"],
+                    "reason": "Exercise missing-grant concealment on results collection"
+                }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await["status"],
+        "revoked"
+    );
+
     let results_url = format!(
         "{}/v1/workspaces/{workspace}/tasks/{second_id}/results",
         hub.base
@@ -925,20 +975,6 @@ async fn task_claim_fence_receipt_and_two_clients() {
     .await;
     assert_eq!(hidden["error"]["code"], "not_found");
 
-    let grant_url = format!(
-        "{}/v1/workspaces/{workspace}/projects/{project_id}/grants",
-        hub.base
-    );
-    let grant_post = |path: &str| {
-        hub.client
-            .post(path)
-            .header("X-AW-Version", "1.0")
-            .header("Content-Type", "application/json")
-            .header("Origin", ORIGIN)
-            .header("Cookie", &cookie)
-            .header("X-AW-CSRF", &csrf)
-            .header("Idempotency-Key", Uuid::new_v4().to_string())
-    };
     let grant = grant_post(&grant_url)
         .json(&json!({
             "principal_id": agent_id,
@@ -1009,6 +1045,23 @@ async fn task_claim_fence_receipt_and_two_clients() {
     )
     .await;
     assert_eq!(hidden["error"]["code"], "not_found");
+
+    // Re-provision the agent's direct project grant for the subsequent CLI and MCP checks.
+    json_at(
+        grant_post(&grant_url)
+            .json(&json!({
+                "principal_id": agent_id,
+                "authority": { "scopes": [
+                    "tasks.read", "tasks.update", "tasks.claim", "tasks.result", "operations.read"
+                ] },
+                "reason": "Restore agent grant on restricted baseline project"
+            }))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
 
     let (code, expired_claim) = aw(
         &hub.base,
