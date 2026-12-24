@@ -1132,6 +1132,33 @@ fn version_body(
     author_kind: &str,
     withdrawn: Option<time::OffsetDateTime>,
 ) -> Value {
+    version_metadata(
+        artifact_id,
+        version_id,
+        revision,
+        name,
+        media,
+        size,
+        sha,
+        published,
+        json!({ "principal_id": author_id.to_string(), "kind": author_kind }),
+        withdrawn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn version_metadata(
+    artifact_id: Uuid,
+    version_id: Uuid,
+    revision: i64,
+    name: &str,
+    media: &str,
+    size: i64,
+    sha: &str,
+    published: time::OffsetDateTime,
+    author: Value,
+    withdrawn: Option<time::OffsetDateTime>,
+) -> Value {
     let mut body = json!({
         "artifact_id": artifact_id.to_string(),
         "artifact_version_id": version_id.to_string(),
@@ -1141,10 +1168,7 @@ fn version_body(
         "size_bytes": size.to_string(),
         "sha256": sha,
         "created_at": task::format_ts(published),
-        "author": {
-            "principal_id": author_id.to_string(),
-            "kind": author_kind,
-        },
+        "author": author,
     });
     if let Some(withdrawn) = withdrawn {
         body["tombstoned_at"] = json!(task::format_ts(withdrawn));

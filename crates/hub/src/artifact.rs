@@ -1,4 +1,4 @@
-//! Artifact upload, publish, download, and tombstone routes.
+//! Artifact version history, upload, publish, download, and tombstone routes.
 
 use aw_application::artifact::{
     ArtifactStore, CreateUpload, PublishUpload, ReadArtifact, StageBytes, TombstoneVersion,
@@ -36,6 +36,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/publish",
             post(publish),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions",
+            get(task::list_artifact_versions),
         )
         .route(
             "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions/{artifact_version_id}",
