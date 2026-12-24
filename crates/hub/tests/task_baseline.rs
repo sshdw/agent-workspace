@@ -814,6 +814,153 @@ async fn task_claim_fence_receipt_and_two_clients() {
         .as_str()
         .unwrap()
         .to_owned();
+
+    // Add immutable history to the real published result, including a timestamp tie.
+    let tied_result = Uuid::from_u128(1);
+    let older_result = Uuid::from_u128(2);
+    let inserted = sqlx::query(
+        "INSERT INTO aw.task_results (workspace_id, result_id, task_id, attempt_id, version,
+                                      published_by_principal_id, summary, published_at)
+         SELECT workspace_id, $3::uuid, task_id, attempt_id, 2,
+                published_by_principal_id, 'same publication time', published_at
+           FROM aw.task_results WHERE workspace_id = $1 AND result_id = $2
+         UNION ALL
+         SELECT workspace_id, $4::uuid, task_id, attempt_id, 3,
+                published_by_principal_id, 'older publication time', published_at - INTERVAL '1 second'
+           FROM aw.task_results WHERE workspace_id = $1 AND result_id = $2",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(result_id).unwrap())
+    .bind(tied_result)
+    .bind(older_result)
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 2);
+
+    let results_url = format!(
+        "{}/v1/workspaces/{workspace}/tasks/{second_id}/results",
+        hub.base
+    );
+    let browser_get = |path: &str| {
+        hub.client
+            .get(path)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &cookie)
+    };
+    let first_response = browser_get(&format!("{results_url}?limit=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_response.status(), StatusCode::OK);
+    assert_eq!(first_response.headers()["cache-control"], "no-store");
+    assert_eq!(first_response.headers()["x-aw-version"], "1.0");
+    assert!(first_response.headers().contains_key("x-request-id"));
+    let first: Value = first_response.json().await.unwrap();
+    assert_eq!(
+        first["items"],
+        json!([{
+            "result_id": tied_result,
+            "task_id": second_id,
+            "attempt_id": read_back["attempt_id"],
+            "revision": "2",
+            "summary": "same publication time",
+            "author": null,
+            "created_at": read_back["created_at"],
+        }])
+    );
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second_page = browser_get(&format!("{results_url}?limit=1&page_cursor={cursor}"))
+        .send()
+        .await
+        .unwrap();
+    let second_page = json_at(second_page, StatusCode::OK).await;
+    let mut expected = read_back.clone();
+    expected.as_object_mut().unwrap().remove("_replay");
+    expected["author"] = Value::Null;
+    assert_eq!(second_page["items"], json!([expected]));
+    let next = second_page["next_cursor"].as_str().unwrap();
+    let final_page = browser_get(&format!("{results_url}?limit=1&page_cursor={next}"))
+        .send()
+        .await
+        .unwrap();
+    let final_page = json_at(final_page, StatusCode::OK).await;
+    assert_eq!(final_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(final_page["items"][0]["result_id"], json!(older_result));
+    assert_eq!(final_page["next_cursor"], Value::Null);
+
+    let empty_url = format!(
+        "{}/v1/workspaces/{workspace}/tasks/{third_id}/results",
+        hub.base
+    );
+    let empty = json_at(
+        browser_get(&empty_url).send().await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(empty["items"], json!([]));
+    assert_eq!(empty["next_cursor"], Value::Null);
+    for path in [
+        format!("{empty_url}?limit=1&page_cursor={cursor}"),
+        format!("{results_url}?limit=1&page_cursor={cursor}x"),
+    ] {
+        let error = json_at(
+            browser_get(&path).send().await.unwrap(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"]["code"], "cursor_invalid");
+    }
+    let bearer_get = |path: &str| {
+        hub.client
+            .get(path)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&token)
+    };
+    let bearer = json_at(
+        bearer_get(&format!("{results_url}?limit=1"))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(bearer["items"], first["items"]);
+    let error = json_at(
+        bearer_get(&format!("{results_url}?limit=1&page_cursor={cursor}"))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "cursor_invalid");
+    let foreign_url = format!(
+        "{}/v1/workspaces/{other_workspace}/tasks/{second_id}/results",
+        hub.base
+    );
+    assert_eq!(
+        bearer_get(&foreign_url).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    sqlx::query(
+        "UPDATE aw.workspace_clocks SET authz_epoch = authz_epoch + 1 WHERE workspace_id = $1",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let stale = json_at(
+        browser_get(&format!("{results_url}?limit=1&page_cursor={cursor}"))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], "scope_changed");
+
     let (code, expired_claim) = aw(
         &hub.base,
         &token,

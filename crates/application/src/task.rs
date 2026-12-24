@@ -240,6 +240,9 @@ pub enum TaskCollection {
         agent_id: Option<[u8; 16]>,
         oldest: bool,
     },
+    Results {
+        task_id: [u8; 16],
+    },
     Reviews {
         task_id: [u8; 16],
     },

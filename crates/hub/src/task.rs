@@ -116,7 +116,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/results",
-            post(publish_result),
+            get(list_results).post(publish_result),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/complete",
@@ -922,6 +922,7 @@ enum CollectionRoute {
     ExternalOperations,
     Agents,
     Tasks,
+    Results(Uuid),
     Reviews(Uuid),
     Recoveries(Uuid),
     Search,
@@ -1057,6 +1058,23 @@ async fn list_tasks(
     list_page(&state, &headers, &uri, ids).await
 }
 
+async fn list_results(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace_id, task_id))| {
+                Ok((
+                    page_uuid(&workspace_id)?,
+                    CollectionRoute::Results(page_uuid(&task_id)?),
+                ))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
 pub(super) async fn list_reviews(
     State(state): State<health::HubState>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -1132,6 +1150,7 @@ async fn list_page(
             | CollectionRoute::Project(_)
             | CollectionRoute::Repositories(_)
             | CollectionRoute::ExternalOperations
+            | CollectionRoute::Results(_)
             | CollectionRoute::Recoveries(_)
     )
     .then_some(workspace_id);
@@ -1214,6 +1233,10 @@ fn page_command(
             query,
             kind,
             project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if let CollectionRoute::Results(id) = route {
+        TaskCollection::Results {
+            task_id: *id.as_bytes(),
         }
     } else if let CollectionRoute::Recoveries(id) = route {
         TaskCollection::Recoveries {
