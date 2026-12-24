@@ -1571,14 +1571,7 @@ async fn see_action(
     action: Action,
     at: OffsetDateTime,
 ) -> Result<Gate, TaskFailure> {
-    let Some(project_id) = project_id else {
-        return Ok(if access.allows(action) {
-            Gate::Allowed
-        } else {
-            Gate::Hidden
-        });
-    };
-    task::gate_project(tx, access, workspace_id, project_id, action, at).await
+    task::disclosure::gate_scope(tx, access, workspace_id, project_id, action, at).await
 }
 
 async fn confirm_artifact(
@@ -1643,10 +1636,22 @@ async fn confirm_related(
     .fetch_optional(&mut **tx)
     .await
     .map_err(task::unavailable)?;
+    let read_action = match kind {
+        "knowledge" => Action::KnowledgeRead,
+        "artifact" => Action::ArtifactsRead,
+        "task" => Action::TasksRead,
+        "project" => Action::ProjectsRead,
+        _ => return Err(TaskFailure::Unprocessable("invalid_reference")),
+    };
     let Some(project_id) = project else {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     };
-    if see(tx, access, workspace_id, project_id, at).await? != Gate::Allowed {
+    let scope = if kind == "project" {
+        project_id.or(Some(id))
+    } else {
+        project_id
+    };
+    if see_action(tx, access, workspace_id, scope, read_action, at).await? != Gate::Allowed {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     }
     Ok(())

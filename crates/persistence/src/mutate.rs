@@ -67,13 +67,13 @@ pub(crate) async fn replay_authorized(
             .fetch_optional(&mut **tx)
             .await
             .map_err(task::unavailable)?;
-            if let Some(project_id) = project.flatten() {
-                task::apply_gate(
-                    task::gate_project(tx, access, workspace_id, project_id, action, at).await?,
-                )?;
-            } else if project.is_none() || !access.allows(action) {
+            let Some(project_id) = project else {
                 return Err(TaskFailure::NotFound);
-            }
+            };
+            task::apply_gate(
+                task::disclosure::gate_scope(tx, access, workspace_id, project_id, action, at)
+                    .await?,
+            )?;
         }
     }
     Ok(Some(prior))

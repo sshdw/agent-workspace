@@ -1140,26 +1140,70 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     let cursor = snapshot["resume_cursor"].as_str().unwrap();
     claim(&hub, &cookie, &csrf, &workspace, &id).await;
     fixture.browser_lock_order(proof).await;
+    let agent = Uuid::parse_str(&agent_id).unwrap();
+    let owner_principal: Uuid = sqlx::query_scalar(
+        "SELECT owner_principal_id FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(fixture.workspace)
+    .bind(agent)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let provision_agent_grant = || async {
+        let grant_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.project_grants (workspace_id, grant_id, project_id, principal_id,
+             granted_by_principal_id, permission_scope, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())",
+        )
+        .bind(fixture.workspace)
+        .bind(grant_id)
+        .bind(fixture.project)
+        .bind(agent)
+        .bind(owner_principal)
+        .bind(json!({"scopes": ["tasks.read", "tasks.claim"]}))
+        .execute(&admin)
+        .await
+        .unwrap();
+        grant_id
+    };
+    let remove_agent_grant = |grant_id: Uuid| {
+        let admin = &admin;
+        let workspace = fixture.workspace;
+        async move {
+            sqlx::query("DELETE FROM aw.project_grants WHERE workspace_id = $1 AND grant_id = $2")
+                .bind(workspace)
+                .bind(grant_id)
+                .execute(admin)
+                .await
+                .unwrap();
+        }
+    };
+    // D8 A (BLK-18): restricted projects require direct active grants for both
+    // the agent and its owner. Provision the agent grant for collection/MCP checks
+    // and remove it before inbox tests (which assert missing-grant concealment)
+    // and owner_grant_expiry (which manages its own direct grant).
+    let collection_grant = provision_agent_grant().await;
     fixture
         .page_scope(Uuid::parse_str(&release_id).unwrap())
         .await;
     fixture.limited_page_authority(credential_id).await;
-    fixture
-        .inbox_scope(proof, Uuid::parse_str(&agent_id).unwrap(), credential_id)
-        .await;
+    remove_agent_grant(collection_grant).await;
+    fixture.inbox_scope(proof, agent, credential_id).await;
     fixture
         .inbox_retention(
             &hub,
             &cookie,
-            Uuid::parse_str(&agent_id).unwrap(),
+            agent,
             credential_id,
             Uuid::parse_str(&release_id).unwrap(),
         )
         .await;
     fixture.events(&db, proof, cursor).await;
+    let transport_grant = provision_agent_grant().await;
     fixture.finite_responses().await;
-    let agent = Uuid::parse_str(&agent_id).unwrap();
     fixture.rejected_receipt_expiry(agent).await;
+    remove_agent_grant(transport_grant).await;
     fixture.owner_grant_expiry(agent).await;
     let unavailable_db = PgPool::connect(runtime_url.as_str()).await.unwrap();
     let pending = fixture
