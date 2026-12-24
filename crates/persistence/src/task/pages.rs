@@ -108,6 +108,12 @@ impl Page {
             TaskCollection::Results { task_id } => json!(["results", task_id]),
             TaskCollection::Recoveries { task_id } => json!(["recoveries", task_id]),
             TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
+            TaskCollection::Knowledge {
+                project_id,
+                kind,
+                status,
+                oldest,
+            } => json!(["knowledge", project_id, kind, status, oldest]),
             TaskCollection::Search {
                 query,
                 kind,
@@ -170,6 +176,7 @@ impl Page {
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
             TaskCollection::Agents { .. } => &[Action::AgentsRead],
+            TaskCollection::Knowledge { .. } => &[Action::KnowledgeRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -240,6 +247,7 @@ impl Page {
                 return Err(TaskFailure::InvalidRequest);
             }
             TaskCollection::Tasks { project_id, .. }
+            | TaskCollection::Knowledge { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
             TaskCollection::Checkpoints { task_id }
             | TaskCollection::Results { task_id }
@@ -380,6 +388,16 @@ impl Page {
             authority.update(&fingerprint(
                 "git-task-projects",
                 &json!(git_task_projects),
+            )?);
+        }
+        let include_workspace_knowledge = matches!(self.target, TaskCollection::Knowledge { .. })
+            && filter.is_none()
+            && disclosure::evaluate_workspace_visibility(access, &[Action::KnowledgeRead])
+                == Gate::Allowed;
+        if matches!(self.target, TaskCollection::Knowledge { .. }) {
+            authority.update(&fingerprint(
+                "knowledge-workspace",
+                &json!(include_workspace_knowledge),
             )?);
         }
         authority.update(&fingerprint("projects", &json!(projects))?);
@@ -524,6 +542,42 @@ impl Page {
             }
             TaskCollection::Reviews { task_id } => {
                 reviews(tx, &page, after, uuid_of(*task_id)).await
+            }
+            TaskCollection::Knowledge {
+                kind,
+                status,
+                oldest,
+                ..
+            } => {
+                let until = match &after {
+                    Some(key) => from_epoch_us(i128::from(key.0))?,
+                    None => self.agent_cursor_until,
+                };
+                if until <= at {
+                    return Err(TaskFailure::Gone("cursor_expired"));
+                }
+                *deadline = (*deadline).min(until);
+                let (rows, has_more) = crate::knowledge::knowledge_page_rows(
+                    tx,
+                    crate::knowledge::KnowledgePage {
+                        workspace: self.workspace,
+                        projects: &projects,
+                        include_workspace_level: include_workspace_knowledge,
+                        kind: kind.as_deref(),
+                        status: status.as_deref(),
+                        oldest: *oldest,
+                        after: after.map(|key| (key.1, key.2)),
+                        limit: self.limit,
+                    },
+                )
+                .await?;
+                let mut last = None;
+                let mut items = Vec::with_capacity(rows.len());
+                for (created_at, id, body) in rows {
+                    last = Some(Key(timestamp_micros(until), created_at, id));
+                    items.push(body);
+                }
+                Ok(page.finish(items, if has_more { last.as_ref() } else { None }))
             }
             TaskCollection::Search { query, kind, .. } => {
                 search::hits(
@@ -859,5 +913,97 @@ mod tests {
             &json!({"scopes":["tasks.read"], "task_ids":[]})
         ));
         assert!(!action_list_only(&json!({"scopes":["tasks.read", null]})));
+    }
+
+    #[test]
+    fn knowledge_cursor_binds_filters_sort_and_authority_scope() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(40);
+        let workspace = Uuid::from_u128(10);
+        let access = Access {
+            principal_id: Uuid::from_u128(20),
+            kind: PrincipalKind::Agent,
+            class: ProofClass::Bearer,
+            role: None,
+            owner_role: Some(aw_domain::workspace::Role::Member),
+            owner_principal_id: Some(Uuid::from_u128(30)),
+            scopes: vec!["knowledge.read".to_owned()],
+            token_id: Some(Uuid::from_u128(40)),
+            user_id: None,
+            web_session_id: None,
+        };
+        let digest = CredentialDigest::from_storage([7; 32]);
+        let make_page = |kind: Option<&str>, status: Option<&str>, oldest: bool| {
+            Page::new(
+                ListTaskPage {
+                    proof: Proof {
+                        class: ProofClass::Bearer,
+                        hex: "fixture-secret".to_owned(),
+                    },
+                    workspace_id: *workspace.as_bytes(),
+                    target: TaskCollection::Knowledge {
+                        project_id: None,
+                        kind: kind.map(str::to_owned),
+                        status: status.map(str::to_owned),
+                        oldest,
+                    },
+                    limit: 10,
+                    cursor: None,
+                    cursor_key: [3; 32],
+                    incarnation: [5; 16],
+                },
+                &access,
+                1,
+                Uuid::from_u128(50),
+                &digest,
+                now,
+            )
+            .unwrap()
+        };
+
+        let base = make_page(Some("note"), Some("active"), false);
+        let bound_a = BoundPage {
+            workspace,
+            limit: base.limit,
+            signer: &base.signer,
+            scope: [1; 32],
+        };
+        let until = now + Duration::minutes(15);
+        let item_id = Uuid::from_u128(99);
+        let cursor = bound_a.encode(&Key(timestamp_micros(until), now, item_id));
+
+        let decoded = bound_a.decode(&cursor).unwrap();
+        assert_eq!(decoded.0, timestamp_micros(until));
+        assert_eq!(decoded.1, now);
+        assert_eq!(decoded.2, item_id);
+
+        // Changing authority scope (e.g. revoked project grant) yields scope_changed.
+        let bound_changed = BoundPage {
+            workspace,
+            limit: base.limit,
+            signer: &base.signer,
+            scope: [2; 32],
+        };
+        assert!(matches!(
+            bound_changed.decode(&cursor),
+            Err(TaskFailure::Conflict(TaskConflict::ScopeChanged))
+        ));
+
+        // Replaying cursor under different kind, status, or sort yields cursor_invalid.
+        for other in [
+            make_page(Some("decision"), Some("active"), false),
+            make_page(Some("note"), Some("draft"), false),
+            make_page(Some("note"), Some("active"), true),
+        ] {
+            let bound_other = BoundPage {
+                workspace,
+                limit: other.limit,
+                signer: &other.signer,
+                scope: [1; 32],
+            };
+            assert!(matches!(
+                bound_other.decode(&cursor),
+                Err(TaskFailure::Cursor)
+            ));
+        }
     }
 }

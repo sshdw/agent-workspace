@@ -926,6 +926,7 @@ enum CollectionRoute {
     Results(Uuid),
     Reviews(Uuid),
     Recoveries(Uuid),
+    Knowledge,
     Search,
 }
 
@@ -1127,6 +1128,18 @@ async fn list_recoveries(
     list_page(&state, &headers, &uri, ids).await
 }
 
+pub(super) async fn list_knowledge(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Knowledge)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
 pub(super) async fn list_search(
     State(state): State<health::HubState>,
     path: Result<Path<String>, PathRejection>,
@@ -1171,6 +1184,7 @@ async fn list_page(
             | CollectionRoute::Checkpoints(_)
             | CollectionRoute::Results(_)
             | CollectionRoute::Recoveries(_)
+            | CollectionRoute::Knowledge
     )
     .then_some(workspace_id);
     let (request_id, proof) =
@@ -1235,6 +1249,30 @@ fn page_command(
     } else if let CollectionRoute::Agents = route {
         TaskCollection::Agents {
             project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if matches!(route, CollectionRoute::Knowledge) {
+        let kind = params.remove("kind");
+        if let Some(kind) = kind
+            && aw_domain::knowledge::parse_kind(kind).is_none()
+        {
+            return Err(invalid);
+        }
+        let status = params.remove("status");
+        if !matches!(
+            status,
+            None | Some("draft" | "proposed" | "active" | "superseded" | "rejected")
+        ) {
+            return Err(invalid);
+        }
+        TaskCollection::Knowledge {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            kind: kind.map(str::to_owned),
+            status: status.map(str::to_owned),
+            oldest: match params.remove("sort") {
+                None | Some("default") => false,
+                Some("oldest") => true,
+                _ => return Err(invalid),
+            },
         }
     } else if matches!(route, CollectionRoute::Search) {
         let query = percent_decode(params.remove("q").ok_or(invalid)?)?;

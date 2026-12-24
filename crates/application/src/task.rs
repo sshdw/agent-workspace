@@ -252,6 +252,12 @@ pub enum TaskCollection {
     Recoveries {
         task_id: [u8; 16],
     },
+    Knowledge {
+        project_id: Option<[u8; 16]>,
+        kind: Option<String>,
+        status: Option<String>,
+        oldest: bool,
+    },
     /// Search authorized titles/content through the same finite-disclosure fence.
     Search {
         query: String,

@@ -1017,6 +1017,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     assert_eq!(withdrawn.status(), StatusCode::NOT_FOUND);
 
     verify_canonical_visibility_d8a(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_list_knowledge(&hub, &admin, &workspace, &cookie, &csrf).await;
 }
 
 /// End-to-end BLK-18 / D8 A verification: Knowledge detail, Artifact detail/download,
@@ -1424,6 +1425,493 @@ async fn verify_canonical_visibility_d8a(
     .await;
     assert_eq!(neither_search["items"].as_array().unwrap().len(), 1);
     assert_eq!(neither_search["items"][0]["ref"]["id"], workspace_k_id);
+}
+
+/// End-to-end P1-BE-14 verification for `listKnowledge` (`GET /v1/workspaces/{workspace_id}/knowledge`).
+async fn verify_list_knowledge(
+    hub: &Hub,
+    admin: &PgPool,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let post_human = |path: String, body: Value, status: StatusCode| async move {
+        let response = hub
+            .client
+            .post(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        json_at(response, status).await
+    };
+
+    let restricted_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LK Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let workspace_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LK Workspace", "visibility": "workspace", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Seed workspace-level item (project_id = None), workspace-visible project item
+    //    (with active version), and a NEWEST restricted-project item (so it would rank
+    //    first under default sort=newest if not filtered before sort/pagination).
+    let ws_item = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "runbook",
+            "title": "lk-workspace-level-runbook",
+            "reason": "Workspace-level runbook for listKnowledge.",
+            "body": "workspace level content"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let ws_kv_id = ws_item["knowledge_version_id"].as_str().unwrap().to_owned();
+
+    let proj_item = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "spec",
+            "title": "lk-visible-project-spec",
+            "reason": "Visible project spec for listKnowledge.",
+            "project_id": workspace_project,
+            "body": "visible project spec body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let proj_k_id = proj_item["knowledge_id"].as_str().unwrap().to_owned();
+    let proj_kv_id = proj_item["knowledge_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let proj_proposed = post_human(
+        format!("{prefix}/knowledge/{proj_k_id}/promote"),
+        json!({
+            "expected_revision": proj_item["revision"],
+            "knowledge_version_id": proj_kv_id,
+            "reason": "Submit spec."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let proj_active = post_human(
+        format!("{prefix}/knowledge/{proj_k_id}/approve"),
+        json!({
+            "expected_revision": proj_proposed["revision"],
+            "knowledge_version_id": proj_kv_id,
+            "reason": "Approve spec."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(proj_active["status"], "active");
+
+    // Seed restricted item LAST so its created_at is newest (first under sort=default).
+    let restricted_item = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "runbook",
+            "title": "lk-restricted-newest-runbook",
+            "reason": "Hidden newest runbook inside restricted project.",
+            "project_id": restricted_project,
+            "body": "restricted runbook body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let restricted_kv_id = restricted_item["knowledge_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Create an agent owned by the workspace owner.
+    let agent = post_human(
+        format!("{prefix}/agents"),
+        json!({ "display_name": "LK List Agent" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_id = agent["agent_id"].as_str().unwrap().to_owned();
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let full_token = post_human(
+        format!("{prefix}/credentials"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["workspace.read", "knowledge.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let no_knowledge_token = post_human(
+        format!("{prefix}/credentials"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["workspace.read", "tasks.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let agent_get = |path: &str, token: &str| {
+        let url = format!("{}{path}", hub.base);
+        let token = token.to_owned();
+        async move {
+            hub.client
+                .get(url)
+                .header("X-AW-Version", "1.0")
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Unauthenticated -> 401; missing knowledge.read ceiling -> 403 permission_denied.
+    let unauth = hub
+        .client
+        .get(format!("{}{prefix}/knowledge", hub.base))
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let denied = json_at(
+        agent_get(&format!("{prefix}/knowledge"), &no_knowledge_token).await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+
+    // Invalid filters and unknown parameters -> 400.
+    for bad_query in [
+        "kind=not_a_kind",
+        "status=not_a_status",
+        "sort=newest",
+        "page_size=10",
+        "limit=0",
+        "limit=201",
+        "project_id=not-a-uuid",
+    ] {
+        json_at(
+            agent_get(&format!("{prefix}/knowledge?{bad_query}"), &full_token).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let bad_cursor = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?page_cursor=invalid_cursor_token_1234"),
+            &full_token,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(bad_cursor["error"]["code"], "cursor_invalid");
+
+    // (a) Owner-only grant on restricted_project:
+    //     - Restricted item is hidden from unfiltered and kind=runbook listings.
+    //     - Workspace-level item and workspace-visible project item are both returned.
+    //     - Hidden restricted project_id filter returns 404 identical to nonexistent project_id.
+    let owner_only_runbooks = json_at(
+        agent_get(&format!("{prefix}/knowledge?kind=runbook"), &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    let runbook_ids: Vec<&str> = owner_only_runbooks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["knowledge_version_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(runbook_ids, vec![ws_kv_id.as_str()]);
+    assert!(owner_only_runbooks["next_cursor"].is_null());
+
+    let hidden_filter = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?project_id={restricted_project}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let missing_filter = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?project_id={}", Uuid::new_v4()),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(hidden_filter["error"]["code"], "not_found");
+    assert_eq!(missing_filter["error"]["code"], "not_found");
+
+    // Field-for-field match with getKnowledge on the visible spec item.
+    let spec_page = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?project_id={workspace_project}&kind=spec&status=active"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(spec_page["items"].as_array().unwrap().len(), 1);
+    let direct_get = json_at(
+        agent_get(&format!("{prefix}/knowledge/{proj_k_id}"), &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(spec_page["items"][0], direct_get);
+
+    // Pagination & sort (default newest-first vs oldest-first) when restricted item is hidden:
+    // The hidden newest restricted item must not affect count, order, or cursor.
+    let page1 = json_at(
+        agent_get(&format!("{prefix}/knowledge?limit=1"), &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["items"][0]["knowledge_version_id"], proj_kv_id);
+    let cursor1 = page1["next_cursor"].as_str().unwrap().to_owned();
+    // Replaying cursor under different sort -> 400 cursor_invalid.
+    let wrong_sort = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?limit=1&sort=oldest&page_cursor={cursor1}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(wrong_sort["error"]["code"], "cursor_invalid");
+    let page2 = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?limit=1&page_cursor={cursor1}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["items"][0]["knowledge_version_id"], ws_kv_id);
+
+    // (b) Grant agent direct knowledge.read on restricted_project (both owner + agent grants):
+    //     - Restricted newest runbook now ranks first under default sort, last under sort=oldest.
+    //     - project_id=<restricted> now returns 200 with the restricted item.
+    //     - Prior cursor1 (minted before grant) fails with 409 scope_changed.
+    let agent_grant = post_human(
+        format!("{prefix}/projects/{restricted_project}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["knowledge.read"] }
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_grant_id = agent_grant["project_grant_id"].as_str().unwrap().to_owned();
+
+    let stale_after_grant = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?limit=1&page_cursor={cursor1}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale_after_grant["error"]["code"], "scope_changed");
+
+    let both_default = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?kind=runbook&sort=default"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let default_ids: Vec<&str> = both_default["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["knowledge_version_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        default_ids,
+        vec![restricted_kv_id.as_str(), ws_kv_id.as_str()]
+    );
+
+    let both_oldest = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?kind=runbook&sort=oldest"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let oldest_ids: Vec<&str> = both_oldest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["knowledge_version_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        oldest_ids,
+        vec![ws_kv_id.as_str(), restricted_kv_id.as_str()]
+    );
+
+    let restricted_filtered = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?project_id={restricted_project}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(restricted_filtered["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        restricted_filtered["items"][0]["knowledge_version_id"],
+        restricted_kv_id
+    );
+
+    // Mint a cursor while both grants are active, then revoke owner grant (agent-only cell).
+    let both_page1 = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?kind=runbook&limit=1"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let both_cursor = both_page1["next_cursor"].as_str().unwrap().to_owned();
+
+    // (c) Agent-only grant (revoke owner's grant while agent's grant stays active):
+    //     - Restricted item is hidden again; project_id=<restricted> returns 404.
+    //     - both_cursor fails with 409 scope_changed.
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let owner_principal: Uuid = sqlx::query_scalar(
+        "SELECT owner_principal_id FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&agent_id).unwrap())
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let owner_grant_id: Uuid = sqlx::query_scalar(
+        "SELECT grant_id FROM aw.project_grants
+         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3 AND revoked_at IS NULL",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&restricted_project).unwrap())
+    .bind(owner_principal)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants/{owner_grant_id}/revoke"),
+        json!({ "expected_revision": "1", "reason": "LK agent-only matrix cell" }),
+        StatusCode::OK,
+    )
+    .await;
+
+    let agent_only_runbooks = json_at(
+        agent_get(&format!("{prefix}/knowledge?kind=runbook"), &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(agent_only_runbooks["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        agent_only_runbooks["items"][0]["knowledge_version_id"],
+        ws_kv_id
+    );
+    json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?project_id={restricted_project}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let scope_changed = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?kind=runbook&limit=1&page_cursor={both_cursor}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(scope_changed["error"]["code"], "scope_changed");
+
+    // (d) Neither grant (revoke agent's grant too) -> restricted item remains hidden.
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants/{agent_grant_id}/revoke"),
+        json!({ "expected_revision": "1", "reason": "LK neither-grant matrix cell" }),
+        StatusCode::OK,
+    )
+    .await;
+    let neither_runbooks = json_at(
+        agent_get(&format!("{prefix}/knowledge?kind=runbook"), &full_token).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(neither_runbooks["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        neither_runbooks["items"][0]["knowledge_version_id"],
+        ws_kv_id
+    );
+    json_at(
+        agent_get(
+            &format!("{prefix}/knowledge?project_id={restricted_project}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -37,6 +37,101 @@ pub(crate) struct KnowledgeContext {
     pub missing: Vec<&'static str>,
 }
 
+pub(crate) struct KnowledgePage<'a> {
+    pub workspace: Uuid,
+    pub projects: &'a [Uuid],
+    pub include_workspace_level: bool,
+    pub kind: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub oldest: bool,
+    pub after: Option<(OffsetDateTime, Uuid)>,
+    pub limit: i64,
+}
+
+pub(crate) async fn knowledge_page_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    page: KnowledgePage<'_>,
+) -> Result<(Vec<(OffsetDateTime, Uuid, Value)>, bool), TaskFailure> {
+    let sql = if page.oldest {
+        "SELECT v.knowledge_id, v.knowledge_version_id, v.version, i.revision, i.kind, v.state,
+                v.title, v.content, v.sources, i.project_id, v.author_principal_id, v.created_at,
+                CASE WHEN v.replaced_by_knowledge_version_id IS NOT NULL AND EXISTS (
+                    SELECT 1
+                    FROM aw.knowledge_versions rv
+                    JOIN aw.knowledge_items ri
+                      ON ri.workspace_id = rv.workspace_id AND ri.knowledge_id = rv.knowledge_id
+                    WHERE rv.workspace_id = v.workspace_id
+                      AND rv.knowledge_version_id = v.replaced_by_knowledge_version_id
+                      AND ri.archived_at IS NULL
+                      AND (ri.project_id = ANY($2) OR ($3 AND ri.project_id IS NULL))
+                ) THEN v.replaced_by_knowledge_version_id ELSE NULL END,
+                v.disposition_reason, v.artifact_version_id,
+                i.archived_at IS NOT NULL
+         FROM aw.knowledge_versions v
+         JOIN aw.knowledge_items i
+           ON i.workspace_id = v.workspace_id AND i.knowledge_id = v.knowledge_id
+         WHERE v.workspace_id = $1
+           AND i.archived_at IS NULL
+           AND (i.project_id = ANY($2) OR ($3 AND i.project_id IS NULL))
+           AND ($4::text IS NULL OR i.kind = $4)
+           AND ($5::text IS NULL OR v.state = $5)
+           AND ($6::timestamptz IS NULL
+                OR v.created_at > $6
+                OR (v.created_at = $6 AND v.knowledge_version_id > $7))
+         ORDER BY v.created_at ASC, v.knowledge_version_id ASC
+         LIMIT $8"
+    } else {
+        "SELECT v.knowledge_id, v.knowledge_version_id, v.version, i.revision, i.kind, v.state,
+                v.title, v.content, v.sources, i.project_id, v.author_principal_id, v.created_at,
+                CASE WHEN v.replaced_by_knowledge_version_id IS NOT NULL AND EXISTS (
+                    SELECT 1
+                    FROM aw.knowledge_versions rv
+                    JOIN aw.knowledge_items ri
+                      ON ri.workspace_id = rv.workspace_id AND ri.knowledge_id = rv.knowledge_id
+                    WHERE rv.workspace_id = v.workspace_id
+                      AND rv.knowledge_version_id = v.replaced_by_knowledge_version_id
+                      AND ri.archived_at IS NULL
+                      AND (ri.project_id = ANY($2) OR ($3 AND ri.project_id IS NULL))
+                ) THEN v.replaced_by_knowledge_version_id ELSE NULL END,
+                v.disposition_reason, v.artifact_version_id,
+                i.archived_at IS NOT NULL
+         FROM aw.knowledge_versions v
+         JOIN aw.knowledge_items i
+           ON i.workspace_id = v.workspace_id AND i.knowledge_id = v.knowledge_id
+         WHERE v.workspace_id = $1
+           AND i.archived_at IS NULL
+           AND (i.project_id = ANY($2) OR ($3 AND i.project_id IS NULL))
+           AND ($4::text IS NULL OR i.kind = $4)
+           AND ($5::text IS NULL OR v.state = $5)
+           AND ($6::timestamptz IS NULL
+                OR v.created_at < $6
+                OR (v.created_at = $6 AND v.knowledge_version_id > $7))
+         ORDER BY v.created_at DESC, v.knowledge_version_id ASC
+         LIMIT $8"
+    };
+    let rows = sqlx::query(sql)
+        .bind(page.workspace)
+        .bind(page.projects)
+        .bind(page.include_workspace_level)
+        .bind(page.kind)
+        .bind(page.status)
+        .bind(page.after.map(|(created_at, _)| created_at))
+        .bind(page.after.map(|(_, version_id)| version_id))
+        .bind(page.limit + 1)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(task::unavailable)?;
+    let limit = page.limit as usize;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit));
+    for row in rows.into_iter().take(limit) {
+        let version = version_from(row)?;
+        let body = document(tx, page.workspace, &version).await?;
+        items.push((version.created_at, version.version_id, body));
+    }
+    Ok((items, has_more))
+}
+
 struct Item {
     project_id: Option<Uuid>,
     kind: String,
