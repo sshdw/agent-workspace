@@ -617,6 +617,26 @@ async fn identity_auth_acl_and_revocation() {
         .unwrap();
     assert!(direct.headers().contains_key("x-request-id"));
     assert_eq!(json_ok(direct, StatusCode::OK).await, first["items"][0]);
+    json_error(
+        hub.get(&format!("{projects_url}/{public_one}?limit=1"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    json_error(
+        hub.get(&format!("{projects_url}/{public_one}"))
+            .header("Authorization", format!("Bearer {bearer_a}"))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
     let other = json_ok(
         get_project(&workspace_b, public_one, &cookie)
             .await
@@ -832,10 +852,29 @@ async fn identity_auth_acl_and_revocation() {
     .await;
     let owner_only = json_ok(as_agent("").await.unwrap(), StatusCode::OK).await;
     assert_eq!(owner_only, revoked);
+    let direct_as_agent = |project: Uuid| {
+        hub.get(&format!("{projects_url}/{project}"))
+            .header("Authorization", &agent_auth)
+            .send()
+    };
+    assert_eq!(
+        json_ok(direct_as_agent(public_one).await.unwrap(), StatusCode::OK).await,
+        first["items"][0]
+    );
+    json_error(
+        direct_as_agent(hidden).await.unwrap(),
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
     let agent_grant = json_ok(grant_read(&agent_id).await.unwrap(), StatusCode::CREATED).await;
     let both = json_ok(as_agent("").await.unwrap(), StatusCode::OK).await;
     assert_eq!(both["items"].as_array().unwrap().len(), 3);
     assert_eq!(both["items"][1]["project_id"], hidden.to_string());
+    assert_eq!(
+        json_ok(direct_as_agent(hidden).await.unwrap(), StatusCode::OK).await,
+        both["items"][1]
+    );
     let before_revocation = json_ok(as_agent("?limit=1").await.unwrap(), StatusCode::OK).await;
     let continuation = before_revocation["next_cursor"].as_str().unwrap();
     json_ok(revoke_read(&agent_grant).await.unwrap(), StatusCode::OK).await;
