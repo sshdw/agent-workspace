@@ -606,6 +606,13 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         "precondition_required"
     );
 
+    async fn checkpoint_response(response: reqwest::Response, status: StatusCode) -> Value {
+        let actual = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(actual, status, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
     let checkpoints_uri = |workspace: &str, task: &str| {
         format!(
             "{}/v1/workspaces/{workspace}/tasks/{task}/checkpoints",
@@ -637,7 +644,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
             }))
             .send()
     };
-    let checkpoint = json_at(
+    let checkpoint = checkpoint_response(
         save_checkpoint(
             claimed["task"]["revision"].clone(),
             "checkpoint without bytes",
@@ -667,7 +674,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     .unwrap();
     assert_eq!(bound.0, attempt_id);
     assert_eq!(bound.1, 1);
-    let newer = json_at(
+    let newer = checkpoint_response(
         save_checkpoint(
             json!(bound.2.to_string()),
             "identified work that needs recovery",
@@ -696,12 +703,12 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     let first_uri = format!("{checkpoints}?limit=1");
     let first = get_checkpoints(&first_uri).await.unwrap();
     assert_eq!(first.headers()["cache-control"], "no-store");
-    let first = json_at(first, StatusCode::OK).await;
+    let first = checkpoint_response(first, StatusCode::OK).await;
     let cursor = first["next_cursor"].as_str().unwrap();
     assert_eq!(first["items"], json!([expected[0]]));
     let continuation = format!("{first_uri}&page_cursor={cursor}");
     assert_eq!(
-        json_at(
+        checkpoint_response(
             get_checkpoints(&continuation).await.unwrap(),
             StatusCode::OK
         )
@@ -709,12 +716,12 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         json!({"items": [expected[1]], "next_cursor": null}),
     );
     assert_eq!(
-        json_at(get_checkpoints(&checkpoints).await.unwrap(), StatusCode::OK).await,
+        checkpoint_response(get_checkpoints(&checkpoints).await.unwrap(), StatusCode::OK).await,
         json!({"items": expected, "next_cursor": null}),
     );
     let empty_uri = checkpoints_uri(&workspace, &release_id);
     assert_eq!(
-        json_at(get_checkpoints(&empty_uri).await.unwrap(), StatusCode::OK).await,
+        checkpoint_response(get_checkpoints(&empty_uri).await.unwrap(), StatusCode::OK).await,
         json!({"items": [], "next_cursor": null}),
     );
     for path in [
@@ -722,7 +729,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         format!("{checkpoints}?limit=2&page_cursor={cursor}"),
     ] {
         assert_eq!(
-            json_at(
+            checkpoint_response(
                 get_checkpoints(&path).await.unwrap(),
                 StatusCode::BAD_REQUEST
             )
@@ -745,7 +752,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     ] {
         let response = get_checkpoints(&path).await.unwrap();
         assert_eq!(
-            json_at(response, StatusCode::NOT_FOUND).await["error"]["code"],
+            checkpoint_response(response, StatusCode::NOT_FOUND).await["error"]["code"],
             "not_found"
         );
     }
@@ -768,7 +775,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     .await
     .unwrap();
     assert_eq!(
-        json_at(
+        checkpoint_response(
             get_checkpoints(&continuation).await.unwrap(),
             StatusCode::CONFLICT
         )
