@@ -75,7 +75,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints",
-            post(save_checkpoint),
+            get(list_checkpoints).post(save_checkpoint),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery",
@@ -922,6 +922,7 @@ enum CollectionRoute {
     ExternalOperations,
     Agents,
     Tasks,
+    Checkpoints(Uuid),
     Results(Uuid),
     Reviews(Uuid),
     Recoveries(Uuid),
@@ -1058,6 +1059,23 @@ async fn list_tasks(
     list_page(&state, &headers, &uri, ids).await
 }
 
+async fn list_checkpoints(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace_id, task_id))| {
+                Ok((
+                    page_uuid(&workspace_id)?,
+                    CollectionRoute::Checkpoints(page_uuid(&task_id)?),
+                ))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
 async fn list_results(
     State(state): State<health::HubState>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -1150,6 +1168,7 @@ async fn list_page(
             | CollectionRoute::Project(_)
             | CollectionRoute::Repositories(_)
             | CollectionRoute::ExternalOperations
+            | CollectionRoute::Checkpoints(_)
             | CollectionRoute::Results(_)
             | CollectionRoute::Recoveries(_)
     )
@@ -1233,6 +1252,10 @@ fn page_command(
             query,
             kind,
             project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if let CollectionRoute::Checkpoints(id) = route {
+        TaskCollection::Checkpoints {
+            task_id: *id.as_bytes(),
         }
     } else if let CollectionRoute::Results(id) = route {
         TaskCollection::Results {
