@@ -1,5 +1,6 @@
 //! Authorized collections with scoped keyset pagination.
 mod agents;
+mod artifact_versions;
 mod communication;
 mod recovery;
 mod search;
@@ -25,7 +26,7 @@ struct BoundPage<'a> {
 }
 
 // Signed seek keys refer only to an already disclosed row. Tasks use
-// (-priority or 0, creation time, UUID). Checkpoints and results use
+// (-priority or 0, creation time, UUID). Checkpoints, results and artifact versions use
 // (expiry, descending server timestamp, UUID).
 struct Key(i64, OffsetDateTime, Uuid);
 
@@ -105,6 +106,9 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Checkpoints { task_id } => json!(["checkpoints", task_id]),
+            TaskCollection::ArtifactVersions { artifact_id } => {
+                json!(["artifact-versions", artifact_id])
+            }
             TaskCollection::Results { task_id } => json!(["results", task_id]),
             TaskCollection::Recoveries { task_id } => json!(["recoveries", task_id]),
             TaskCollection::Reviews { task_id } => json!(["reviews", task_id]),
@@ -170,6 +174,7 @@ impl Page {
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
             TaskCollection::Agents { .. } => &[Action::AgentsRead],
+            TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -212,10 +217,18 @@ impl Page {
             )
             .await;
         }
+        let artifact = if let TaskCollection::ArtifactVersions { artifact_id } = self.target {
+            Some(artifact_versions::target(tx, self.workspace, uuid_of(artifact_id)).await?)
+        } else {
+            None
+        };
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
             TaskCollection::Projects => None,
+            TaskCollection::ArtifactVersions { .. } => {
+                artifact.as_ref().and_then(|target| target.project_id)
+            }
             TaskCollection::Project { project_id }
             | TaskCollection::Repositories { project_id } => Some(uuid_of(*project_id)),
             TaskCollection::ExternalOperations {
@@ -260,6 +273,7 @@ impl Page {
         };
         let candidates = match filter {
             Some(id) => vec![id],
+            None if artifact.is_some() => Vec::new(),
             None => sqlx::query_scalar(
                 "SELECT project_id FROM aw.projects WHERE workspace_id = $1 AND archived_at IS NULL ORDER BY project_id")
                 .bind(self.workspace).fetch_all(&mut **tx).await.map_err(unavailable)?,
@@ -521,6 +535,18 @@ impl Page {
                 } else {
                     results(tx, &page, after, task_id, until).await
                 }
+            }
+            TaskCollection::ArtifactVersions { .. } => {
+                let until = match &after {
+                    Some(key) => from_epoch_us(i128::from(key.0))?,
+                    None => self.agent_cursor_until,
+                };
+                if until <= at {
+                    return Err(TaskFailure::Gone("cursor_expired"));
+                }
+                *deadline = (*deadline).min(until);
+                let artifact = artifact.ok_or(TaskFailure::NotFound)?;
+                artifact_versions::history(tx, &page, after, artifact, until).await
             }
             TaskCollection::Reviews { task_id } => {
                 reviews(tx, &page, after, uuid_of(*task_id)).await
