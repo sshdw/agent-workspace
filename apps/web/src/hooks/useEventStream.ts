@@ -26,7 +26,8 @@ const POLL_INTERVAL_MS = 30_000;
 
 function needsFreshSnapshot(error: unknown) {
   return error instanceof HubRequestError && (
-    (error.status === 410 && error.code === "cursor_expired") ||
+    (error.status === 400 && error.code === "cursor_invalid") ||
+    (error.status === 410 && (error.code === "cursor_expired" || error.code === "snapshot_expired")) ||
     (error.status === 409 && error.code === "scope_changed")
   );
 }
@@ -104,11 +105,11 @@ export function useEventStream(taskId: string | null, onProjectionDenied: (statu
       setState((s) => ({ ...s, syncing: true, error: null }));
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
-          const resumeCursor = cursor ?? await readSnapshot();
-          if (signal.aborted || !resumeCursor) return;
-          cursor = resumeCursor;
-          if (!navigator.onLine) throw new HubRequestError(0, undefined, "Offline");
           try {
+            const resumeCursor = cursor ?? await readSnapshot();
+            if (signal.aborted || !resumeCursor) return;
+            cursor = resumeCursor;
+            if (!navigator.onLine) throw new HubRequestError(0, undefined, "Offline");
             const body = await readEvents(resumeCursor);
             if (signal.aborted || !body) return;
             cursor = body.resume_cursor ?? resumeCursor;
