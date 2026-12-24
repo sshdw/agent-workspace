@@ -9,7 +9,7 @@ The English [Concept, Revision 2](AGENT-WORKSPACE-CONCEPT.md) is the normative p
 
 ## Historical development baseline (2026-12-24)
 
-At `ff90866fa7fe2837b352e0c2602afeee7d3ad10d`, the static route inventory recorded 176 OpenAPI operations, 103 explicit production routes and 73 missing routes; it does not establish runtime parity. Product CI and Stage 0 contracts CI succeeded on that SHA. The acceptance inventory reported 31 definitions `NOT_RUN` without a configured real product driver. PR #32 was an unmerged draft at that cutoff. These are historical development observations, not candidate or release evidence. See the [Stage 0 checks](tests/stage0/README.md) and [pending product acceptance](tests/pending/README.md).
+At `ff90866fa7fe2837b352e0c2602afeee7d3ad10d`, the static route inventory recorded 176 OpenAPI operations, 103 explicit production routes and 73 missing routes; it does not establish runtime parity. [Product CI](https://github.com/sshdw/agent-workspace/actions/runs/51509577629) and [Stage 0 contracts CI](https://github.com/sshdw/agent-workspace/actions/runs/51509577620) succeeded on that SHA. The acceptance inventory reported 31 definitions `NOT_RUN` without a configured real product driver. PR #32 was an unmerged draft at that cutoff. These are historical development observations, not candidate or release evidence. See the [Stage 0 checks](tests/stage0/README.md) and [pending product acceptance](tests/pending/README.md).
 
 ## Where to resume
 
