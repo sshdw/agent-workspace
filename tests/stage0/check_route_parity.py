@@ -198,7 +198,6 @@ KNOWN_MISSING = {
     ("listFolders", "GET", "/v1/workspaces/{workspace_id}/folders"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("listGroups", "GET", "/v1/workspaces/{workspace_id}/groups"): 'TASK-02-IDENTITY',
     ("listIntegrations", "GET", "/v1/workspaces/{workspace_id}/integrations"): 'P1.5',
-    ("listKnowledge", "GET", "/v1/workspaces/{workspace_id}/knowledge"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("listKnowledgeVersions", "GET", "/v1/workspaces/{workspace_id}/knowledge/{knowledge_id}/versions"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("listMessages", "GET", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',
     ("listProjectGrants", "GET", "/v1/workspaces/{workspace_id}/projects/{project_id}/grants"): 'TASK-02-IDENTITY',
