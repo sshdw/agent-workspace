@@ -12,8 +12,8 @@ vi.mock("../src/context/WorkspaceContext.tsx", () => ({
 
 const POLL_INTERVAL_MS = 30_000;
 
-function snapshot(cursor?: string) {
-  return { response: new Response(), data: { resume_cursor: cursor, next_cursor: null } };
+function snapshot(cursor?: string, nextCursor: string | null = null) {
+  return { response: new Response(), data: { resume_cursor: cursor, next_cursor: nextCursor } };
 }
 
 function events(cursor: string, eventCount = 0) {
@@ -67,7 +67,12 @@ afterEach(() => {
 });
 
 describe("bounded task event poll recovery", () => {
-  it.each([[410, "cursor_expired"], [409, "scope_changed"]])(
+  it.each([
+    [410, "cursor_expired"],
+    [400, "cursor_invalid"],
+    [410, "snapshot_expired"],
+    [409, "scope_changed"],
+  ])(
     "clears the event projection and resumes from a fresh authorized snapshot after %s %s",
     async (status, code) => {
       const replacement = deferred<ReturnType<typeof snapshot>>();
@@ -180,8 +185,16 @@ describe("bounded task event poll recovery", () => {
     expect(result.current).toMatchObject({ resumeCursor: "advanced", error: null });
   });
 
-  it.each([[400, "cursor_invalid"], [409, "revision_conflict"], [409, "cursor_expired"], [410, "scope_changed"],
-    [410, "snapshot_expired"], [401, "invalid_credential"]])(
+  it.each([
+    [400, "invalid_request"],
+    [400, "cursor_expired"],
+    [409, "revision_conflict"],
+    [409, "cursor_expired"],
+    [409, "snapshot_expired"],
+    [410, "scope_changed"],
+    [410, "cursor_invalid"],
+    [401, "invalid_credential"],
+  ])(
     "uses existing error handling for %s %s without a snapshot reset",
     async (status, code) => {
       mocks.get.mockResolvedValueOnce(snapshot("initial"))
@@ -219,4 +232,44 @@ describe("bounded task event poll recovery", () => {
     expect(requests()).toEqual(["snapshot", "poll:old", "snapshot"]);
     expect(result.current).toMatchObject({ resumeCursor: null, error: { status: 412 } });
   });
+
+  it.each([[410, "snapshot_expired"], [400, "cursor_invalid"]])(
+    "restarts a paged snapshot once after %s %s and paces repeated snapshot failures",
+    async (status, code) => {
+      mocks.get
+        .mockResolvedValueOnce(snapshot(undefined, "page-2"))
+        .mockResolvedValueOnce(failure(status, code))
+        .mockResolvedValueOnce(snapshot("fresh"))
+        .mockResolvedValueOnce(events("advanced", 1));
+      const { result, denied } = start();
+      await tick(0);
+      expect(requests()).toEqual(["snapshot", "snapshot", "snapshot", "poll:fresh"]);
+      expect(mocks.get.mock.calls[1][1].params.query).toMatchObject({ page_cursor: "page-2" });
+      expect(mocks.get.mock.calls[2][1].params.query.page_cursor).toBeUndefined();
+      expect(result.current).toMatchObject({ resumeCursor: "advanced", eventCount: 1, error: null });
+      expect(denied).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([[410, "snapshot_expired"], [400, "cursor_invalid"]])(
+    "does not tight-loop when repeated %s %s occurs during snapshot recovery",
+    async (status, code) => {
+      mocks.get
+        .mockResolvedValueOnce(failure(status, code))
+        .mockResolvedValueOnce(failure(status, code))
+        .mockResolvedValueOnce(snapshot("fresh"))
+        .mockResolvedValueOnce(events("advanced"));
+      const { result } = start();
+      await tick(0);
+      expect(requests()).toEqual(["snapshot", "snapshot"]);
+      expect(result.current).toMatchObject({ resumeCursor: null, syncing: false, error: { status, code } });
+
+      await reconnect();
+      expect(requests()).toEqual(["snapshot", "snapshot"]);
+
+      await tick();
+      expect(requests()).toEqual(["snapshot", "snapshot", "snapshot", "poll:fresh"]);
+      expect(result.current).toMatchObject({ resumeCursor: "advanced", error: null });
+    },
+  );
 });
