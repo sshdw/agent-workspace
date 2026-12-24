@@ -7,6 +7,10 @@ Requirements [Concept §§45–50](../../AGENT-WORKSPACE-CONCEPT.md#45-roles-and
 
 `draft → ready → in_progress → review → done`. Mark an affected path `blocked` with the missing evidence or decision, owner and downstream effects. Withdraw readiness when a prerequisite changes. The draft packages are implementation instructions for after Stage 0, subject to owner approval of the contracts they consume. TASK-01 is the first readiness candidate at that approval. A downstream package can enter preparation independently where its contract is approved and a reviewed fixture covers the boundary for development tests. Promote to `ready` for the declared scope only after verifying the approved contracts, ready dependencies or approved development-only substitutes, exact scoped files, traces, source provenance and observable checks. Live integrations and final product gates always require their real dependencies.
 
+The status column records the registry’s reported implementation state and its stated scope; the `Status **Draft**` metadata in each task package describes the package document, not a matching implementation status. These entries are not themselves SHA-bound independent review or approval records. Verify the applicable evidence and review gates for the exact scope before relying on or advancing a status.
+
+Historical, scope-limited records include [TASK-09 routing](integration-evidence/task09-routing/README.md), [TASK-09 workflows](integration-evidence/task09-workflows/README.md), [TASK-10 integration](integration-evidence/TASK-10.md), and the [TASK-11 restore rehearsal](../08-operations/evidence/TASK-11.md). Their recorded SHAs and limitations do not establish evidence for a later candidate.
+
 The edges below are the hard merge and product execution order. All nodes inherit the Stage 0 approval prerequisite. A direct prerequisite also supplies its ancestors. Cross-cutting E2E execution dependencies are explicit in [acceptance](ACCEPTANCE-CRITERIA.md).
 
 | Package | Accountable human | Direct prerequisites | Status |

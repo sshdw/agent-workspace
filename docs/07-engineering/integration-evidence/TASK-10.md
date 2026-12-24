@@ -1,5 +1,7 @@
 # TASK-10 | Single-host integration evidence
 
+**Historical boundary — not candidate evidence.** This record is bound to PR #17 baseline `dadf9d37e8187d1bf2bc45fcd94eeeac21b8c0c9`; observations must not be carried forward as evidence for a later candidate without a fresh authorized run.
+
 **2026-12-16 · Engineering diagnostic, not acceptance.** Product baseline: draft PR #17,
 `dadf9d37e8187d1bf2bc45fcd94eeeac21b8c0c9`. Use the PR head containing these tests
 for reproduction. No product, CI, transport or pending-manifest changes.

@@ -1,5 +1,7 @@
 # TASK-09 workflows and release readiness
 
+**Historical boundary — not candidate evidence.** This record is bound to PR #26 baseline `2ef085fc6c8d47d5959c869df179e8d8c59cc6fb`; observations must not be carried forward as evidence for a later candidate without a fresh authorized run.
+
 Preparation only. This draft is based on PR #26 at
 `2ef085fc6c8d47d5959c869df179e8d8c59cc6fb`. The draft PR identifies its
 published commit and tree, exact artifact and CI, and independent review.

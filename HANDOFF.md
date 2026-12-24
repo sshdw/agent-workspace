@@ -2,10 +2,14 @@
 
 - Status: Agent Workspace release continuation
 - Owner: Product owner
-- Revision: 3
-- Date: 2026-11-28
+- Revision: 4
+- Date: 2026-12-24
 
 The English [Concept, Revision 2](AGENT-WORKSPACE-CONCEPT.md) is the normative product specification. The Russian reference provides a translation. [DEC-001–011](DECISION-LOG.md) retain their approval and precedence. [AGENTS.md](AGENTS.md) governs all contributors. This handoff points to each authority and does not amend it.
+
+## Historical development baseline (2026-12-24)
+
+At `ff90866fa7fe2837b352e0c2602afeee7d3ad10d`, the static route inventory recorded 176 OpenAPI operations, 103 explicit production routes and 73 missing routes; it does not establish runtime parity. Product CI and Stage 0 contracts CI succeeded on that SHA. The acceptance inventory reported 31 definitions `NOT_RUN` without a configured real product driver. PR #32 was an unmerged draft at that cutoff. These are historical development observations, not candidate or release evidence. See the [Stage 0 checks](tests/stage0/README.md) and [pending product acceptance](tests/pending/README.md).
 
 ## Where to resume
 

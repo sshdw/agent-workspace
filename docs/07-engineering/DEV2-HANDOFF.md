@@ -2,13 +2,17 @@
 
 - Status: Release continuation; Stage 0 evidence retained below
 - Owner: Product owner
-- Revision: 3
-- Date: 2026-11-28
+- Revision: 4
+- Date: 2026-12-24
 - Entry points: [Concept §§45–50](../../AGENT-WORKSPACE-CONCEPT.md), [AGENTS.md](../../AGENTS.md), [task registry](TASK-REGISTRY.md)
 
 Begin with the [canonical concept](../../AGENT-WORKSPACE-CONCEPT.md), [release scope](../01-product/RELEASE-SCOPE.md), [decision log](../../DECISION-LOG.md), [task registry](TASK-REGISTRY.md), [review gates](REVIEW-GATES.md), and [release checklist](../08-operations/RELEASE-CHECKLIST.md). Follow package prerequisites and verify implementation and evidence for the exact candidate before advancing a gate. The registry records TASK-01–07 as done, TASK-08 done for the fixture path, TASK-09 in progress, and TASK-10–12 as draft. Scoped [Chromium routing and Git screenshot evidence](integration-evidence/task09-routing/README.md) and [workflow observations](integration-evidence/task09-workflows/README.md) exist; full candidate visual acceptance and product E2E-16/22 remain pending; live provider usage and E2E-25 remain blocked on OQ-007. TASK-08 live provider and cross-host evidence remain NOT_RUN. See the registry for the limits of each status.
 
-The optional local planning pack is at `.ai/RELEASE-PLAN/`; it is not a source of approved contracts. Resolve conflicts through the established governance process.
+The optional local planning pack is at `.ai/RELEASE-PLAN-V2/`; it is not a source of approved contracts. Resolve conflicts through the established governance process.
+
+## Historical development baseline (2026-12-24)
+
+At `ff90866fa7fe2837b352e0c2602afeee7d3ad10d`, the static route inventory recorded 176 OpenAPI operations, 103 explicit production routes and 73 missing routes; it does not establish runtime parity. Product CI and Stage 0 contracts CI succeeded on that SHA. The acceptance inventory reported 31 definitions `NOT_RUN` without a configured real product driver. PR #32 was an unmerged draft at that cutoff. These are historical development observations, not candidate or release evidence. See the [Stage 0 checks](../../tests/stage0/README.md) and [pending product acceptance](../../tests/pending/README.md).
 
 ## Evidence already available
 
