@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { contractHeaders, hubClient } from "../api/client.ts";
 import { HubRequestError, isTaskUnavailable, readHubError } from "../api/errors.ts";
 import { useWorkspace } from "../context/WorkspaceContext.tsx";
@@ -22,6 +22,15 @@ type PollPayload = {
   resume_cursor?: string;
 };
 
+const POLL_INTERVAL_MS = 30_000;
+
+function needsFreshSnapshot(error: unknown) {
+  return error instanceof HubRequestError && (
+    (error.status === 410 && error.code === "cursor_expired") ||
+    (error.status === 409 && error.code === "scope_changed")
+  );
+}
+
 export const LIVE_UNSUPPORTED =
   "Live event delivery is unsupported. The Hub serves bounded JSON polling on streamEvents, not browser SSE.";
 
@@ -37,7 +46,8 @@ export function useEventStream(taskId: string | null, onProjectionDenied: (statu
   const { workspaceId } = useWorkspace();
   const [state, setState] = useState<EventStreamState>(idleEventStreamState);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setState(idleEventStreamState());
     if (!workspaceId || !taskId) return;
     const workspace = workspaceId;
     const task = taskId;
@@ -47,64 +57,85 @@ export function useEventStream(taskId: string | null, onProjectionDenied: (statu
     let pending = false;
     let denied = false;
     let resumeQueued = false;
-    setState(idleEventStreamState());
+    let recovering = false;
+    let recoveryFailures = 0;
+    let retryAt = 0;
+
+    async function readSnapshot() {
+      let pageCursor: string | undefined;
+      do {
+        const snap = await hubClient.GET("/v1/workspaces/{workspace_id}/events/snapshot", {
+          params: {
+            path: { workspace_id: workspace },
+            query: {
+              projection: "task", task_id: task, limit: 100,
+              ...(pageCursor ? { page_cursor: pageCursor } : {}),
+            },
+          },
+          headers: contractHeaders(),
+          cache: "no-store",
+          signal,
+        });
+        if (signal.aborted) return null;
+        if (!snap.response.ok || !snap.data) throw await readHubError(snap.response);
+        pageCursor = snap.data.next_cursor ?? undefined;
+        if (!pageCursor && snap.data.resume_cursor) return snap.data.resume_cursor;
+      } while (pageCursor);
+      throw new HubRequestError(412, undefined, "Snapshot did not return a resume cursor");
+    }
+
+    async function readEvents(resumeCursor: string) {
+      const polled = await hubClient.GET("/v1/workspaces/{workspace_id}/events", {
+        params: {
+          path: { workspace_id: workspace },
+          query: { projection: "task", task_id: task, cursor: resumeCursor },
+        },
+        headers: contractHeaders(),
+        signal,
+      });
+      if (signal.aborted) return null;
+      if (!polled.response.ok || !polled.data) throw await readHubError(polled.response);
+      return polled.data as PollPayload;
+    }
 
     async function poll() {
-      if (signal.aborted || denied || pending) return;
+      if (signal.aborted || denied || pending || !navigator.onLine || Date.now() < retryAt) return;
       pending = true;
       setState((s) => ({ ...s, syncing: true, error: null }));
       try {
-        if (!cursor) {
-          let pageCursor: string | undefined;
-          for (;;) {
-            const snap = await hubClient.GET("/v1/workspaces/{workspace_id}/events/snapshot", {
-              params: {
-                path: { workspace_id: workspace },
-                query: {
-                  projection: "task", task_id: task, limit: 100,
-                  ...(pageCursor ? { page_cursor: pageCursor } : {}),
-                },
-              },
-              headers: contractHeaders(),
-              signal,
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const resumeCursor = cursor ?? await readSnapshot();
+          if (signal.aborted || !resumeCursor) return;
+          cursor = resumeCursor;
+          if (!navigator.onLine) throw new HubRequestError(0, undefined, "Offline");
+          try {
+            const body = await readEvents(resumeCursor);
+            if (signal.aborted || !body) return;
+            cursor = body.resume_cursor ?? resumeCursor;
+            recovering = false;
+            recoveryFailures = 0;
+            retryAt = 0;
+            setState({
+              unavailable: false,
+              live: body.live === true,
+              delivery: body.delivery ?? "bounded_poll",
+              syncing: false,
+              lastSyncedAt: new Date().toISOString(),
+              error: null,
+              resumeCursor: cursor,
+              eventCount: body.events?.length ?? 0,
+              unsupportedMessage: LIVE_UNSUPPORTED,
             });
-            if (signal.aborted) return;
-            if (!snap.response.ok || !snap.data) throw await readHubError(snap.response);
-            if (snap.data.next_cursor) {
-              pageCursor = snap.data.next_cursor;
-              continue;
-            }
-            cursor = snap.data.resume_cursor ?? null;
-            break;
-          }
-          if (!cursor) {
-            throw new HubRequestError(412, undefined, "Snapshot did not return a resume cursor");
+            return;
+          } catch (error) {
+            if (signal.aborted || !needsFreshSnapshot(error)) throw error;
+            cursor = null;
+            recovering = true;
+            setState({ ...idleEventStreamState(), syncing: true });
+            // Renew at most once per cycle, even if the replacement cursor is rejected too.
+            if (attempt > 0 || !navigator.onLine) throw error;
           }
         }
-
-        const polled = await hubClient.GET("/v1/workspaces/{workspace_id}/events", {
-          params: {
-            path: { workspace_id: workspace },
-            query: { projection: "task", task_id: task, cursor },
-          },
-          headers: contractHeaders(),
-          signal,
-        });
-        if (signal.aborted) return;
-        if (!polled.response.ok || !polled.data) throw await readHubError(polled.response);
-        const body = polled.data as PollPayload;
-        cursor = body.resume_cursor ?? cursor;
-        setState({
-          unavailable: false,
-          live: body.live === true,
-          delivery: body.delivery ?? "bounded_poll",
-          syncing: false,
-          lastSyncedAt: new Date().toISOString(),
-          error: null,
-          resumeCursor: cursor,
-          eventCount: body.events?.length ?? 0,
-          unsupportedMessage: LIVE_UNSUPPORTED,
-        });
       } catch (error) {
         if (signal.aborted) return;
         if (isTaskUnavailable(error)) {
@@ -118,9 +149,15 @@ export function useEventStream(taskId: string | null, onProjectionDenied: (statu
           onProjectionDenied(error.status);
           return;
         }
+        const requestError = error instanceof HubRequestError ? error : new HubRequestError(0, undefined, String(error));
+        if (recovering) {
+          recoveryFailures = Math.min(recoveryFailures + 1, 3);
+          const delay = POLL_INTERVAL_MS * 2 ** (recoveryFailures - 1) * (1 - Math.random() / 4);
+          retryAt = Date.now() + Math.max(delay, (requestError.retryAfterSeconds ?? 0) * 1000);
+        }
         setState((s) => ({
           ...s, syncing: false,
-          error: error instanceof HubRequestError ? error : new HubRequestError(0, undefined, String(error)),
+          error: requestError,
         }));
       } finally {
         pending = false;
@@ -136,7 +173,7 @@ export function useEventStream(taskId: string | null, onProjectionDenied: (statu
       else void poll();
     }
 
-    const timer = setInterval(() => void poll(), 30_000);
+    const timer = setInterval(() => void poll(), POLL_INTERVAL_MS);
     window.addEventListener("online", reconnect);
     void poll();
     return () => {
