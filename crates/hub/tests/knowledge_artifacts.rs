@@ -3190,12 +3190,43 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         .unwrap()
         .to_owned();
 
-    // Create a member (agent owner) and two bearer tokens: one with artifacts.read, one without.
-    let (member_cookie, member_id) = invite_member(hub, workspace, cookie, csrf).await;
-    let member_csrf = member_cookie
+    // Create a distinct member (agent owner) and two bearer tokens: one with artifacts.read, one without.
+    let ga_invite = post_human(
+        format!("{prefix}/invitations"),
+        json!({ "email": "ga-member@example.test", "role": "member" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let ga_accepted = hub
+        .client
+        .post(format!("{}/v1/auth/invitations/accept", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "invite_secret": ga_invite["invite_secret"],
+            "email": "ga-member@example.test",
+            "password": PASSWORD,
+            "display_name": "GA Member"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let member_cookie = ga_accepted.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
         .split(';')
-        .find_map(|part| part.trim().strip_prefix("__Host-aw_csrf="))
-        .unwrap_or(csrf)
+        .next()
+        .unwrap()
+        .to_owned();
+    let ga_accepted = json_at(ga_accepted, StatusCode::OK).await;
+    let member_csrf = ga_accepted["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let member_id = ga_accepted["identity"]["principal_id"]
+        .as_str()
+        .unwrap()
         .to_owned();
     let agent = hub
         .client
@@ -3206,12 +3237,7 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         .header("Cookie", &member_cookie)
         .header("X-AW-CSRF", &member_csrf)
         .header("Idempotency-Key", Uuid::new_v4().to_string())
-        .json(&json!({
-            "display_name": "ga-agent",
-            "capabilities": ["read"],
-            "runtime_type": "custom",
-            "lifetime_seconds": 3600
-        }))
+        .json(&json!({ "display_name": "ga-agent" }))
         .send()
         .await
         .unwrap();
@@ -3219,12 +3245,19 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         .as_str()
         .unwrap()
         .to_owned();
-    let expires = "2099-01-01T00:00:00Z";
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
     let issue_token = |scopes: Value| {
         let agent_id = agent_id.clone();
         let member_cookie = member_cookie.clone();
         let member_csrf = member_csrf.clone();
         let prefix = prefix.clone();
+        let expires = expires.clone();
         async move {
             let response = hub
                 .client
@@ -3237,14 +3270,13 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
                 .header("Idempotency-Key", Uuid::new_v4().to_string())
                 .json(&json!({
                     "principal_id": agent_id,
-                    "name": format!("ga-tok-{}", Uuid::new_v4()),
                     "authority": { "scopes": scopes },
                     "expires_at": expires
                 }))
                 .send()
                 .await
                 .unwrap();
-            json_at(response, StatusCode::CREATED).await["secret"]
+            json_at(response, StatusCode::CREATED).await["token"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -3474,7 +3506,7 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         StatusCode::CREATED,
     )
     .await;
-    let owner_grant_id = owner_grant["grant_id"].as_str().unwrap().to_owned();
+    let owner_grant_id = owner_grant["project_grant_id"].as_str().unwrap().to_owned();
     let owner_only = json_at(
         agent_get(
             &format!("{prefix}/artifacts/{restricted_art_id}"),
@@ -3543,7 +3575,8 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         StatusCode::CREATED,
     )
     .await;
-    let agent_grant_uuid = Uuid::parse_str(agent_grant["grant_id"].as_str().unwrap()).unwrap();
+    let agent_grant_uuid =
+        Uuid::parse_str(agent_grant["project_grant_id"].as_str().unwrap()).unwrap();
     sqlx::query(
         "UPDATE aw.project_grants
          SET permission_scope = '{\"scopes\":[\"artifacts.read\"],\"task_ids\":[]}'::jsonb
