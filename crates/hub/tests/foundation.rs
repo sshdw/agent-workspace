@@ -12,8 +12,13 @@ use aw_persistence::credential::{
 };
 use reqwest::{Client, Response, StatusCode, Url};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    AssertSqlSafe, ConnectOptions, PgConnection, PgPool, SqlSafeStr,
+    migrate::{Migration, MigrationType, Migrator},
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
 use tokio::time::{sleep, timeout};
+use uuid::Uuid;
 
 const RUNTIME_DSN: &str = "AW_HUB_DATABASE_URL";
 const MIGRATION_DSN: &str = "AW_HUB_MIGRATION_DATABASE_URL";
@@ -1066,7 +1071,7 @@ async fn postgres_foundation_lifecycle() {
     .unwrap();
     let mut ledger = ledger;
     ledger.sort_by_key(|row| row.0);
-    assert_eq!(ledger.len(), 3);
+    assert_eq!(ledger.len(), 4);
     assert_eq!(
         ledger[0],
         (
@@ -1080,6 +1085,8 @@ async fn postgres_foundation_lifecycle() {
     assert!(ledger[1].1);
     assert_eq!(ledger[2].0, 8);
     assert!(ledger[2].1);
+    assert_eq!(ledger[3].0, 9);
+    assert!(ledger[3].1);
     admin_sql(
         &admin,
         "
@@ -1237,6 +1244,7 @@ async fn postgres_foundation_lifecycle() {
     check_mixed_role_membership_attestation(&admin, runtime_url.as_str()).await;
 
     admin.close().await;
+    let base_url = url.clone();
     let mut maintenance_url = url;
     maintenance_url.set_path("/postgres");
     let mut maintenance = timeout(
@@ -1252,4 +1260,219 @@ async fn postgres_foundation_lifecycle() {
         .unwrap();
     check_unavailable(hub.ready().await).await;
     check_health(hub.live().await, "up").await;
+    check_folders_created_at_migration(&mut maintenance, &base_url).await;
+    maintenance.close().await.unwrap();
+}
+
+async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base_url: &Url) {
+    use sqlx::Connection;
+
+    sqlx::query("DROP DATABASE IF EXISTS aw_folders_created_at_test WITH (FORCE)")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+    sqlx::query("CREATE DATABASE aw_folders_created_at_test")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+
+    let mut test_admin_url = base_url.clone();
+    test_admin_url.set_path("/aw_folders_created_at_test");
+    let test_admin = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(test_admin_url.as_str())
+        .await
+        .unwrap();
+    admin_sql(
+        &test_admin,
+        "
+        GRANT CREATE ON DATABASE aw_folders_created_at_test TO aw_foundation_migration;
+        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;
+    ",
+    )
+    .await;
+
+    let mut test_migration_url = test_admin_url.clone();
+    test_migration_url
+        .set_username("aw_foundation_migration")
+        .unwrap();
+    test_migration_url
+        .set_password(Some("foundation-migration-fixture"))
+        .unwrap();
+
+    // Apply only pre-0009 migrations (1, 7, 8) using the same catalog settings as aw-hub migrate.
+    let prior_options = PgConnectOptions::from_url(&test_migration_url)
+        .unwrap()
+        .ssl_mode(PgSslMode::Disable)
+        .options([
+            ("search_path", "pg_catalog,pg_temp"),
+            ("quote_all_identifiers", "off"),
+            ("standard_conforming_strings", "on"),
+            ("DateStyle", "ISO,YMD"),
+            ("IntervalStyle", "postgres"),
+        ]);
+    let mut prior_conn = prior_options.connect().await.unwrap();
+    let mut prior_migrator = Migrator::with_migrations(vec![
+        Migration::new(
+            1,
+            "foundation".into(),
+            MigrationType::Simple,
+            AssertSqlSafe(
+                include_str!("../../persistence/migrations/0001_foundation.sql")
+                    .replace("\r\n", "\n"),
+            )
+            .into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            7,
+            "usage".into(),
+            MigrationType::Simple,
+            AssertSqlSafe(
+                include_str!("../../persistence/migrations/0007_usage.sql").replace("\r\n", "\n"),
+            )
+            .into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            8,
+            "git reviews".into(),
+            MigrationType::Simple,
+            AssertSqlSafe(
+                include_str!("../../persistence/migrations/0008_git_reviews.sql")
+                    .replace("\r\n", "\n"),
+            )
+            .into_sql_str(),
+            false,
+        ),
+    ]);
+    prior_migrator.dangerous_set_table_name("public._sqlx_migrations");
+    prior_migrator.run(&mut prior_conn).await.unwrap();
+
+    let column_exists_before: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'aw' AND table_name = 'folders' AND column_name = 'created_at'
+        )",
+    )
+    .fetch_one(&test_admin)
+    .await
+    .unwrap();
+    assert!(!column_exists_before);
+
+    let workspace_id = Uuid::new_v4();
+    let existing_active_id = Uuid::new_v4();
+    let existing_archived_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.workspaces (workspace_id, name, created_at) VALUES ($1, $2, now())",
+    )
+    .bind(workspace_id)
+    .bind("folders migration test")
+    .execute(&test_admin)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO aw.folders (workspace_id, folder_id, name) VALUES ($1, $2, $3)")
+        .bind(workspace_id)
+        .bind(existing_active_id)
+        .bind("pre-migration active")
+        .execute(&test_admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.folders (workspace_id, folder_id, name, archived_at)
+         VALUES ($1, $2, $3, now() - interval '1 day')",
+    )
+    .bind(workspace_id)
+    .bind(existing_archived_id)
+    .bind("pre-migration archived")
+    .execute(&test_admin)
+    .await
+    .unwrap();
+    prior_conn.close().await.unwrap();
+
+    // Run real aw-hub migrate to apply migration 9 onto the populated pre-0009 schema.
+    assert_migrated(
+        migration_process(test_migration_url.as_str())
+            .finish()
+            .await,
+    );
+    assert_migrated(
+        migration_process(test_migration_url.as_str())
+            .finish()
+            .await,
+    );
+
+    let mut versions: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT version, success FROM public._sqlx_migrations")
+            .fetch_all(&test_admin)
+            .await
+            .unwrap();
+    versions.sort_by_key(|row| row.0);
+    assert_eq!(versions, vec![(1, true), (7, true), (8, true), (9, true)]);
+
+    // Verify listFolders schema contract column metadata.
+    let column_meta: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT data_type, is_nullable, column_default
+         FROM information_schema.columns
+         WHERE table_schema = 'aw' AND table_name = 'folders' AND column_name = 'created_at'",
+    )
+    .fetch_one(&test_admin)
+    .await
+    .unwrap();
+    assert_eq!(column_meta.0, "timestamp with time zone");
+    assert_eq!(column_meta.1, "NO");
+    assert!(
+        column_meta
+            .2
+            .as_deref()
+            .is_some_and(|default_expr| default_expr.contains("now()"))
+    );
+
+    // Existing rows (active and archived) are preserved and backfilled with non-null created_at.
+    let active_row: (String, i64, bool, bool) = sqlx::query_as(
+        "SELECT name, revision::bigint, archived_at IS NULL, created_at IS NOT NULL
+         FROM aw.folders WHERE workspace_id = $1 AND folder_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(existing_active_id)
+    .fetch_one(&test_admin)
+    .await
+    .unwrap();
+    assert_eq!(active_row, ("pre-migration active".into(), 1, true, true));
+
+    let archived_row: (String, i64, bool, bool) = sqlx::query_as(
+        "SELECT name, revision::bigint, archived_at IS NOT NULL, created_at IS NOT NULL
+         FROM aw.folders WHERE workspace_id = $1 AND folder_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(existing_archived_id)
+    .fetch_one(&test_admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        archived_row,
+        ("pre-migration archived".into(), 1, true, true)
+    );
+
+    // Inserting a new aw.folders row without explicit created_at populates non-null created_at.
+    let new_folder_id = Uuid::new_v4();
+    let new_has_created_at: bool = sqlx::query_scalar(
+        "INSERT INTO aw.folders (workspace_id, folder_id, name)
+         VALUES ($1, $2, $3)
+         RETURNING created_at IS NOT NULL",
+    )
+    .bind(workspace_id)
+    .bind(new_folder_id)
+    .bind("post-migration folder")
+    .fetch_one(&test_admin)
+    .await
+    .unwrap();
+    assert!(new_has_created_at);
+
+    test_admin.close().await;
+    sqlx::query("DROP DATABASE aw_folders_created_at_test WITH (FORCE)")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
 }

@@ -31,7 +31,7 @@ A retry needs a new destination. Keep its SHA-256 separately; never derive
 an expected digest from the archive under inspection.
 
 The tar contains the three binaries, the SPA entry and its JS/CSS, only
-the application's migration inputs (1, 7, 8; normalized LF), project license,
+the application's migration inputs (1, 7, 8, 9; normalized LF), project license,
 changelog and a canonical manifest. No source maps, credentials, configuration
 or private reports. `verify` checks byte integrity, canonical inventory and
 metadata against the checked-out commit, including Git SQL and lockfiles.
