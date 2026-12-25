@@ -7,7 +7,7 @@
 
 ## Schema and enforcement
 
-`postgresql/schema.sql` is the executable Stage 0 baseline for an empty PostgreSQL 18.7 database. It defines the `aw` schema and uses built-in types and constraints. It is a contract fixture. Stage 1 must turn the approved baseline into reviewed, ordered SQLx migrations. The storage rows are internal, and the domain, API and event specifications own their respective shapes. The server validates bounded structured JSON against the applicable contract. JSON values carry policy, evidence and payload fields. Authoritative internal associations use typed tenant references wherever they participate in integrity or lifecycle checks.
+`postgresql/schema.sql` is the executable Stage 0 baseline for an empty PostgreSQL 18.7 database. It defines the `aw` schema and uses built-in types and constraints. It is a contract fixture, kept identical to product migration 1. Catalog changes made by later migrations in `crates/persistence/migrations` are not copied into it: the current schema is that baseline followed by those migrations. Migration 9 adds `folders.created_at` ([ADR-0006](../02-architecture/ADR/ADR-0006-FOLDER-CREATION-TIME.md)). Stage 1 must turn the approved baseline into reviewed, ordered SQLx migrations. The storage rows are internal, and the domain, API and event specifications own their respective shapes. The server validates bounded structured JSON against the applicable contract. JSON values carry policy, evidence and payload fields. Authoritative internal associations use typed tenant references wherever they participate in integrity or lifecycle checks.
 
 | Functional area | Authoritative rows and representative database guards |
 | --- | --- |
