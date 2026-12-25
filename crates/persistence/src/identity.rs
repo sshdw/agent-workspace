@@ -57,7 +57,7 @@ fn uuid_of(id: [u8; 16]) -> Uuid {
     Uuid::from_bytes(id)
 }
 
-fn ts(value: OffsetDateTime) -> String {
+pub(crate) fn ts(value: OffsetDateTime) -> String {
     let utc = value.to_offset(time::UtcOffset::UTC);
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",

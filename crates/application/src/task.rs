@@ -217,6 +217,9 @@ pub struct CreateTask {
     pub unsupported: bool,
 }
 
+/// The only protocol version the Hub selects when it opens an agent session.
+pub const SESSION_VERSION: &str = "1.0";
+
 /// These reads share the same disclosure fence.
 pub enum TaskCollection {
     Inbox,
@@ -236,6 +239,13 @@ pub enum TaskCollection {
     },
     Agent {
         agent_id: [u8; 16],
+    },
+    AgentSessions {
+        agent_id: [u8; 16],
+    },
+    AgentSession {
+        agent_id: [u8; 16],
+        session_id: [u8; 16],
     },
     Tasks {
         project_id: Option<[u8; 16]>,

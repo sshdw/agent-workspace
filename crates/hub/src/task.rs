@@ -926,6 +926,8 @@ enum CollectionRoute {
     ExternalOperations,
     Agents,
     Agent(Uuid),
+    AgentSessions(Uuid),
+    AgentSession(Uuid, Uuid),
     Tasks,
     Checkpoints(Uuid),
     Checkpoint(Uuid, Uuid),
@@ -1074,6 +1076,40 @@ pub(super) async fn get_agent(
                 CollectionRoute::Agent(page_uuid(&agent)?),
             ))
         });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_agent_sessions(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path((workspace, agent))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::AgentSessions(page_uuid(&agent)?),
+            ))
+        });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn get_agent_session(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace, agent, session))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::AgentSession(page_uuid(&agent)?, page_uuid(&session)?),
+            ))
+        },
+    );
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1322,6 +1358,8 @@ async fn list_page(
             | CollectionRoute::Checkpoints(_)
             | CollectionRoute::Checkpoint(..)
             | CollectionRoute::Agent(_)
+            | CollectionRoute::AgentSessions(_)
+            | CollectionRoute::AgentSession(..)
             | CollectionRoute::ArtifactUpload(_)
             | CollectionRoute::Folders
             | CollectionRoute::Artifacts
@@ -1395,6 +1433,15 @@ fn page_command(
     } else if let CollectionRoute::Agent(id) = route {
         TaskCollection::Agent {
             agent_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::AgentSessions(id) = route {
+        TaskCollection::AgentSessions {
+            agent_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::AgentSession(agent, session) = route {
+        TaskCollection::AgentSession {
+            agent_id: *agent.as_bytes(),
+            session_id: *session.as_bytes(),
         }
     } else if let CollectionRoute::Agents = route {
         TaskCollection::Agents {
@@ -1525,6 +1572,7 @@ fn page_command(
             | CollectionRoute::ArtifactUpload(_)
             | CollectionRoute::Checkpoint(..)
             | CollectionRoute::Agent(_)
+            | CollectionRoute::AgentSession(..)
     ) {
         (1, None)
     } else {

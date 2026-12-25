@@ -99,7 +99,11 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions",
-            post(open_session),
+            get(crate::task::list_agent_sessions).post(open_session),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}",
+            get(crate::task::get_agent_session),
         )
 }
 
@@ -1518,7 +1522,7 @@ async fn open_session(
                 "presence": "online",
                 "lifecycle": "active",
                 "capabilities": {
-                    "selected_version": "1.0",
+                    "selected_version": aw_application::task::SESSION_VERSION,
                     "capabilities": {},
                     "deployment_incarnation": state.identity.incarnation().map(|id| id.to_string()),
                 },
