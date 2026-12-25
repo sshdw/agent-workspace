@@ -189,7 +189,6 @@ KNOWN_MISSING = {
     ("invokeRemoteMcp", "POST", "/mcp"): 'TASK-03-GATEWAY',
     ("listAgentControls", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
     ("listAgentSessions", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions"): 'TASK-02-IDENTITY',
-    ("listArtifacts", "GET", "/v1/workspaces/{workspace_id}/artifacts"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("listAudit", "GET", "/v1/workspaces/{workspace_id}/audit"): 'TASK-03-GATEWAY',
     ("listChildAgents", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/children"): 'TASK-02-IDENTITY',
     ("listCredentials", "GET", "/v1/workspaces/{workspace_id}/credentials"): 'TASK-02-IDENTITY',

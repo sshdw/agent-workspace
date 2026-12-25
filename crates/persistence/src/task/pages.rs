@@ -106,6 +106,10 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Checkpoints { task_id } => json!(["checkpoints", task_id]),
+            TaskCollection::Artifacts {
+                project_id,
+                task_id,
+            } => json!(["artifacts", project_id, task_id]),
             TaskCollection::Artifact { artifact_id } => json!(["artifact", artifact_id]),
             TaskCollection::ArtifactVersions { artifact_id } => {
                 json!(["artifact-versions", artifact_id])
@@ -187,9 +191,9 @@ impl Page {
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
                 &[Action::KnowledgeRead]
             }
-            TaskCollection::Artifact { .. } | TaskCollection::ArtifactVersions { .. } => {
-                &[Action::ArtifactsRead]
-            }
+            TaskCollection::Artifacts { .. }
+            | TaskCollection::Artifact { .. }
+            | TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -232,6 +236,42 @@ impl Page {
             )
             .await;
         }
+        let artifact_task_project = if let TaskCollection::Artifacts {
+            task_id: Some(task_id),
+            ..
+        } = self.target
+        {
+            let task_project: Uuid = sqlx::query_scalar(
+                "SELECT project_id FROM aw.tasks
+                 WHERE workspace_id = $1 AND task_id = $2 AND archived_at IS NULL
+                   AND task_scope = '{}'::jsonb",
+            )
+            .bind(self.workspace)
+            .bind(uuid_of(task_id))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(unavailable)?
+            .ok_or(TaskFailure::NotFound)?;
+            match disclosure::gate_project_actions(
+                tx,
+                access,
+                self.workspace,
+                task_project,
+                &[Action::TasksRead],
+                at,
+                deadline,
+            )
+            .await
+            {
+                Ok(()) => Some(task_project),
+                Err(TaskFailure::PermissionDenied | TaskFailure::NotFound) => {
+                    return Err(TaskFailure::NotFound);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let artifact_detail = if let TaskCollection::Artifact { artifact_id } = self.target {
             Some(crate::artifact::artifact_target(tx, self.workspace, uuid_of(artifact_id)).await?)
         } else {
@@ -287,6 +327,7 @@ impl Page {
                 return Err(TaskFailure::InvalidRequest);
             }
             TaskCollection::Tasks { project_id, .. }
+            | TaskCollection::Artifacts { project_id, .. }
             | TaskCollection::Knowledge { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
             TaskCollection::Checkpoints { task_id }
@@ -390,6 +431,12 @@ impl Page {
         }
         // Grant expiry can narrow the effective project set without changing
         // the workspace epoch. Bind only currently applicable, ordered grants.
+        let mut grant_projects = projects.clone();
+        if let Some(task_project) = artifact_task_project
+            && !grant_projects.contains(&task_project)
+        {
+            grant_projects.push(task_project);
+        }
         let grants = sqlx::query(
             "SELECT project_id, grant_id, principal_id, permission_scope, revision, expires_at,
                     parent_grant_id
@@ -400,7 +447,7 @@ impl Page {
              ORDER BY project_id, grant_id",
         )
         .bind(self.workspace)
-        .bind(&projects)
+        .bind(&grant_projects)
         .bind(access.principal_id)
         .bind(access.owner_principal_id)
         .bind(at)
@@ -436,7 +483,10 @@ impl Page {
             )?;
             active.push((project, grant, expiry));
         }
-        if !is_search && filter.is_some_and(|id| unsupported.contains(&id)) {
+        if !is_search
+            && (filter.is_some_and(|id| unsupported.contains(&id))
+                || artifact_task_project.is_some_and(|id| unsupported.contains(&id)))
+        {
             return Err(TaskFailure::NotFound);
         }
         projects.retain(|id| !unsupported.contains(id));
@@ -449,6 +499,20 @@ impl Page {
             authority.update(&fingerprint(
                 "git-task-projects",
                 &json!(git_task_projects),
+            )?);
+        }
+        let include_workspace_artifacts = matches!(self.target, TaskCollection::Artifacts { .. })
+            && filter.is_none()
+            && disclosure::evaluate_workspace_visibility(access, &[Action::ArtifactsRead])
+                == Gate::Allowed;
+        if matches!(self.target, TaskCollection::Artifacts { .. }) {
+            authority.update(&fingerprint(
+                "artifacts-workspace",
+                &json!(include_workspace_artifacts),
+            )?);
+            authority.update(&fingerprint(
+                "artifacts-task-project",
+                &json!(artifact_task_project),
             )?);
         }
         let include_workspace_knowledge = matches!(self.target, TaskCollection::Knowledge { .. })
@@ -600,6 +664,32 @@ impl Page {
                 } else {
                     results(tx, &page, after, task_id, until).await
                 }
+            }
+            TaskCollection::Artifacts { task_id, .. } => {
+                let until = cursor_until(after.as_ref(), self.agent_cursor_until, at)?;
+                *deadline = (*deadline).min(until);
+                let (rows, has_more) = crate::artifact::artifact_page_rows(
+                    tx,
+                    access,
+                    at,
+                    deadline,
+                    crate::artifact::ArtifactPage {
+                        workspace: self.workspace,
+                        projects: &projects,
+                        include_workspace_level: include_workspace_artifacts,
+                        task_id: task_id.map(uuid_of),
+                        after: after.map(|key| (key.1, key.2)),
+                        limit: self.limit,
+                    },
+                )
+                .await?;
+                let mut last = None;
+                let mut items = Vec::with_capacity(rows.len());
+                for (created_at, id, body) in rows {
+                    last = Some(Key(timestamp_micros(until), created_at, id));
+                    items.push(body);
+                }
+                Ok(page.finish(items, if has_more { last.as_ref() } else { None }))
             }
             TaskCollection::Artifact { .. } => {
                 let target = artifact_detail.ok_or(TaskFailure::NotFound)?;
@@ -1228,6 +1318,118 @@ mod tests {
         for expired_until in [now, now - Duration::seconds(1)] {
             let expired_cursor =
                 bound_a.encode(&Key(timestamp_micros(expired_until), now, version_id));
+            let expired_key = bound_a.decode(&expired_cursor).unwrap();
+            assert!(matches!(
+                cursor_until(Some(&expired_key), base.agent_cursor_until, now),
+                Err(TaskFailure::Gone("cursor_expired"))
+            ));
+        }
+    }
+
+    #[test]
+    fn artifacts_cursor_binds_filters_limit_and_authority_scope() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(40);
+        let workspace = Uuid::from_u128(10);
+        let project_a = Uuid::from_u128(301);
+        let task_a = Uuid::from_u128(401);
+        let access = Access {
+            principal_id: Uuid::from_u128(20),
+            kind: PrincipalKind::Agent,
+            class: ProofClass::Bearer,
+            role: None,
+            owner_role: Some(aw_domain::workspace::Role::Member),
+            owner_principal_id: Some(Uuid::from_u128(30)),
+            scopes: vec!["artifacts.read".to_owned()],
+            token_id: Some(Uuid::from_u128(40)),
+            user_id: None,
+            web_session_id: None,
+        };
+        let digest = CredentialDigest::from_storage([7; 32]);
+        let make_page = |project_id: Option<Uuid>, task_id: Option<Uuid>, limit: i64| {
+            Page::new(
+                ListTaskPage {
+                    proof: Proof {
+                        class: ProofClass::Bearer,
+                        hex: "fixture-secret".to_owned(),
+                    },
+                    workspace_id: *workspace.as_bytes(),
+                    target: TaskCollection::Artifacts {
+                        project_id: project_id.map(|id| *id.as_bytes()),
+                        task_id: task_id.map(|id| *id.as_bytes()),
+                    },
+                    limit,
+                    cursor: None,
+                    cursor_key: [3; 32],
+                    incarnation: [5; 16],
+                },
+                &access,
+                1,
+                Uuid::from_u128(50),
+                &digest,
+                now,
+            )
+            .unwrap()
+        };
+
+        let base = make_page(Some(project_a), Some(task_a), 10);
+        let bound_a = BoundPage {
+            workspace,
+            limit: base.limit,
+            signer: &base.signer,
+            scope: [1; 32],
+        };
+        let until = now + Duration::minutes(15);
+        let artifact_id = Uuid::from_u128(501);
+        let cursor = bound_a.encode(&Key(timestamp_micros(until), now, artifact_id));
+
+        let decoded = bound_a.decode(&cursor).unwrap();
+        assert_eq!(decoded.0, timestamp_micros(until));
+        assert_eq!(decoded.1, now);
+        assert_eq!(decoded.2, artifact_id);
+
+        // Authority scope change yields 409 scope_changed.
+        let bound_changed = BoundPage {
+            workspace,
+            limit: base.limit,
+            signer: &base.signer,
+            scope: [2; 32],
+        };
+        assert!(matches!(
+            bound_changed.decode(&cursor),
+            Err(TaskFailure::Conflict(TaskConflict::ScopeChanged))
+        ));
+
+        // Replaying cursor under different project_id, task_id, or limit yields 400 cursor_invalid.
+        for other in [
+            make_page(None, Some(task_a), 10),
+            make_page(Some(project_a), None, 10),
+            make_page(Some(project_a), Some(task_a), 5),
+        ] {
+            let bound_other = BoundPage {
+                workspace,
+                limit: other.limit,
+                signer: &other.signer,
+                scope: [1; 32],
+            };
+            assert!(matches!(
+                bound_other.decode(&cursor),
+                Err(TaskFailure::Cursor)
+            ));
+        }
+
+        // Tampered cursor yields 400 cursor_invalid.
+        let mut tampered = cursor.clone();
+        tampered.pop();
+        tampered.push(if cursor.ends_with('a') { 'b' } else { 'a' });
+        assert!(matches!(
+            bound_a.decode(&tampered),
+            Err(TaskFailure::Cursor)
+        ));
+
+        // Expired cursor yields 410 cursor_expired.
+        for expired_until in [now, now - Duration::seconds(1)] {
+            let expired_cursor =
+                bound_a.encode(&Key(timestamp_micros(expired_until), now, artifact_id));
             let expired_key = bound_a.decode(&expired_cursor).unwrap();
             assert!(matches!(
                 cursor_until(Some(&expired_key), base.agent_cursor_until, now),
