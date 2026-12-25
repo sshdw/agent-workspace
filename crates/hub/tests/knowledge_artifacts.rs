@@ -3023,8 +3023,7 @@ async fn verify_list_knowledge_versions(
         format!("{prefix}/projects/{cross_restricted}/grants"),
         json!({
             "principal_id": agent_id,
-            "authority": { "scopes": ["knowledge.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["knowledge.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -3503,8 +3502,7 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         format!("{prefix}/projects/{restricted_project}/grants"),
         json!({
             "principal_id": member_id,
-            "authority": { "scopes": ["projects.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["projects.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -3527,8 +3525,7 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         format!("{prefix}/projects/{restricted_project}/grants"),
         json!({
             "principal_id": agent_id,
-            "authority": { "scopes": ["artifacts.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["artifacts.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -3572,8 +3569,7 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         format!("{prefix}/projects/{restricted_project}/grants"),
         json!({
             "principal_id": member_id,
-            "authority": { "scopes": ["projects.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["projects.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -3689,8 +3685,7 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         format!("{prefix}/projects/{cross_folder_project}/grants"),
         json!({
             "principal_id": member_id,
-            "authority": { "scopes": ["projects.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["projects.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -3699,8 +3694,7 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         format!("{prefix}/projects/{cross_folder_project}/grants"),
         json!({
             "principal_id": agent_id,
-            "authority": { "scopes": ["artifacts.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["artifacts.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -4145,8 +4139,7 @@ async fn verify_list_artifacts(
         format!("{prefix}/projects/{restricted_project}/grants"),
         json!({
             "principal_id": member_id,
-            "authority": { "scopes": ["projects.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["projects.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -4168,8 +4161,7 @@ async fn verify_list_artifacts(
         format!("{prefix}/projects/{restricted_project}/grants"),
         json!({
             "principal_id": agent_id,
-            "authority": { "scopes": ["artifacts.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["artifacts.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -4231,8 +4223,7 @@ async fn verify_list_artifacts(
         format!("{prefix}/projects/{restricted_project}/grants"),
         json!({
             "principal_id": member_id,
-            "authority": { "scopes": ["projects.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["projects.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -4410,8 +4401,7 @@ async fn verify_list_artifacts(
         format!("{prefix}/projects/{cross_folder_project}/grants"),
         json!({
             "principal_id": member_id,
-            "authority": { "scopes": ["projects.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["projects.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -4420,8 +4410,7 @@ async fn verify_list_artifacts(
         format!("{prefix}/projects/{cross_folder_project}/grants"),
         json!({
             "principal_id": agent_id,
-            "authority": { "scopes": ["artifacts.read"] },
-            "expires_at": expires
+            "authority": { "scopes": ["artifacts.read"] }
         }),
         StatusCode::CREATED,
     )
@@ -4689,8 +4678,7 @@ async fn verify_list_folders(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
             format!("{prefix}/projects/{restricted}/grants"),
             json!({
                 "principal_id": principal,
-                "authority": { "scopes": ["artifacts.read"] },
-                "expires_at": expires
+                "authority": { "scopes": ["artifacts.read"] }
             }),
             StatusCode::CREATED,
         )
@@ -4795,8 +4783,7 @@ async fn verify_upload_readback(
             &format!("{prefix}/projects/{project}/grants"),
             json!({
                 "principal_id": principal,
-                "authority": { "scopes": ["artifacts.write", "artifacts.read"] },
-                "expires_at": expires
+                "authority": { "scopes": ["artifacts.write", "artifacts.read"] }
             }),
             StatusCode::CREATED,
         )

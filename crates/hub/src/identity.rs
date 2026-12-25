@@ -15,8 +15,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::{
@@ -479,7 +480,14 @@ struct RevisionReason {
     #[serde(default)]
     #[allow(dead_code)]
     reason: Option<String>,
+    /// Refused by rotation, which keeps the old authority. Revocation grants none.
+    #[serde(flatten)]
+    unknown: Unknown,
 }
+
+/// Fields a body does not declare. Collected, not denied by serde, so the refusal
+/// keeps the error contract and follows authentication.
+type Unknown = serde_json::Map<String, Value>;
 
 #[derive(Deserialize)]
 struct InvitationCreate {
@@ -492,11 +500,44 @@ struct CredentialCreate {
     principal_id: String,
     authority: AuthorityBody,
     expires_at: String,
+    #[serde(flatten)]
+    unknown: Unknown,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct AuthorityBody {
     scopes: Vec<String>,
+    /// Includes `project_ids`, `task_ids` and `resource_prefixes`: the Hub cannot
+    /// enforce them, and dropping one would grant more than was asked for.
+    #[serde(flatten)]
+    unsupported: Unknown,
+}
+
+/// The scopes of a request that asks for nothing the Hub would have to drop.
+fn requested_scopes(
+    authority: AuthorityBody,
+    unknown: &Unknown,
+) -> Result<Vec<String>, IdentityError> {
+    let scopes = authority.scopes;
+    // `scopes` items as constrained by the contract schema.
+    let well_formed = |scope: &String| {
+        scope.len() <= 100
+            && scope.starts_with(|c: char| c.is_ascii_lowercase())
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+    };
+    let unique = scopes.iter().collect::<HashSet<_>>().len() == scopes.len();
+    if unknown.is_empty()
+        && authority.unsupported.is_empty()
+        && scopes.len() <= 100
+        && unique
+        && scopes.iter().all(well_formed)
+    {
+        Ok(scopes)
+    } else {
+        Err(IdentityError::InvalidRequest)
+    }
 }
 
 #[derive(Deserialize)]
@@ -514,6 +555,8 @@ struct ProjectAccessCreate {
     #[serde(default)]
     #[allow(dead_code)]
     reason: Option<String>,
+    #[serde(flatten)]
+    unknown: Unknown,
 }
 
 #[derive(Deserialize)]
@@ -521,6 +564,18 @@ struct AgentRegister {
     display_name: String,
     #[serde(default)]
     authority: Option<AuthorityBody>,
+    // Declared by the contract and descriptive only; not recorded yet.
+    // `lifetime_expires_at` is a restriction, so it is left to `unknown`.
+    #[serde(default, rename = "harness")]
+    _harness: Option<IgnoredAny>,
+    #[serde(default, rename = "harness_version")]
+    _harness_version: Option<IgnoredAny>,
+    #[serde(default, rename = "provider")]
+    _provider: Option<IgnoredAny>,
+    #[serde(default, rename = "model")]
+    _model: Option<IgnoredAny>,
+    #[serde(flatten)]
+    unknown: Unknown,
 }
 
 #[derive(Deserialize)]
@@ -1124,13 +1179,17 @@ async fn issue_credential(
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
     };
+    let scopes = match requested_scopes(body.authority, &body.unknown) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     match state
         .store
         .issue_credential(
             *workspace_id.as_bytes(),
             issued_by,
             *principal.as_bytes(),
-            body.authority.scopes,
+            scopes,
             body.expires_at,
             None,
         )
@@ -1159,7 +1218,7 @@ async fn rotate_credential(
     State(state): State<health::HubState>,
     Path((workspace_id, credential_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    Json(_body): Json<RevisionReason>,
+    Json(body): Json<RevisionReason>,
 ) -> Response {
     let prepared = match prepare(&state, &headers) {
         Ok(value) => value,
@@ -1174,6 +1233,9 @@ async fn rotate_credential(
             Ok((_, _, principal_id)) => principal_id,
             Err(error) => return fail(&prepared.request_id, error),
         };
+    if !body.unknown.is_empty() {
+        return fail(&prepared.request_id, IdentityError::InvalidRequest);
+    }
     match state
         .store
         .rotate_credential(*workspace_id.as_bytes(), actor, *credential_id.as_bytes())
@@ -1308,6 +1370,10 @@ async fn grant_project(
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
     };
+    let scopes = match requested_scopes(body.authority, &body.unknown) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     match state
         .store
         .grant_project(
@@ -1315,7 +1381,7 @@ async fn grant_project(
             *project_id.as_bytes(),
             *principal.as_bytes(),
             granted_by,
-            body.authority.scopes,
+            scopes,
         )
         .await
     {
@@ -1419,7 +1485,10 @@ async fn register_agent(
             Ok((_, _, principal_id)) => principal_id,
             Err(error) => return fail(&prepared.request_id, error),
         };
-    let scopes = body.authority.map(|a| a.scopes).unwrap_or_default();
+    let scopes = match requested_scopes(body.authority.unwrap_or_default(), &body.unknown) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     match state
         .store
         .register_agent(
@@ -1454,13 +1523,17 @@ async fn register_child(
         Ok((_, _, principal_id)) => principal_id,
         Err(error) => return fail(&prepared.request_id, error),
     };
+    let scopes = match requested_scopes(body.authority.unwrap_or_default(), &body.unknown) {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     match state
         .store
         .register_agent(
             *workspace_id.as_bytes(),
             owner,
             body.display_name,
-            body.authority.map(|a| a.scopes).unwrap_or_default(),
+            scopes,
             Some(*agent_id.as_bytes()),
         )
         .await
@@ -1537,6 +1610,28 @@ async fn open_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_authority_accepts_the_contract_shape_only() {
+        let body: AgentRegister = serde_json::from_value(json!({
+            "display_name": "a", "harness": "h", "harness_version": "1",
+            "provider": "p", "model": "m",
+            "authority": { "scopes": ["tasks.read", "a_b-c.9"] }
+        }))
+        .unwrap();
+        let scopes = requested_scopes(body.authority.unwrap(), &body.unknown);
+        assert_eq!(scopes.unwrap(), ["tasks.read", "a_b-c.9"]);
+        for scope in ["9a", ".a", "a b", "a:b", "é"] {
+            let authority = AuthorityBody {
+                scopes: vec![scope.to_owned()],
+                ..AuthorityBody::default()
+            };
+            assert!(
+                requested_scopes(authority, &Unknown::new()).is_err(),
+                "{scope}"
+            );
+        }
+    }
 
     #[test]
     fn read_only_ceiling_rejects_writes() {
