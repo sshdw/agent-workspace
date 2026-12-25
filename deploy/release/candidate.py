@@ -16,7 +16,12 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARIES = ("aw", "aw-hub", "aw-runner")
-MIGRATIONS = ("0001_foundation.sql", "0007_usage.sql", "0008_git_reviews.sql")
+MIGRATIONS = (
+    "0001_foundation.sql",
+    "0007_usage.sql",
+    "0008_git_reviews.sql",
+    "0009_folders_created_at.sql",
+)
 SQL = "crates/persistence/migrations"
 LOCKS = ("Cargo.lock", "apps/web/package-lock.json")
 TOOLS = {"rust": "1.97.1", "node": "24.16.0", "npm": "11.13.0"}
@@ -69,7 +74,7 @@ def source_files(commit):
     manifest = {
         "format": "aw-local-draft-1", "commit": commit, "tag": None,
         "version": cargo["version"], "target": TARGET, "tools": TOOLS,
-        "postgresql": "18.7", "migration_versions": [1, 7, 8],
+        "postgresql": "18.7", "migration_versions": [1, 7, 8, 9],
         "locks_sha256": {name: digest(blob(name)) for name in LOCKS},
         "release": "BLOCKED", "OQ-007": "OPEN",
     }
