@@ -87,6 +87,11 @@ impl Role {
             Self::Member | Self::Viewer => false,
         }
     }
+
+    /// Checked when an invitation is issued and again when it is accepted.
+    pub fn may_invite(self, target: Self) -> bool {
+        self.allows(Action::MembersManage) && self.can_assign(target)
+    }
 }
 
 /// Removing or demoting this owner would leave the workspace without an active owner.
@@ -121,5 +126,8 @@ mod tests {
         assert!(Role::Admin.can_assign(Role::Member));
         assert!(!Role::Member.allows(Action::MembersManage));
         assert!(Role::Owner.allows(Action::MembersManage));
+        assert!(Role::Owner.may_invite(Role::Owner));
+        assert!(!Role::Admin.may_invite(Role::Viewer));
+        assert!(!Role::Member.may_invite(Role::Viewer));
     }
 }

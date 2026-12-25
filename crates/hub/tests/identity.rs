@@ -2015,6 +2015,209 @@ async fn identity_auth_acl_and_revocation() {
     .await;
     json_ok(works(&foreign).await.unwrap(), StatusCode::OK).await;
 
+    // Invitations. Issuing one is declared for a web session only; the contract
+    // still lets a `members.manage` token list them.
+    let invitations_url = format!("/v1/workspaces/{workspace_a}/invitations");
+    let manager = issue(&owner_principal, &cookie, &csrf, "members.manage").await;
+    let manager = manager["token"].as_str().unwrap();
+    let invitation_count =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aw.invitations").fetch_one(&admin);
+    let before = invitation_count().await.unwrap();
+    for role in ["owner", "viewer"] {
+        json_error(
+            hub.post(&invitations_url)
+                .bearer_auth(manager)
+                .json(&json!({ "email": "token@example.test", "role": role }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+    }
+    assert_eq!(invitation_count().await.unwrap(), before);
+    json_ok(
+        hub.get(&invitations_url)
+            .bearer_auth(manager)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+
+    let invite = |cookie: &str, csrf: &str, name: &str, role: &str| {
+        let request = hub
+            .post(&invitations_url)
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .json(&json!({ "email": format!("{name}@example.test"), "role": role }))
+            .send();
+        async move { json_ok(request.await.unwrap(), StatusCode::CREATED).await }
+    };
+    let accept = |issued: &Value, name: &str| {
+        hub.post("/v1/auth/invitations/accept")
+            .header("Origin", ORIGIN)
+            .json(&json!({
+                "invite_secret": issued["invite_secret"],
+                "email": format!("{name}@example.test"),
+                "password": member_password,
+                "display_name": name
+            }))
+            .send()
+    };
+    let admit_owner = |name: &'static str| {
+        let issued = invite(&cookie, &csrf, name, "owner");
+        async move {
+            let accepted = accept(&issued.await, name).await.unwrap();
+            let session = cookie_from(&accepted);
+            let body = json_ok(accepted, StatusCode::OK).await;
+            assert_eq!(body["workspace"]["role"], "owner");
+            let field = |key: &str| body["identity"][key].as_str().unwrap().to_owned();
+            (session, field("csrf_token"), field("principal_id"))
+        }
+    };
+    // Every refusal must read like that of a revoked invitation and leave no trace.
+    let withdrawn = invite(&cookie, &csrf, "withdrawn", "viewer").await;
+    let withdrawn_id = withdrawn["invitation"]["invitation_id"].as_str().unwrap();
+    json_ok(
+        hub.post(&format!("{invitations_url}/{withdrawn_id}/revoke"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({ "expected_revision": "1", "reason": "withdrawn" }))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let generic = json_error(
+        accept(&withdrawn, "withdrawn").await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "invalid_credential",
+    )
+    .await;
+    let refused = |response: Response, name: &'static str| {
+        let (generic, admin) = (&generic, &admin);
+        async move {
+            let body = json_error(response, StatusCode::UNAUTHORIZED, "invalid_credential").await;
+            assert_eq!(body["error"]["message"], generic["error"]["message"]);
+            assert_eq!(
+                body["error"].as_object().unwrap().len(),
+                generic["error"].as_object().unwrap().len()
+            );
+            let created: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM aw.human_users WHERE login_key = $1)",
+            )
+            .bind(format!("{name}@example.test"))
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            assert!(!created, "{name}");
+        }
+    };
+
+    // A removed owner cannot return through an invitation issued before removal.
+    let (removed_cookie, removed_csrf, removed_id) = admit_owner("removed").await;
+    let comeback = invite(&removed_cookie, &removed_csrf, "comeback", "owner").await;
+    json_ok(
+        hub.post(&format!(
+            "/v1/workspaces/{workspace_a}/members/{removed_id}/revoke"
+        ))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({ "expected_revision": "1", "reason": "removed" }))
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    refused(accept(&comeback, "comeback").await.unwrap(), "comeback").await;
+
+    // The issuer must still be able to issue the same invitation: an admin holds no
+    // `members.manage`, a member assigns nothing, a disabled account cannot act.
+    let (issuer_cookie, issuer_csrf, issuer_id) = admit_owner("issuer").await;
+    let for_owner = invite(&issuer_cookie, &issuer_csrf, "lateowner", "owner").await;
+    let for_viewer = invite(&issuer_cookie, &issuer_csrf, "lateviewer", "viewer").await;
+    let alter = |sql: &'static str| sqlx::query(sql).bind(issuer_id.as_str()).execute(&admin);
+    const RESTORE_ROLE: &str =
+        "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
+    for (lose, restore) in [
+        (
+            "UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid",
+            RESTORE_ROLE,
+        ),
+        (
+            "UPDATE aw.memberships SET role = 'member' WHERE principal_id = $1::uuid",
+            RESTORE_ROLE,
+        ),
+        (
+            "UPDATE aw.human_users SET disabled_at = clock_timestamp() WHERE user_id =
+                (SELECT user_id FROM aw.memberships WHERE principal_id = $1::uuid)",
+            "UPDATE aw.human_users SET disabled_at = NULL WHERE user_id =
+                (SELECT user_id FROM aw.memberships WHERE principal_id = $1::uuid)",
+        ),
+    ] {
+        alter(lose).await.unwrap();
+        refused(accept(&for_owner, "lateowner").await.unwrap(), "lateowner").await;
+        refused(
+            accept(&for_viewer, "lateviewer").await.unwrap(),
+            "lateviewer",
+        )
+        .await;
+        alter(restore).await.unwrap();
+    }
+    json_ok(
+        accept(&for_viewer, "lateviewer").await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+
+    // An acceptance racing a management command waits on the workspace clock before
+    // it locks the invitation, then decides on what that command committed.
+    let mut managing_tx = admin.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1::uuid FOR UPDATE")
+        .bind(workspace_a.as_str())
+        .execute(&mut *managing_tx)
+        .await
+        .unwrap();
+    let racing = tokio::spawn(accept(&for_owner, "lateowner"));
+    timeout(Duration::from_secs(20), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE usename = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(&runtime_role)
+        .fetch_one(&admin)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("acceptance waits for the workspace clock");
+    sqlx::query("SELECT 1 FROM aw.invitations WHERE invitation_id = $1::uuid FOR UPDATE NOWAIT")
+        .bind(for_owner["invitation"]["invitation_id"].as_str().unwrap())
+        .execute(&mut *managing_tx)
+        .await
+        .expect("a waiting acceptance holds no invitation lock");
+    sqlx::query(
+        "UPDATE aw.memberships SET removed_at = clock_timestamp(), revision = revision + 1
+         WHERE principal_id = $1::uuid",
+    )
+    .bind(issuer_id.as_str())
+    .execute(&mut *managing_tx)
+    .await
+    .unwrap();
+    managing_tx.commit().await.unwrap();
+    refused(racing.await.unwrap().unwrap(), "lateowner").await;
+
     let _ = member_id;
     let _ = proof_from_cookie(&cookie);
 }
