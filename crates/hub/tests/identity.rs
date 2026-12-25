@@ -801,7 +801,7 @@ async fn identity_auth_acl_and_revocation() {
         .header("X-AW-CSRF", &csrf)
         .json(&json!({
             "display_name": "Root agent",
-            "authority": { "scopes": ["agents.session"] }
+            "authority": { "scopes": [] }
         }))
         .send()
         .await
@@ -820,6 +820,109 @@ async fn identity_auth_acl_and_revocation() {
         StatusCode::CREATED,
     ).await;
     let agent_auth = format!("Bearer {}", reader["token"].as_str().unwrap());
+
+    // Authority the Hub cannot enforce or store, unknown fields and scopes outside
+    // the contract are refused after authentication and before anything is written.
+    let authority_rows = || {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM aw.api_tokens),
+                    (SELECT count(*) FROM aw.api_tokens WHERE revoked_at IS NOT NULL),
+                    (SELECT count(*) FROM aw.principals),
+                    (SELECT count(*) FROM aw.agents),
+                    (SELECT count(*) FROM aw.project_grants)",
+        )
+        .fetch_one(&admin)
+    };
+    let before = authority_rows().await.unwrap();
+    let credentials = format!("/v1/workspaces/{workspace_a}/credentials");
+    let agents = format!("/v1/workspaces/{workspace_a}/agents");
+    let children = format!("{agents}/{agent_id}/children");
+    let rotate = format!(
+        "{credentials}/{}/rotate",
+        reader["credential"]["credential_id"].as_str().unwrap()
+    );
+    let id = Uuid::new_v4().to_string();
+    let scoped = json!({"scopes":["projects.read"]});
+    let mut refused_authority = vec![
+        json!({"scopes":["projects.read"],"project_ids":[id]}),
+        json!({"scopes":["projects.read"],"project_ids":[]}),
+        json!({"scopes":["projects.read"],"task_ids":[id]}),
+        json!({"scopes":["projects.read"],"resource_prefixes":["src/"]}),
+        json!({"scopes":["projects.read"],"read_only":true}),
+        json!({"scopes":["projects.read","projects.read"]}),
+        json!({"scopes":["Projects.Read"]}),
+        json!({"scopes":["projects read"]}),
+        json!({"scopes":[""]}),
+        json!({"scopes":["a".repeat(101)]}),
+    ];
+    refused_authority.push(json!({"scopes":(0..101).map(|n| format!("s{n}")).collect::<Vec<_>>()}));
+    let mut attempts = Vec::new();
+    for authority in &refused_authority {
+        attempts.push((
+            &credentials,
+            json!({"principal_id":agent_id,"authority":authority,"expires_at":expires}),
+        ));
+        attempts.push((
+            &agents,
+            json!({"display_name":"Narrow","authority":authority}),
+        ));
+        attempts.push((
+            &children,
+            json!({"display_name":"Narrow","authority":authority}),
+        ));
+        attempts.push((
+            &grant_url,
+            json!({"principal_id":owner_principal,"authority":authority}),
+        ));
+    }
+    attempts.push((
+        &credentials,
+        json!({"principal_id":agent_id,"authority":scoped,"expires_at":expires,"task_ids":[id]}),
+    ));
+    // Registration stores no authority, so scopes valid elsewhere are refused too.
+    for path in [&agents, &children] {
+        for body in [
+            json!({"display_name":"Narrow","authority":scoped}),
+            json!({"display_name":"Narrow","authority":{"scopes":["agents.session","tasks.read"]}}),
+            json!({"display_name":"Narrow","lifetime_expires_at":expires}),
+        ] {
+            attempts.push((path, body));
+        }
+    }
+    attempts.push((
+        &grant_url,
+        json!({"principal_id":owner_principal,"authority":scoped,"expires_at":expires}),
+    ));
+    attempts.push((
+        &rotate,
+        json!({"expected_revision":"1","authority":{"scopes":[]}}),
+    ));
+    let mut accepted = Vec::new();
+    for (path, body) in attempts {
+        let anonymous = hub.post(path).header("Origin", ORIGIN).json(&body);
+        json_error(
+            anonymous.send().await.unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
+        let response = hub
+            .post(path)
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::BAD_REQUEST {
+            json_error(response, StatusCode::BAD_REQUEST, "invalid_request").await;
+        } else {
+            accepted.push(format!("{} {path} {body}", response.status()));
+        }
+    }
+    assert!(accepted.is_empty(), "not refused: {accepted:#?}");
+    assert_eq!(authority_rows().await.unwrap(), before);
     let as_agent = |suffix: &str| {
         hub.get(&format!("{projects_url}{suffix}"))
             .header("Authorization", &agent_auth)
