@@ -186,7 +186,6 @@ KNOWN_MISSING = {
     ("listAgentControls", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
     ("listAudit", "GET", "/v1/workspaces/{workspace_id}/audit"): 'TASK-03-GATEWAY',
     ("listChildAgents", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/children"): 'TASK-02-IDENTITY',
-    ("listCredentials", "GET", "/v1/workspaces/{workspace_id}/credentials"): 'TASK-02-IDENTITY',
     ("listDeadLetters", "GET", "/v1/workspaces/{workspace_id}/events/dead-letters"): 'TASK-05-RELIABILITY',
     ("listIntegrations", "GET", "/v1/workspaces/{workspace_id}/integrations"): 'P1.5',
     ("listMessages", "GET", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',

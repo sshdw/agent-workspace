@@ -935,6 +935,7 @@ enum CollectionRoute {
     ArtifactUpload(Uuid),
     Folders,
     Groups,
+    Credentials,
     Artifacts,
     Artifact(Uuid),
     ArtifactVersions(Uuid),
@@ -1124,6 +1125,18 @@ async fn list_groups(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Groups)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_credentials(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Credentials)));
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1377,6 +1390,7 @@ async fn list_page(
             | CollectionRoute::ArtifactUpload(_)
             | CollectionRoute::Folders
             | CollectionRoute::Groups
+            | CollectionRoute::Credentials
             | CollectionRoute::Artifacts
             | CollectionRoute::Artifact(_)
             | CollectionRoute::ArtifactVersions(_)
@@ -1434,6 +1448,8 @@ fn page_command(
         TaskCollection::Projects
     } else if matches!(route, CollectionRoute::Groups) {
         TaskCollection::Groups
+    } else if matches!(route, CollectionRoute::Credentials) {
+        TaskCollection::Credentials
     } else if let CollectionRoute::Project(project_id) = route {
         TaskCollection::Project {
             project_id: *project_id.as_bytes(),

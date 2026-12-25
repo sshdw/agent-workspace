@@ -55,7 +55,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/credentials",
-            post(issue_credential),
+            get(crate::task::list_credentials).post(issue_credential),
         )
         .route(
             "/v1/workspaces/{workspace_id}/credentials/{credential_id}/rotate",
@@ -1228,7 +1228,8 @@ async fn revoke_credential(
             json!({
                 "credential_id": fmt_id(row.credential_id),
                 "principal_id": fmt_id(row.principal_id),
-                "revision": "1",
+                // Revoking is the only change a credential row ever takes.
+                "revision": "2",
                 "expires_at": row.expires_at,
                 "authority": { "scopes": row.scopes },
                 "status": row.status,
