@@ -234,6 +234,9 @@ pub enum TaskCollection {
     Agents {
         project_id: Option<[u8; 16]>,
     },
+    Agent {
+        agent_id: [u8; 16],
+    },
     Tasks {
         project_id: Option<[u8; 16]>,
         status: Option<String>,
@@ -242,6 +245,10 @@ pub enum TaskCollection {
     },
     Checkpoints {
         task_id: [u8; 16],
+    },
+    Checkpoint {
+        task_id: [u8; 16],
+        checkpoint_id: [u8; 16],
     },
     ArtifactUpload {
         upload_id: [u8; 16],

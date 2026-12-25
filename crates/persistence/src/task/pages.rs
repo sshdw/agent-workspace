@@ -99,6 +99,7 @@ impl Page {
                 task_id,
             } => json!(["git-operations", project_id, task_id]),
             TaskCollection::Agents { project_id } => json!(["agents", project_id]),
+            TaskCollection::Agent { agent_id } => json!(["agent", agent_id]),
             TaskCollection::Tasks {
                 project_id,
                 status,
@@ -106,6 +107,10 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Checkpoints { task_id } => json!(["checkpoints", task_id]),
+            TaskCollection::Checkpoint {
+                task_id,
+                checkpoint_id,
+            } => json!(["checkpoint", task_id, checkpoint_id]),
             TaskCollection::ArtifactUpload { upload_id } => {
                 json!(["artifact-upload", upload_id])
             }
@@ -191,7 +196,7 @@ impl Page {
             TaskCollection::Projects | TaskCollection::Project { .. } => &[Action::ProjectsRead],
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
-            TaskCollection::Agents { .. } => &[Action::AgentsRead],
+            TaskCollection::Agents { .. } | TaskCollection::Agent { .. } => &[Action::AgentsRead],
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
                 &[Action::KnowledgeRead]
             }
@@ -203,6 +208,7 @@ impl Page {
             TaskCollection::ArtifactUpload { .. } => &[Action::ArtifactsWrite],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
+            | TaskCollection::Checkpoint { .. }
             | TaskCollection::Results { .. }
             | TaskCollection::Reviews { .. } => &[Action::TasksRead],
         };
@@ -230,17 +236,11 @@ impl Page {
         if let TaskCollection::Inbox = self.target {
             return communication::inbox(self, tx, access, at, deadline, authority).await;
         }
-        if let TaskCollection::Agents { project_id } = self.target {
-            return agents::project(
-                self,
-                tx,
-                access,
-                project_id.map(uuid_of),
-                at,
-                deadline,
-                authority,
-            )
-            .await;
+        if matches!(
+            self.target,
+            TaskCollection::Agents { .. } | TaskCollection::Agent { .. }
+        ) {
+            return agents::project(self, tx, access, at, deadline, authority).await;
         }
         let artifact_task_project = if let TaskCollection::Artifacts {
             task_id: Some(task_id),
@@ -342,7 +342,9 @@ impl Page {
                     project
                 }
             }
-            TaskCollection::Inbox | TaskCollection::Agents { .. } => {
+            TaskCollection::Inbox
+            | TaskCollection::Agents { .. }
+            | TaskCollection::Agent { .. } => {
                 return Err(TaskFailure::InvalidRequest);
             }
             TaskCollection::Tasks { project_id, .. }
@@ -350,6 +352,7 @@ impl Page {
             | TaskCollection::Knowledge { project_id, .. }
             | TaskCollection::Search { project_id, .. } => project_id.map(uuid_of),
             TaskCollection::Checkpoints { task_id }
+            | TaskCollection::Checkpoint { task_id, .. }
             | TaskCollection::Results { task_id }
             | TaskCollection::Reviews { task_id }
             | TaskCollection::Recoveries { task_id } => Some(
@@ -673,9 +676,9 @@ impl Page {
                     .collect();
                 Ok(page.finish(items, if more { key.as_ref() } else { None }))
             }
-            TaskCollection::Inbox | TaskCollection::Agents { .. } => {
-                Err(TaskFailure::InvalidRequest)
-            }
+            TaskCollection::Inbox
+            | TaskCollection::Agents { .. }
+            | TaskCollection::Agent { .. } => Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks {
                 status,
                 agent_id,
@@ -712,6 +715,18 @@ impl Page {
                 } else {
                     results(tx, &page, after, task_id, until).await
                 }
+            }
+            TaskCollection::Checkpoint {
+                task_id,
+                checkpoint_id,
+            } => {
+                checkpoint(
+                    tx,
+                    self.workspace,
+                    uuid_of(*task_id),
+                    uuid_of(*checkpoint_id),
+                )
+                .await
             }
             TaskCollection::ArtifactUpload { .. } => {
                 let target = upload.ok_or(TaskFailure::NotFound)?;
@@ -1027,37 +1042,70 @@ async fn checkpoints(
         if items.len() == page.limit as usize {
             return Ok(page.finish(items, last.as_ref()));
         }
-        let id: Uuid = row.try_get("checkpoint_id").map_err(unavailable)?;
-        let created_at = row.try_get("created_at").map_err(unavailable)?;
-        let mut item = json!({
-            "checkpoint_id": id,
-            "task_id": task,
-            "attempt_id": row.try_get::<Uuid, _>("attempt_id").map_err(unavailable)?,
-            "generation": row.try_get::<i64, _>("generation").map_err(unavailable)?.to_string(),
-            "revision": row.try_get::<i64, _>("version").map_err(unavailable)?.to_string(),
-            "created_at": format_ts(created_at),
-            "completeness": row.try_get::<String, _>("recovery_completeness").map_err(unavailable)?,
-            "author": null,
-        });
-        // tasks.read covers task progress. Actor and evidence references need
-        // their own authorization, so project only the saved task fields.
-        let mut progress: Value = row.try_get("progress").map_err(unavailable)?;
-        for field in [
-            "completed",
-            "current",
-            "remaining",
-            "dirty_state",
-            "blocker",
-        ] {
-            let value = progress[field].take();
-            if !value.is_null() {
-                item[field] = value;
-            }
-        }
+        let (id, created_at, item) = checkpoint_item(&row, task)?;
         last = Some(Key(timestamp_micros(until), created_at, id));
         items.push(item);
     }
     Ok(page.finish(items, None))
+}
+
+async fn checkpoint(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    task: Uuid,
+    checkpoint: Uuid,
+) -> Result<String, TaskFailure> {
+    // The task is already authorized. A checkpoint of another task is
+    // indistinguishable from one that does not exist.
+    let row = sqlx::query(
+        "SELECT checkpoint_id, attempt_id, generation, version, recovery_completeness,
+                created_at, progress
+         FROM aw.checkpoints
+         WHERE workspace_id = $1 AND task_id = $2 AND checkpoint_id = $3",
+    )
+    .bind(workspace)
+    .bind(task)
+    .bind(checkpoint)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    Ok(checkpoint_item(&row, task)?.2.to_string())
+}
+
+// The one projection for listed and single checkpoints.
+fn checkpoint_item(
+    row: &sqlx::postgres::PgRow,
+    task: Uuid,
+) -> Result<(Uuid, OffsetDateTime, Value), TaskFailure> {
+    let id: Uuid = row.try_get("checkpoint_id").map_err(unavailable)?;
+    let created_at = row.try_get("created_at").map_err(unavailable)?;
+    let mut item = json!({
+        "checkpoint_id": id,
+        "task_id": task,
+        "attempt_id": row.try_get::<Uuid, _>("attempt_id").map_err(unavailable)?,
+        "generation": row.try_get::<i64, _>("generation").map_err(unavailable)?.to_string(),
+        "revision": row.try_get::<i64, _>("version").map_err(unavailable)?.to_string(),
+        "created_at": format_ts(created_at),
+        "completeness": row.try_get::<String, _>("recovery_completeness").map_err(unavailable)?,
+        "author": null,
+    });
+    // tasks.read covers task progress. Actor and evidence references need
+    // their own authorization, so project only the saved task fields.
+    let mut progress: Value = row.try_get("progress").map_err(unavailable)?;
+    for field in [
+        "completed",
+        "current",
+        "remaining",
+        "dirty_state",
+        "blocker",
+    ] {
+        let value = progress[field].take();
+        if !value.is_null() {
+            item[field] = value;
+        }
+    }
+    Ok((id, created_at, item))
 }
 
 async fn results(

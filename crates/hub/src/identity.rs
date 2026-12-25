@@ -90,6 +90,10 @@ pub fn routes() -> Router<health::HubState> {
             get(crate::task::list_agents).post(register_agent),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}",
+            get(crate::task::get_agent),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}/children",
             post(register_child),
         )
