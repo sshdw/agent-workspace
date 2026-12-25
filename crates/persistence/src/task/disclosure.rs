@@ -1115,7 +1115,7 @@ pub(crate) async fn gate_project_actions(
 }
 
 // Structured dimensions other than action names need their own evaluator.
-pub(super) fn action_list_only(value: &Value) -> bool {
+pub(crate) fn action_list_only(value: &Value) -> bool {
     value.as_object().is_some_and(|map| {
         map.len() == 1
             && map

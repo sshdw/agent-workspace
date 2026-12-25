@@ -6,13 +6,14 @@ use aw_application::{
         Login, MembershipRow, SessionOutcome, SessionRow, WorkspaceRow,
     },
     registry::{AgentRow, AgentSessionRow, RegistryStore},
+    task::{Proof, TaskFailure},
     workspace::{
         CreateWorkspace, CredentialRow, GrantRow, InvitationIssued, InvitationRow,
         IssuedCredential, MemberRow, ProjectRow, WorkspaceStore,
     },
 };
 use aw_domain::{
-    identity::{display_name, login_key, workspace_name},
+    identity::{Action, PrincipalKind, display_name, login_key, workspace_name},
     registry::{self, LineageError},
     workspace::{self, Role},
 };
@@ -21,7 +22,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::credential::{CredentialKind, OpaqueProof, PasswordRecord};
+use crate::{
+    credential::{CredentialKind, OpaqueProof, PasswordRecord},
+    task::{self, disclosure::action_list_only},
+};
 
 const DUMMY_PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$AAECAwQFBgcICQoLDA0ODw$z6dXR3xI0+8HdyeIHN9b7I7Nr7xUBs0qoRxPg3cVb/4";
 const BOOTSTRAP_LOCK: i64 = 0x4157_4201;
@@ -204,6 +208,128 @@ async fn lock_clock(
         .map_err(err_sql)?
         .ok_or(IdentityError::NotFound)?;
     Ok(())
+}
+
+/// Current authority over the grants of one project.
+struct GrantAuthority {
+    actor: Uuid,
+    role: Role,
+    /// Deadline of an admin's own designation, and so of whatever they issue.
+    until: Option<OffsetDateTime>,
+}
+
+/// Authenticate the caller again under the workspace clock and require a workspace
+/// owner, or an admin designated on exactly this project by their own live, direct
+/// `projects.manage` grant. Everyone else sees an unknown project.
+async fn grant_authority(
+    pool: &PgPool,
+    proof: &Proof,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> Result<
+    (
+        Transaction<'static, Postgres>,
+        OffsetDateTime,
+        GrantAuthority,
+    ),
+    IdentityError,
+> {
+    let (mut tx, access, at, _) =
+        task::begin(pool, proof, workspace_id, true)
+            .await
+            .map_err(|error| match error {
+                TaskFailure::InvalidCredential => IdentityError::InvalidCredential,
+                TaskFailure::PermissionDenied => IdentityError::PermissionDenied,
+                TaskFailure::NotFound => IdentityError::NotFound,
+                _ => IdentityError::Unavailable,
+            })?;
+    let role = access
+        .role
+        .filter(|_| access.kind == PrincipalKind::Human && access.allows(Action::ProjectsManage))
+        .ok_or(IdentityError::PermissionDenied)?;
+    // Loading a bearer token does not check whether its account is disabled.
+    let disabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM aw.human_users
+             WHERE user_id = $1 AND disabled_at IS NOT NULL)",
+    )
+    .bind(access.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(err_sql)?;
+    if disabled {
+        return Err(IdentityError::InvalidCredential);
+    }
+    let until = if role == Role::Owner {
+        sqlx::query("SELECT 1 FROM aw.projects WHERE workspace_id = $1 AND project_id = $2")
+            .bind(workspace_id)
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(err_sql)?
+            .ok_or(IdentityError::NotFound)?;
+        None
+    } else {
+        let grants: Vec<(sqlx::types::Json<Value>, Option<OffsetDateTime>)> = sqlx::query_as(
+            "SELECT permission_scope, expires_at FROM aw.project_grants
+             WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3
+               AND parent_grant_id IS NULL AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > $4)",
+        )
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(access.principal_id)
+        .bind(at)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err_sql)?;
+        grants
+            .into_iter()
+            .filter(|(scope, _)| {
+                action_list_only(&scope.0)
+                    && read_scopes(scope.0.clone())
+                        .iter()
+                        .any(|scope| scope == Action::ProjectsManage.scope())
+            })
+            .map(|(_, expires)| expires)
+            .max_by_key(|expires| (expires.is_none(), *expires))
+            .ok_or(IdentityError::NotFound)?
+    };
+    Ok((
+        tx,
+        at,
+        GrantAuthority {
+            actor: access.principal_id,
+            role,
+            until,
+        },
+    ))
+}
+
+/// Refuse a grant that a designated admin has to leave to an owner.
+async fn require_delegable(
+    tx: &mut Transaction<'_, Postgres>,
+    authority: &GrantAuthority,
+    workspace_id: Uuid,
+    beneficiary: Uuid,
+    scopes: &[String],
+) -> Result<(), IdentityError> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM aw.memberships
+         WHERE workspace_id = $1 AND principal_id = $2 AND removed_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(beneficiary)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(err_sql)?;
+    if authority
+        .role
+        .may_delegate(role.as_deref().and_then(Role::parse), scopes)
+    {
+        Ok(())
+    } else {
+        Err(IdentityError::PermissionDenied)
+    }
 }
 
 async fn create_owned_workspace(
@@ -1414,38 +1540,42 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn grant_project(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         project_id: [u8; 16],
         principal_id: [u8; 16],
-        granted_by: [u8; 16],
         scopes: Vec<String>,
     ) -> Result<GrantRow, IdentityError> {
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
-        sqlx::query(
-            "SELECT project_id FROM aw.projects WHERE workspace_id = $1 AND project_id = $2",
+        let (mut tx, at, authority) = grant_authority(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            uuid_of(project_id),
         )
-        .bind(uuid_of(workspace_id))
-        .bind(uuid_of(project_id))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(err_sql)?
-        .ok_or(IdentityError::NotFound)?;
-        let at = now(&mut tx).await?;
+        .await?;
+        require_delegable(
+            &mut tx,
+            &authority,
+            uuid_of(workspace_id),
+            uuid_of(principal_id),
+            &scopes,
+        )
+        .await?;
         let grant_id = new_id()?;
         sqlx::query(
             "INSERT INTO aw.project_grants (
                 workspace_id, grant_id, project_id, principal_id, granted_by_principal_id,
-                permission_scope, revision, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7)",
+                permission_scope, revision, created_at, expires_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)",
         )
         .bind(uuid_of(workspace_id))
         .bind(grant_id)
         .bind(uuid_of(project_id))
         .bind(uuid_of(principal_id))
-        .bind(uuid_of(granted_by))
+        .bind(authority.actor)
         .bind(sqlx::types::Json(scopes_json(&scopes)))
         .bind(at)
+        .bind(authority.until)
         .execute(&mut *tx)
         .await
         .map_err(err_sql)?;
@@ -1463,13 +1593,19 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn revoke_project_grant(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         project_id: [u8; 16],
         grant_id: [u8; 16],
         expected_revision: i64,
     ) -> Result<GrantRow, IdentityError> {
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let (mut tx, at, authority) = grant_authority(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            uuid_of(project_id),
+        )
+        .await?;
         let row: Option<(Uuid, i64, sqlx::types::Json<Value>, Option<OffsetDateTime>)> =
             sqlx::query_as(
                 "SELECT principal_id, revision, permission_scope, revoked_at FROM aw.project_grants
@@ -1484,11 +1620,19 @@ impl WorkspaceStore for IdentityAdapter {
         let Some((principal_id, revision, scope, revoked)) = row else {
             return Err(IdentityError::NotFound);
         };
+        let scopes = read_scopes(scope.0);
+        require_delegable(
+            &mut tx,
+            &authority,
+            uuid_of(workspace_id),
+            principal_id,
+            &scopes,
+        )
+        .await?;
         if revision != expected_revision {
             return Err(IdentityError::RevisionConflict);
         }
         if revoked.is_none() {
-            let at = now(&mut tx).await?;
             sqlx::query(
                 "UPDATE aw.project_grants SET revoked_at = $4, revision = revision + 1
                  WHERE workspace_id = $1 AND grant_id = $2 AND project_id = $3",
@@ -1508,7 +1652,7 @@ impl WorkspaceStore for IdentityAdapter {
             project_id,
             principal_id: bytes(principal_id),
             revision: expected_revision + 1,
-            scopes: read_scopes(scope.0),
+            scopes,
             status: "revoked",
         })
     }

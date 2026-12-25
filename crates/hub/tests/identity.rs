@@ -259,6 +259,540 @@ async fn admin_stmt(pool: &PgPool, sql: &'static str) {
     sqlx::query(sql).execute(pool).await.unwrap();
 }
 
+struct Person {
+    cookie: String,
+    csrf: String,
+    principal: String,
+}
+
+/// Who may issue and revoke project grants: a workspace owner, or an admin
+/// holding a live `projects.manage` grant on that exact project.
+struct GrantCheck<'a> {
+    hub: &'a Hub,
+    admin: &'a PgPool,
+    runtime_role: &'a str,
+    workspace: &'a str,
+    owner: Person,
+    steward: Person,
+    peer: Person,
+    reader: Person,
+    expires: &'a str,
+}
+
+const MANAGE: &[&str] = &["projects.read", "projects.manage"];
+const READ: &[&str] = &["projects.read"];
+
+impl GrantCheck<'_> {
+    fn signed(&self, who: &Person, path: &str, body: Value) -> reqwest::RequestBuilder {
+        self.hub
+            .post(&format!("/v1/workspaces/{}{path}", self.workspace))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &who.cookie)
+            .header("X-AW-CSRF", &who.csrf)
+            .json(&body)
+    }
+
+    fn token(&self, token: &str, path: &str, body: Value) -> reqwest::RequestBuilder {
+        self.hub
+            .post(&format!("/v1/workspaces/{}{path}", self.workspace))
+            .bearer_auth(token)
+            .json(&body)
+    }
+
+    fn grant(
+        &self,
+        who: &Person,
+        project: &str,
+        principal: &str,
+        scopes: &[&str],
+    ) -> reqwest::RequestBuilder {
+        self.signed(
+            who,
+            &format!("/projects/{project}/grants"),
+            json!({ "principal_id": principal, "authority": { "scopes": scopes }, "reason": "access" }),
+        )
+    }
+
+    fn revoke(&self, who: &Person, project: &str, grant: &str) -> reqwest::RequestBuilder {
+        self.signed(
+            who,
+            &format!("/projects/{project}/grants/{grant}/revoke"),
+            json!({ "expected_revision": "1", "reason": "access" }),
+        )
+    }
+
+    async fn granted(&self, request: reqwest::RequestBuilder) -> String {
+        json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["project_grant_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn revoked(&self, request: reqwest::RequestBuilder) {
+        let body = json_ok(request.send().await.unwrap(), StatusCode::OK).await;
+        assert_eq!(body["status"], "revoked");
+    }
+
+    async fn project(&self, who: &Person, visibility: &str) -> String {
+        let request = self.signed(
+            who,
+            "/projects",
+            json!({ "name": "Grants", "review_policy": {}, "visibility": visibility }),
+        );
+        json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["project_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn bearer(&self, who: &Person, principal: &str, scope: &str) -> Value {
+        let request = self.signed(
+            who,
+            "/credentials",
+            json!({ "principal_id": principal, "authority": { "scopes": [scope] }, "expires_at": self.expires }),
+        );
+        json_ok(request.send().await.unwrap(), StatusCode::CREATED).await
+    }
+
+    /// Everything a refused grant write must leave alone.
+    async fn state(&self) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT count(*), count(revoked_at), sum(revision)::bigint,
+                    (SELECT authz_epoch FROM aw.workspace_clocks WHERE workspace_id = $1::uuid)
+             FROM aw.project_grants",
+        )
+        .bind(self.workspace)
+        .fetch_one(self.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn sql(&self, sql: &'static str, id: &str) {
+        let done = sqlx::query(sql).bind(id).execute(self.admin).await.unwrap();
+        assert_eq!(done.rows_affected(), 1);
+    }
+
+    /// Send every request, and report the ones that were not refused as expected
+    /// or that changed a grant. Refusals must carry one indistinguishable body.
+    async fn refuse(
+        &self,
+        status: StatusCode,
+        code: &str,
+        requests: Vec<(&str, reqwest::RequestBuilder)>,
+    ) {
+        let before = self.state().await;
+        let mut wrong = Vec::new();
+        let mut bodies = std::collections::BTreeSet::new();
+        for (label, request) in requests {
+            let response = request.send().await.unwrap();
+            let actual = response.status();
+            let mut body = response.json::<Value>().await.unwrap();
+            if actual != status || body["error"]["code"] != code {
+                wrong.push(format!("{label}: {actual} {body}"));
+            } else {
+                body["error"]["request_id"] = Value::Null;
+                bodies.insert(body.to_string());
+            }
+        }
+        assert!(wrong.is_empty(), "not refused: {wrong:#?}");
+        assert_eq!(bodies.len(), 1, "distinguishable refusals: {bodies:#?}");
+        assert_eq!(self.state().await, before);
+    }
+
+    async fn conceal(&self, requests: Vec<(&str, reqwest::RequestBuilder)>) {
+        self.refuse(StatusCode::NOT_FOUND, "not_found", requests)
+            .await;
+    }
+
+    /// Run `change` under the workspace clock while `request` waits for it.
+    async fn race(
+        &self,
+        request: reqwest::RequestBuilder,
+        change: Option<(&'static str, &str)>,
+    ) -> Response {
+        let mut managing = self.admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1::uuid FOR UPDATE")
+            .bind(self.workspace)
+            .execute(&mut *managing)
+            .await
+            .unwrap();
+        let racing = tokio::spawn(request.send());
+        timeout(Duration::from_secs(20), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                    WHERE usename = $1 AND wait_event_type = 'Lock')",
+            )
+            .bind(self.runtime_role)
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a grant write waits for the workspace clock");
+        if let Some((sql, id)) = change {
+            let done = sqlx::query(sql)
+                .bind(id)
+                .execute(&mut *managing)
+                .await
+                .unwrap();
+            assert_eq!(done.rows_affected(), 1);
+        }
+        managing.commit().await.unwrap();
+        racing.await.unwrap().unwrap()
+    }
+
+    async fn run(&self) {
+        let (owner, steward, peer, reader) = (&self.owner, &self.steward, &self.peer, &self.reader);
+        let unknown = Uuid::new_v4().to_string();
+        let project = self.project(owner, "restricted").await;
+        let open = self.project(owner, "workspace").await;
+        let other = self.project(owner, "restricted").await;
+        let readers = self
+            .granted(self.grant(owner, &project, &reader.principal, READ))
+            .await;
+
+        // The workspace role alone manages no project. The refusal does not tell a
+        // project or grant that exists from one that does not.
+        let undesignated = || {
+            vec![
+                (
+                    "self grant",
+                    self.grant(steward, &project, &steward.principal, MANAGE),
+                ),
+                (
+                    "self grant, workspace-visible project",
+                    self.grant(steward, &open, &steward.principal, READ),
+                ),
+                (
+                    "grant to a member",
+                    self.grant(steward, &project, &reader.principal, READ),
+                ),
+                (
+                    "revoke another's grant",
+                    self.revoke(steward, &project, &readers),
+                ),
+                (
+                    "unknown project",
+                    self.grant(steward, &unknown, &steward.principal, READ),
+                ),
+                ("unknown grant", self.revoke(steward, &project, &unknown)),
+                (
+                    "grant of an unknown project",
+                    self.revoke(steward, &unknown, &readers),
+                ),
+                (
+                    "wrong revision",
+                    self.signed(
+                        steward,
+                        &format!("/projects/{project}/grants/{readers}/revoke"),
+                        json!({ "expected_revision": "7", "reason": "access" }),
+                    ),
+                ),
+            ]
+        };
+        self.conceal(undesignated()).await;
+
+        // Neither a grant without `projects.manage` nor one on another project helps.
+        self.granted(self.grant(owner, &project, &steward.principal, READ))
+            .await;
+        self.granted(self.grant(owner, &other, &steward.principal, MANAGE))
+            .await;
+        self.conceal(undesignated()).await;
+
+        // Designated by the owner, the admin manages this project until the
+        // designation is revoked, expires, or stops being a direct grant.
+        let designation = self
+            .granted(self.grant(owner, &project, &steward.principal, MANAGE))
+            .await;
+        let works = async || {
+            let issued = self
+                .granted(self.grant(steward, &project, &reader.principal, &["tasks.read"]))
+                .await;
+            self.revoked(self.revoke(steward, &project, &issued)).await;
+        };
+        works().await;
+        self.conceal(vec![
+            (
+                "grant of another project",
+                self.revoke(steward, &other, &readers),
+            ),
+            ("unknown grant", self.revoke(steward, &project, &unknown)),
+        ])
+        .await;
+        for (lose, restore) in [
+            (
+                "UPDATE aw.project_grants SET created_at = clock_timestamp() - interval '2 hours',
+                    expires_at = clock_timestamp() - interval '1 hour' WHERE grant_id = $1::uuid",
+                "UPDATE aw.project_grants SET expires_at = NULL WHERE grant_id = $1::uuid",
+            ),
+            (
+                "UPDATE aw.project_grants SET revoked_at = clock_timestamp()
+                 WHERE grant_id = $1::uuid",
+                "UPDATE aw.project_grants SET revoked_at = NULL WHERE grant_id = $1::uuid",
+            ),
+            (
+                "UPDATE aw.project_grants g SET parent_grant_id = (SELECT p.grant_id
+                    FROM aw.project_grants p WHERE p.project_id = g.project_id
+                      AND p.grant_id <> g.grant_id LIMIT 1) WHERE grant_id = $1::uuid",
+                "UPDATE aw.project_grants SET parent_grant_id = NULL WHERE grant_id = $1::uuid",
+            ),
+            (
+                "UPDATE aw.project_grants SET permission_scope = permission_scope ||
+                    '{\"task_ids\":[]}' WHERE grant_id = $1::uuid",
+                "UPDATE aw.project_grants SET permission_scope =
+                    jsonb_build_object('scopes', permission_scope->'scopes')
+                 WHERE grant_id = $1::uuid",
+            ),
+        ] {
+            self.sql(lose, &designation).await;
+            self.conceal(undesignated()).await;
+            self.sql(restore, &designation).await;
+            works().await;
+        }
+
+        // Without the admin role the designation is worth nothing.
+        const DEMOTE: &str =
+            "UPDATE aw.memberships SET role = 'member' WHERE principal_id = $1::uuid";
+        const PROMOTE: &str =
+            "UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid";
+        self.sql(DEMOTE, &steward.principal).await;
+        self.refuse(StatusCode::FORBIDDEN, "permission_denied", undesignated())
+            .await;
+        self.sql(PROMOTE, &steward.principal).await;
+
+        // A designated admin cannot designate, and leaves the grants of owners and
+        // admins, their own included, to an owner.
+        let owners = self
+            .granted(self.grant(owner, &project, &owner.principal, READ))
+            .await;
+        let peers = self
+            .granted(self.grant(owner, &project, &peer.principal, READ))
+            .await;
+        let managing_reader = self
+            .granted(self.grant(owner, &project, &reader.principal, MANAGE))
+            .await;
+        self.refuse(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            vec![
+                (
+                    "designate a member",
+                    self.grant(steward, &project, &reader.principal, MANAGE),
+                ),
+                (
+                    "designate an admin",
+                    self.grant(steward, &project, &peer.principal, MANAGE),
+                ),
+                (
+                    "renew the own designation",
+                    self.grant(steward, &project, &steward.principal, MANAGE),
+                ),
+                (
+                    "extend the own access",
+                    self.grant(steward, &project, &steward.principal, READ),
+                ),
+                (
+                    "grant to an owner",
+                    self.grant(steward, &project, &owner.principal, READ),
+                ),
+                (
+                    "revoke an owner's grant",
+                    self.revoke(steward, &project, &owners),
+                ),
+                (
+                    "revoke an admin's grant",
+                    self.revoke(steward, &project, &peers),
+                ),
+                (
+                    "revoke a designation",
+                    self.revoke(steward, &project, &managing_reader),
+                ),
+                (
+                    "revoke the own designation",
+                    self.revoke(steward, &project, &designation),
+                ),
+            ],
+        )
+        .await;
+
+        // What a designated admin issues ends with the designation.
+        self.sql(
+            "UPDATE aw.project_grants SET expires_at = clock_timestamp() + interval '1 hour'
+             WHERE grant_id = $1::uuid",
+            &designation,
+        )
+        .await;
+        let bounded = self
+            .granted(self.grant(steward, &project, &reader.principal, READ))
+            .await;
+        let same_deadline: bool = sqlx::query_scalar(
+            "SELECT a.expires_at IS NOT NULL AND a.expires_at = b.expires_at
+             FROM aw.project_grants a, aw.project_grants b
+             WHERE a.grant_id = $1::uuid AND b.grant_id = $2::uuid",
+        )
+        .bind(&bounded)
+        .bind(&designation)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert!(same_deadline);
+        self.sql(
+            "UPDATE aw.project_grants SET expires_at = NULL WHERE grant_id = $1::uuid",
+            &designation,
+        )
+        .await;
+
+        // A token adds its ceiling to the same rule, and no agent manages grants.
+        let grant_path = format!("/projects/{project}/grants");
+        let body = json!({ "principal_id": reader.principal, "authority": { "scopes": READ } });
+        let manager = self
+            .bearer(steward, &steward.principal, "projects.manage")
+            .await;
+        let manager_token = manager["token"].as_str().unwrap();
+        let by_token = self
+            .granted(self.token(manager_token, &grant_path, body.clone()))
+            .await;
+        self.revoked(self.revoke(steward, &project, &by_token))
+            .await;
+        self.conceal(vec![(
+            "token without a designation",
+            self.token(
+                manager_token,
+                &format!("/projects/{open}/grants"),
+                body.clone(),
+            ),
+        )])
+        .await;
+        let narrow = self
+            .bearer(steward, &steward.principal, "projects.read")
+            .await;
+        let agent = json_ok(
+            self.signed(owner, "/agents", json!({ "display_name": "Grants" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let agent = agent["agent_id"].as_str().unwrap();
+        self.granted(self.grant(owner, &project, agent, MANAGE))
+            .await;
+        let agent = self.bearer(owner, agent, "projects.manage").await;
+        self.refuse(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            vec![
+                (
+                    "token without the scope",
+                    self.token(narrow["token"].as_str().unwrap(), &grant_path, body.clone()),
+                ),
+                (
+                    "agent",
+                    self.token(agent["token"].as_str().unwrap(), &grant_path, body.clone()),
+                ),
+            ],
+        )
+        .await;
+
+        // Creating a project designates its creator. An owner needs no grant on it.
+        let created = self.project(peer, "restricted").await;
+        let issued = self
+            .granted(self.grant(peer, &created, &reader.principal, READ))
+            .await;
+        self.revoked(self.revoke(owner, &created, &issued)).await;
+        self.granted(self.grant(owner, &created, &owner.principal, READ))
+            .await;
+        let creators: String = sqlx::query_scalar(
+            "SELECT grant_id::text FROM aw.project_grants
+             WHERE project_id = $1::uuid AND principal_id = $2::uuid",
+        )
+        .bind(&created)
+        .bind(&peer.principal)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        self.revoked(self.revoke(owner, &created, &creators)).await;
+        self.conceal(vec![(
+            "creator without the designation",
+            self.grant(peer, &created, &reader.principal, READ),
+        )])
+        .await;
+
+        // A write that waited for the workspace clock decides on what was committed
+        // meanwhile, including a deadline that passed.
+        let write = || self.grant(steward, &project, &reader.principal, READ);
+        json_ok(self.race(write(), None).await, StatusCode::CREATED).await;
+        let before = self.state().await;
+        json_error(
+            self.race(write(), Some((DEMOTE, &steward.principal))).await,
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        self.sql(PROMOTE, &steward.principal).await;
+        json_error(
+            self.race(
+                self.token(manager_token, &grant_path, body.clone()),
+                Some((
+                    "UPDATE aw.api_tokens SET revoked_at = clock_timestamp()
+                     WHERE api_token_id = $1::uuid",
+                    manager["credential"]["credential_id"].as_str().unwrap(),
+                )),
+            )
+            .await,
+            StatusCode::UNAUTHORIZED,
+            "invalid_credential",
+        )
+        .await;
+        let expired = Some((
+            "WITH ended AS (
+                UPDATE aw.project_grants SET expires_at = clock_timestamp() + interval '50 milliseconds'
+                WHERE grant_id = $1::uuid RETURNING 1
+             ) SELECT pg_sleep(0.2) FROM ended",
+            designation.as_str(),
+        ));
+        for request in [write(), self.revoke(steward, &project, &readers)] {
+            json_error(
+                self.race(request, expired).await,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            )
+            .await;
+            self.sql(
+                "UPDATE aw.project_grants SET expires_at = NULL WHERE grant_id = $1::uuid",
+                &designation,
+            )
+            .await;
+        }
+        for request in [write(), self.revoke(steward, &project, &readers)] {
+            json_error(
+                self.race(
+                    request,
+                    Some((
+                        "UPDATE aw.project_grants SET revoked_at = clock_timestamp()
+                         WHERE grant_id = $1::uuid",
+                        &designation,
+                    )),
+                )
+                .await,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            )
+            .await;
+            self.sql(
+                "UPDATE aw.project_grants SET revoked_at = NULL WHERE grant_id = $1::uuid",
+                &designation,
+            )
+            .await;
+        }
+        assert_eq!(self.state().await, before);
+        works().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated disposable PostgreSQL 18.7 service; product CI runs explicitly"]
 async fn identity_auth_acl_and_revocation() {
@@ -2068,13 +2602,13 @@ async fn identity_auth_acl_and_revocation() {
             }))
             .send()
     };
-    let admit_owner = |name: &'static str| {
-        let issued = invite(&cookie, &csrf, name, "owner");
+    let admit = |name: &'static str, role: &'static str| {
+        let issued = invite(&cookie, &csrf, name, role);
         async move {
             let accepted = accept(&issued.await, name).await.unwrap();
             let session = cookie_from(&accepted);
             let body = json_ok(accepted, StatusCode::OK).await;
-            assert_eq!(body["workspace"]["role"], "owner");
+            assert_eq!(body["workspace"]["role"], role);
             let field = |key: &str| body["identity"][key].as_str().unwrap().to_owned();
             (session, field("csrf_token"), field("principal_id"))
         }
@@ -2121,7 +2655,7 @@ async fn identity_auth_acl_and_revocation() {
     };
 
     // A removed owner cannot return through an invitation issued before removal.
-    let (removed_cookie, removed_csrf, removed_id) = admit_owner("removed").await;
+    let (removed_cookie, removed_csrf, removed_id) = admit("removed", "owner").await;
     let comeback = invite(&removed_cookie, &removed_csrf, "comeback", "owner").await;
     json_ok(
         hub.post(&format!(
@@ -2141,7 +2675,7 @@ async fn identity_auth_acl_and_revocation() {
 
     // The issuer must still be able to issue the same invitation: an admin holds no
     // `members.manage`, a member assigns nothing, a disabled account cannot act.
-    let (issuer_cookie, issuer_csrf, issuer_id) = admit_owner("issuer").await;
+    let (issuer_cookie, issuer_csrf, issuer_id) = admit("issuer", "owner").await;
     let for_owner = invite(&issuer_cookie, &issuer_csrf, "lateowner", "owner").await;
     let for_viewer = invite(&issuer_cookie, &issuer_csrf, "lateviewer", "viewer").await;
     let alter = |sql: &'static str| sqlx::query(sql).bind(issuer_id.as_str()).execute(&admin);
@@ -2217,6 +2751,25 @@ async fn identity_auth_acl_and_revocation() {
     .unwrap();
     managing_tx.commit().await.unwrap();
     refused(racing.await.unwrap().unwrap(), "lateowner").await;
+
+    let person = |(cookie, csrf, principal)| Person {
+        cookie,
+        csrf,
+        principal,
+    };
+    GrantCheck {
+        hub: &hub,
+        admin: &admin,
+        runtime_role: &runtime_role,
+        workspace: &workspace_a,
+        owner: person((cookie.clone(), csrf.clone(), owner_principal.clone())),
+        steward: person(admit("steward", "admin").await),
+        peer: person(admit("peer", "admin").await),
+        reader: person(admit("reader", "member").await),
+        expires: &expires,
+    }
+    .run()
+    .await;
 
     let _ = member_id;
     let _ = proof_from_cookie(&cookie);
