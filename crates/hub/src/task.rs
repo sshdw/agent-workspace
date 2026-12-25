@@ -923,6 +923,7 @@ enum CollectionRoute {
     Agents,
     Tasks,
     Checkpoints(Uuid),
+    ArtifactUpload(Uuid),
     Folders,
     Artifacts,
     Artifact(Uuid),
@@ -1077,6 +1078,23 @@ async fn list_checkpoints(
                 Ok((
                     page_uuid(&workspace_id)?,
                     CollectionRoute::Checkpoints(page_uuid(&task_id)?),
+                ))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn get_artifact_upload(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace, upload))| {
+                Ok((
+                    page_uuid(&workspace)?,
+                    CollectionRoute::ArtifactUpload(page_uuid(&upload)?),
                 ))
             });
     list_page(&state, &headers, &uri, ids).await
@@ -1262,6 +1280,7 @@ async fn list_page(
             | CollectionRoute::Repositories(_)
             | CollectionRoute::ExternalOperations
             | CollectionRoute::Checkpoints(_)
+            | CollectionRoute::ArtifactUpload(_)
             | CollectionRoute::Folders
             | CollectionRoute::Artifacts
             | CollectionRoute::Artifact(_)
@@ -1380,6 +1399,10 @@ fn page_command(
         TaskCollection::Checkpoints {
             task_id: *id.as_bytes(),
         }
+    } else if let CollectionRoute::ArtifactUpload(id) = route {
+        TaskCollection::ArtifactUpload {
+            upload_id: *id.as_bytes(),
+        }
     } else if matches!(route, CollectionRoute::Folders) {
         TaskCollection::Folders {
             project_id: params.remove("project_id").map(parse_id).transpose()?,
@@ -1446,7 +1469,9 @@ fn page_command(
     };
     let (limit, cursor) = if matches!(
         route,
-        CollectionRoute::Project(_) | CollectionRoute::Artifact(_)
+        CollectionRoute::Project(_)
+            | CollectionRoute::Artifact(_)
+            | CollectionRoute::ArtifactUpload(_)
     ) {
         (1, None)
     } else {

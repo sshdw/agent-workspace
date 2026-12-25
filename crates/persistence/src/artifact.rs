@@ -1206,6 +1206,85 @@ pub(crate) async fn artifact_detail(
     serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)
 }
 
+pub(crate) struct UploadTarget {
+    pub(crate) project_id: Option<Uuid>,
+    upload_id: Uuid,
+    state: String,
+    expires: time::OffsetDateTime,
+    size: i64,
+    sha: Vec<u8>,
+}
+
+/// An upload is private to the exact credential that created it: the same API
+/// token, or the same web session. Anything else reads as absent.
+pub(crate) async fn upload_target(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    upload_id: Uuid,
+) -> Result<UploadTarget, TaskFailure> {
+    let presented = credential_of(access)?;
+    let row = sqlx::query(
+        "SELECT a.project_id, u.state, u.expires_at, u.expected_byte_count, u.expected_sha256
+         FROM aw.artifact_uploads u
+         JOIN aw.artifacts a
+           ON a.workspace_id = u.workspace_id AND a.artifact_id = u.artifact_id
+         WHERE u.workspace_id = $1 AND u.upload_id = $2 AND a.archived_at IS NULL
+           AND u.created_by_principal_id = $3
+           AND u.api_token_id IS NOT DISTINCT FROM $4
+           AND u.web_session_id IS NOT DISTINCT FROM $5",
+    )
+    .bind(workspace_id)
+    .bind(upload_id)
+    .bind(access.principal_id)
+    .bind(presented.token_id)
+    .bind(presented.session_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    Ok(UploadTarget {
+        project_id: row.try_get("project_id").map_err(task::unavailable)?,
+        upload_id,
+        state: row.try_get("state").map_err(task::unavailable)?,
+        expires: row.try_get("expires_at").map_err(task::unavailable)?,
+        size: row
+            .try_get("expected_byte_count")
+            .map_err(task::unavailable)?,
+        sha: row.try_get("expected_sha256").map_err(task::unavailable)?,
+    })
+}
+
+impl UploadTarget {
+    pub(crate) fn project(
+        &self,
+        at: time::OffsetDateTime,
+        deadline: &mut time::OffsetDateTime,
+    ) -> String {
+        // An unfinished intent expires by clock even if no job has marked it.
+        let status = match self.state.as_str() {
+            "pending" | "staged" if self.expires <= at => "expired",
+            "pending" => {
+                *deadline = (*deadline).min(self.expires);
+                "awaiting_bytes"
+            }
+            "staged" => {
+                *deadline = (*deadline).min(self.expires);
+                "staged"
+            }
+            other => other,
+        };
+        upload_body(
+            self.upload_id,
+            self.expires,
+            status,
+            self.size,
+            &hex(&self.sha),
+        )
+        .to_string()
+    }
+}
+
 pub(crate) struct FolderPage<'a> {
     pub workspace: Uuid,
     /// Every project the actor may read, independent of the requested filter.

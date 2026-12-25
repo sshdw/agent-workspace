@@ -30,6 +30,10 @@ pub fn routes() -> Router<health::HubState> {
             post(create_upload),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}",
+            get(task::get_artifact_upload),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/content",
             put(stage_bytes),
         )

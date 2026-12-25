@@ -106,6 +106,9 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Checkpoints { task_id } => json!(["checkpoints", task_id]),
+            TaskCollection::ArtifactUpload { upload_id } => {
+                json!(["artifact-upload", upload_id])
+            }
             TaskCollection::Folders { project_id } => json!(["folders", project_id]),
             TaskCollection::Artifacts {
                 project_id,
@@ -197,6 +200,7 @@ impl Page {
             | TaskCollection::Artifact { .. }
             | TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
+            TaskCollection::ArtifactUpload { .. } => &[Action::ArtifactsWrite],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
             | TaskCollection::Results { .. }
@@ -274,6 +278,14 @@ impl Page {
         } else {
             None
         };
+        let upload = if let TaskCollection::ArtifactUpload { upload_id } = self.target {
+            Some(
+                crate::artifact::upload_target(tx, access, self.workspace, uuid_of(upload_id))
+                    .await?,
+            )
+        } else {
+            None
+        };
         let artifact_detail = if let TaskCollection::Artifact { artifact_id } = self.target {
             Some(crate::artifact::artifact_target(tx, self.workspace, uuid_of(artifact_id)).await?)
         } else {
@@ -295,6 +307,9 @@ impl Page {
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
+            TaskCollection::ArtifactUpload { .. } => {
+                upload.as_ref().and_then(|target| target.project_id)
+            }
             // Folders gate every project, so that a parent in another project is
             // judged by the same set as the listed rows. The filter applies below.
             TaskCollection::Projects | TaskCollection::Folders { .. } => None,
@@ -353,7 +368,11 @@ impl Page {
         };
         let candidates = match filter {
             Some(id) => vec![id],
-            None if artifact.is_some() || artifact_detail.is_some() || knowledge.is_some() => {
+            None if artifact.is_some()
+                || artifact_detail.is_some()
+                || upload.is_some()
+                || knowledge.is_some() =>
+            {
                 Vec::new()
             }
             None => sqlx::query_scalar(
@@ -367,6 +386,15 @@ impl Page {
             apply_gate(disclosure::evaluate_workspace_visibility(
                 access,
                 &[Action::ArtifactsRead],
+            ))?;
+        }
+        if upload
+            .as_ref()
+            .is_some_and(|target| target.project_id.is_none())
+        {
+            apply_gate(disclosure::evaluate_workspace_visibility(
+                access,
+                &[Action::ArtifactsWrite],
             ))?;
         }
         if knowledge
@@ -684,6 +712,10 @@ impl Page {
                 } else {
                     results(tx, &page, after, task_id, until).await
                 }
+            }
+            TaskCollection::ArtifactUpload { .. } => {
+                let target = upload.ok_or(TaskFailure::NotFound)?;
+                Ok(target.project(at, deadline))
             }
             TaskCollection::Folders { .. } => {
                 let until = cursor_until(after.as_ref(), self.agent_cursor_until, at)?;

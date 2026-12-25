@@ -243,6 +243,9 @@ pub enum TaskCollection {
     Checkpoints {
         task_id: [u8; 16],
     },
+    ArtifactUpload {
+        upload_id: [u8; 16],
+    },
     Folders {
         project_id: Option<[u8; 16]>,
     },
