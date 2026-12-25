@@ -170,6 +170,7 @@ pub(crate) async fn knowledge_version_page_rows(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
     at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
     page: KnowledgeVersionPage,
 ) -> Result<(Vec<(OffsetDateTime, Uuid, Value)>, bool), TaskFailure> {
     let rows = sqlx::query(
@@ -214,9 +215,33 @@ pub(crate) async fn knowledge_version_page_rows(
         if version.replaced_by.is_some() {
             let visible = match (replaced_knowledge_id, replaced_archived) {
                 (Some(rk_id), Some(false)) if rk_id == version.knowledge_id => true,
-                (Some(_), Some(false)) => {
-                    see(tx, access, page.workspace, replaced_project_id, at).await? == Gate::Allowed
-                }
+                (Some(_), Some(false)) => match replaced_project_id {
+                    Some(project_id) => {
+                        let decision = task::disclosure::gate_project_visibility(
+                            tx,
+                            access,
+                            page.workspace,
+                            project_id,
+                            &[Action::KnowledgeRead],
+                            at,
+                        )
+                        .await?;
+                        if decision.gate == Gate::Allowed {
+                            if let Some(expires) = decision.deadline {
+                                *deadline = (*deadline).min(expires);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => {
+                        task::disclosure::evaluate_workspace_visibility(
+                            access,
+                            &[Action::KnowledgeRead],
+                        ) == Gate::Allowed
+                    }
+                },
                 _ => false,
             };
             if !visible {

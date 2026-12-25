@@ -631,19 +631,14 @@ impl Page {
                 Ok(page.finish(items, if has_more { last.as_ref() } else { None }))
             }
             TaskCollection::KnowledgeVersions { .. } => {
-                let until = match &after {
-                    Some(key) => from_epoch_us(i128::from(key.0))?,
-                    None => self.agent_cursor_until,
-                };
-                if until <= at {
-                    return Err(TaskFailure::Gone("cursor_expired"));
-                }
+                let until = cursor_until(after.as_ref(), self.agent_cursor_until, at)?;
                 *deadline = (*deadline).min(until);
                 let target = knowledge.ok_or(TaskFailure::NotFound)?;
                 let (rows, has_more) = crate::knowledge::knowledge_version_page_rows(
                     tx,
                     access,
                     at,
+                    deadline,
                     crate::knowledge::KnowledgeVersionPage {
                         workspace: self.workspace,
                         knowledge_id: target.knowledge_id,
@@ -980,6 +975,21 @@ async fn reviews(
     Ok(page.finish(items, None))
 }
 
+fn cursor_until(
+    after: Option<&Key>,
+    default_until: OffsetDateTime,
+    at: OffsetDateTime,
+) -> Result<OffsetDateTime, TaskFailure> {
+    let until = match after {
+        Some(key) => from_epoch_us(i128::from(key.0))?,
+        None => default_until,
+    };
+    if until <= at {
+        return Err(TaskFailure::Gone("cursor_expired"));
+    }
+    Ok(until)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,5 +1192,20 @@ mod tests {
             bound_a.decode(&tampered),
             Err(TaskFailure::Cursor)
         ));
+
+        // Expired cursor yields 410 cursor_expired; unexpired cursor succeeds.
+        assert_eq!(
+            cursor_until(Some(&decoded), base.agent_cursor_until, now).unwrap(),
+            until
+        );
+        for expired_until in [now, now - Duration::seconds(1)] {
+            let expired_cursor =
+                bound_a.encode(&Key(timestamp_micros(expired_until), now, version_id));
+            let expired_key = bound_a.decode(&expired_cursor).unwrap();
+            assert!(matches!(
+                cursor_until(Some(&expired_key), base.agent_cursor_until, now),
+                Err(TaskFailure::Gone("cursor_expired"))
+            ));
+        }
     }
 }

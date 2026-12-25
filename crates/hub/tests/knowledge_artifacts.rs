@@ -2909,6 +2909,155 @@ async fn verify_list_knowledge_versions(
     )
     .await;
     assert_eq!(neither["error"]["code"], "not_found");
+
+    // Cross-item replaced_by redaction: hidden restricted -> omitted, visible -> preserved,
+    // archived -> omitted.
+    let cross_restricted = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LKV Cross Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_src = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "lkv-cross-src",
+            "reason": "Source note for cross-item supersession.",
+            "project_id": workspace_project,
+            "body": "cross source body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let cross_src_k_id = cross_src["knowledge_id"].as_str().unwrap().to_owned();
+    let cross_src_v1_id = cross_src["knowledge_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_src_proposed = post_human(
+        format!("{prefix}/knowledge/{cross_src_k_id}/promote"),
+        json!({
+            "expected_revision": cross_src["revision"],
+            "knowledge_version_id": cross_src_v1_id,
+            "reason": "Promote cross source."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let cross_src_active = post_human(
+        format!("{prefix}/knowledge/{cross_src_k_id}/approve"),
+        json!({
+            "expected_revision": cross_src_proposed["revision"],
+            "knowledge_version_id": cross_src_v1_id,
+            "reason": "Activate cross source."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+
+    let cross_dst = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "lkv-cross-dst-restricted",
+            "reason": "Restricted replacement note.",
+            "project_id": cross_restricted,
+            "body": "cross restricted replacement body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let cross_dst_k_id = cross_dst["knowledge_id"].as_str().unwrap().to_owned();
+    let cross_dst_v1_id = cross_dst["knowledge_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_dst_proposed = post_human(
+        format!("{prefix}/knowledge/{cross_dst_k_id}/promote"),
+        json!({
+            "expected_revision": cross_dst["revision"],
+            "knowledge_version_id": cross_dst_v1_id,
+            "reason": "Promote restricted replacement."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+
+    post_human(
+        format!("{prefix}/knowledge/{cross_src_k_id}/supersede"),
+        json!({
+            "expected_revision": cross_src_active["revision"],
+            "knowledge_version_id": cross_src_v1_id,
+            "replacement_knowledge_id": cross_dst_k_id,
+            "replacement_version_id": cross_dst_v1_id,
+            "expected_replacement_revision": cross_dst_proposed["revision"],
+            "reason": "Supersede with restricted target."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Without agent grant on cross_restricted, replaced_by is omitted.
+    let cross_hidden = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{cross_src_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cross_hidden["items"][0]["status"], "superseded");
+    assert!(cross_hidden["items"][0].get("replaced_by").is_none());
+
+    // With active agent grant on cross_restricted, replaced_by is preserved.
+    post_human(
+        format!("{prefix}/projects/{cross_restricted}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["knowledge.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let cross_visible = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{cross_src_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cross_visible["items"][0]["status"], "superseded");
+    assert_eq!(cross_visible["items"][0]["replaced_by"], cross_dst_v1_id);
+
+    // Once the replacement item is archived, replaced_by is omitted again.
+    sqlx::query(
+        "UPDATE aw.knowledge_items SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND knowledge_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&cross_dst_k_id).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+    let cross_archived = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{cross_src_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cross_archived["items"][0]["status"], "superseded");
+    assert!(cross_archived["items"][0].get("replaced_by").is_none());
 }
 
 fn hex(bytes: &[u8]) -> String {
