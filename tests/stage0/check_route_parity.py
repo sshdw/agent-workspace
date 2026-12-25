@@ -180,7 +180,6 @@ KNOWN_MISSING = {
     ("getAgent", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}"): 'TASK-02-IDENTITY',
     ("getAgentControl", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}"): 'TASK-05-RELIABILITY',
     ("getAgentSession", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}"): 'TASK-02-IDENTITY',
-    ("getArtifact", "GET", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("getArtifactUpload", "GET", "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("getMessage", "GET", "/v1/workspaces/{workspace_id}/messages/{message_id}"): 'TASK-05-RELIABILITY',
     ("getTaskCheckpoint", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints/{checkpoint_id}"): 'TASK-05-RELIABILITY',

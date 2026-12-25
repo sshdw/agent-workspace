@@ -106,6 +106,7 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Checkpoints { task_id } => json!(["checkpoints", task_id]),
+            TaskCollection::Artifact { artifact_id } => json!(["artifact", artifact_id]),
             TaskCollection::ArtifactVersions { artifact_id } => {
                 json!(["artifact-versions", artifact_id])
             }
@@ -186,7 +187,9 @@ impl Page {
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
                 &[Action::KnowledgeRead]
             }
-            TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
+            TaskCollection::Artifact { .. } | TaskCollection::ArtifactVersions { .. } => {
+                &[Action::ArtifactsRead]
+            }
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -229,6 +232,11 @@ impl Page {
             )
             .await;
         }
+        let artifact_detail = if let TaskCollection::Artifact { artifact_id } = self.target {
+            Some(crate::artifact::artifact_target(tx, self.workspace, uuid_of(artifact_id)).await?)
+        } else {
+            None
+        };
         let artifact = if let TaskCollection::ArtifactVersions { artifact_id } = self.target {
             Some(artifact_versions::target(tx, self.workspace, uuid_of(artifact_id)).await?)
         } else {
@@ -246,6 +254,9 @@ impl Page {
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
             TaskCollection::Projects => None,
+            TaskCollection::Artifact { .. } => artifact_detail
+                .as_ref()
+                .and_then(|target| target.project_id),
             TaskCollection::ArtifactVersions { .. } => {
                 artifact.as_ref().and_then(|target| target.project_id)
             }
@@ -297,11 +308,22 @@ impl Page {
         };
         let candidates = match filter {
             Some(id) => vec![id],
-            None if artifact.is_some() || knowledge.is_some() => Vec::new(),
+            None if artifact.is_some() || artifact_detail.is_some() || knowledge.is_some() => {
+                Vec::new()
+            }
             None => sqlx::query_scalar(
                 "SELECT project_id FROM aw.projects WHERE workspace_id = $1 AND archived_at IS NULL ORDER BY project_id")
                 .bind(self.workspace).fetch_all(&mut **tx).await.map_err(unavailable)?,
         };
+        if artifact_detail
+            .as_ref()
+            .is_some_and(|target| target.project_id.is_none())
+        {
+            apply_gate(disclosure::evaluate_workspace_visibility(
+                access,
+                &[Action::ArtifactsRead],
+            ))?;
+        }
         if knowledge
             .as_ref()
             .is_some_and(|target| target.project_id.is_none())
@@ -578,6 +600,11 @@ impl Page {
                 } else {
                     results(tx, &page, after, task_id, until).await
                 }
+            }
+            TaskCollection::Artifact { .. } => {
+                let target = artifact_detail.ok_or(TaskFailure::NotFound)?;
+                crate::artifact::artifact_detail(tx, access, self.workspace, &target, at, deadline)
+                    .await
             }
             TaskCollection::ArtifactVersions { .. } => {
                 let until = match &after {
