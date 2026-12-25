@@ -719,6 +719,37 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         checkpoint_response(get_checkpoints(&checkpoints).await.unwrap(), StatusCode::OK).await,
         json!({"items": expected, "next_cursor": null}),
     );
+    // Single read: the listed projection, bound to the path task.
+    let checkpoint_uri = |task: &str, checkpoint: &str| {
+        format!("{}/{checkpoint}", checkpoints_uri(&workspace, task))
+    };
+    let checkpoint_id = expected[1]["checkpoint_id"].as_str().unwrap().to_owned();
+    let detail_uri = checkpoint_uri(&task_id, &checkpoint_id);
+    for row in &expected {
+        let uri = checkpoint_uri(&task_id, row["checkpoint_id"].as_str().unwrap());
+        let response = get_checkpoints(&uri).await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(&checkpoint_response(response, StatusCode::OK).await, row);
+    }
+    for path in [
+        checkpoint_uri(&release_id, &checkpoint_id),
+        checkpoint_uri(&Uuid::new_v4().to_string(), &checkpoint_id),
+        checkpoint_uri(&task_id, &Uuid::new_v4().to_string()),
+    ] {
+        let response = get_checkpoints(&path).await.unwrap();
+        assert_eq!(
+            checkpoint_response(response, StatusCode::NOT_FOUND).await["error"]["code"],
+            "not_found",
+            "{path}"
+        );
+    }
+    let response = get_checkpoints(&format!("{detail_uri}?limit=1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        checkpoint_response(response, StatusCode::BAD_REQUEST).await["error"]["code"],
+        "invalid_request",
+    );
     let empty_uri = checkpoints_uri(&workspace, &release_id);
     assert_eq!(
         checkpoint_response(get_checkpoints(&empty_uri).await.unwrap(), StatusCode::OK).await,
@@ -748,6 +779,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     set_task_scope(json!({"restricted": true})).await.unwrap();
     for path in [
         checkpoints.clone(),
+        detail_uri.clone(),
         checkpoints_uri(&workspace, &Uuid::new_v4().to_string()),
     ] {
         let response = get_checkpoints(&path).await.unwrap();
@@ -1090,6 +1122,90 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         "permission_denied"
     );
 
+    // Single checkpoint read: tasks.read is required, and a restricted
+    // project conceals it until the agent holds its own grant.
+    let unscoped = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/credentials",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["workspace.read"] },
+            "expires_at": expires
+        }))
+        .send()
+        .await
+        .unwrap();
+    let unscoped = json_at(unscoped, StatusCode::CREATED).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read_detail = |bearer: &str| hub.client.get(&detail_uri).bearer_auth(bearer);
+    let denied = read_detail(&unscoped)
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(denied, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
+    let workspace_uuid = Uuid::parse_str(&workspace).unwrap();
+    let project_uuid = Uuid::parse_str(&project_id).unwrap();
+    let visibility: String = sqlx::query_scalar(
+        "SELECT visibility FROM aw.projects WHERE workspace_id = $1 AND project_id = $2",
+    )
+    .bind(workspace_uuid)
+    .bind(project_uuid)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(visibility, "restricted");
+    let concealed = read_detail(&token)
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(concealed, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+    let detail_grant = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.project_grants (workspace_id, grant_id, project_id, principal_id,
+         granted_by_principal_id, permission_scope, created_at)
+         SELECT $1, $2, $3, $4, owner_principal_id, $5, clock_timestamp()
+         FROM aw.principals WHERE workspace_id = $1 AND principal_id = $4",
+    )
+    .bind(workspace_uuid)
+    .bind(detail_grant)
+    .bind(project_uuid)
+    .bind(Uuid::parse_str(&agent_id).unwrap())
+    .bind(json!({"scopes": ["tasks.read"]}))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let granted = read_detail(&token)
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(granted.status(), StatusCode::OK);
+    let granted: Value = serde_json::from_str(&granted.text().await.unwrap()).unwrap();
+    assert_eq!(granted, expected[1]);
+    sqlx::query("DELETE FROM aw.project_grants WHERE workspace_id = $1 AND grant_id = $2")
+        .bind(workspace_uuid)
+        .bind(detail_grant)
+        .execute(&admin)
+        .await
+        .unwrap();
     let id = make_task(&hub, &cookie, &csrf, &workspace, &project_id, "Transport").await;
     let fixture = Transport {
         admin: &admin,

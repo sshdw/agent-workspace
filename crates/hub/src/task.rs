@@ -78,6 +78,10 @@ pub fn routes() -> Router<health::HubState> {
             get(list_checkpoints).post(save_checkpoint),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints/{checkpoint_id}",
+            get(get_checkpoint),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery",
             get(list_recoveries),
         )
@@ -923,6 +927,7 @@ enum CollectionRoute {
     Agents,
     Tasks,
     Checkpoints(Uuid),
+    Checkpoint(Uuid, Uuid),
     ArtifactUpload(Uuid),
     Folders,
     Artifacts,
@@ -1080,6 +1085,23 @@ async fn list_checkpoints(
                     CollectionRoute::Checkpoints(page_uuid(&task_id)?),
                 ))
             });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn get_checkpoint(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace, task, checkpoint))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::Checkpoint(page_uuid(&task)?, page_uuid(&checkpoint)?),
+            ))
+        },
+    );
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1280,6 +1302,7 @@ async fn list_page(
             | CollectionRoute::Repositories(_)
             | CollectionRoute::ExternalOperations
             | CollectionRoute::Checkpoints(_)
+            | CollectionRoute::Checkpoint(..)
             | CollectionRoute::ArtifactUpload(_)
             | CollectionRoute::Folders
             | CollectionRoute::Artifacts
@@ -1399,6 +1422,11 @@ fn page_command(
         TaskCollection::Checkpoints {
             task_id: *id.as_bytes(),
         }
+    } else if let CollectionRoute::Checkpoint(task, checkpoint) = route {
+        TaskCollection::Checkpoint {
+            task_id: *task.as_bytes(),
+            checkpoint_id: *checkpoint.as_bytes(),
+        }
     } else if let CollectionRoute::ArtifactUpload(id) = route {
         TaskCollection::ArtifactUpload {
             upload_id: *id.as_bytes(),
@@ -1472,6 +1500,7 @@ fn page_command(
         CollectionRoute::Project(_)
             | CollectionRoute::Artifact(_)
             | CollectionRoute::ArtifactUpload(_)
+            | CollectionRoute::Checkpoint(..)
     ) {
         (1, None)
     } else {
