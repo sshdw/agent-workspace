@@ -1149,6 +1149,7 @@ impl WorkspaceStore for IdentityAdapter {
     async fn revoke_credential(
         &self,
         workspace_id: [u8; 16],
+        actor_principal: [u8; 16],
         credential_id: [u8; 16],
     ) -> Result<CredentialRow, IdentityError> {
         let mut tx = self.pool.begin().await.map_err(err_sql)?;
@@ -1170,6 +1171,28 @@ impl WorkspaceStore for IdentityAdapter {
         let Some((principal_id, ceiling, expires, revoked)) = row else {
             return Err(IdentityError::NotFound);
         };
+        // Checked before the already-revoked shortcut, which also discloses the row.
+        // A disabled agent stays revocable by its owner.
+        let permitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM aw.principals
+                WHERE workspace_id = $1 AND principal_id = $2
+                  AND (principal_id = $3 OR (kind = 'agent' AND owner_principal_id = $3))
+             ) OR EXISTS (
+                SELECT 1 FROM aw.memberships
+                WHERE workspace_id = $1 AND principal_id = $3
+                  AND role = 'owner' AND removed_at IS NULL
+             )",
+        )
+        .bind(uuid_of(workspace_id))
+        .bind(principal_id)
+        .bind(uuid_of(actor_principal))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(err_sql)?;
+        if !permitted {
+            return Err(IdentityError::NotFound);
+        }
         if revoked.is_none() {
             let at = now(&mut tx).await?;
             sqlx::query(
@@ -1233,8 +1256,10 @@ impl WorkspaceStore for IdentityAdapter {
         let Some((kind, owner)) = target else {
             return Err(IdentityError::NotFound);
         };
+        // Rotation returns a new secret, so it has no workspace-owner override.
+        // A foreign credential reads as unknown.
         if !may_issue_for(uuid_of(actor_principal), principal_id, &kind, owner) {
-            return Err(IdentityError::PermissionDenied);
+            return Err(IdentityError::NotFound);
         }
         let at = now(&mut tx).await?;
         if revoked.is_some() || expires <= at {

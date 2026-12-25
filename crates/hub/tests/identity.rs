@@ -1776,6 +1776,142 @@ async fn identity_auth_acl_and_revocation() {
         .unwrap();
     json_error(after, StatusCode::UNAUTHORIZED, "invalid_credential").await;
 
+    // Ownership of the target, not only `credentials.manage`, bounds revoke and
+    // rotate. A foreign credential is indistinguishable from an unknown one.
+    let mint = |cookie: &str, csrf: &str, principal: &str| {
+        let request = hub
+            .post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .json(&json!({
+                "principal_id": principal,
+                "authority": { "scopes": ["workspace.read"] },
+                "expires_at": expires
+            }))
+            .send();
+        async move { json_ok(request.await.unwrap(), StatusCode::CREATED).await }
+    };
+    let manage = |cookie: &str, csrf: &str, id: &str, action: &str| {
+        hub.post(&format!(
+            "/v1/workspaces/{workspace_a}/credentials/{id}/{action}"
+        ))
+        .header("Origin", ORIGIN)
+        .header("Cookie", cookie)
+        .header("X-AW-CSRF", csrf)
+        .json(&json!({ "expected_revision": "1", "reason": "ownership" }))
+        .send()
+    };
+    let id_of = |issued: &Value| {
+        issued["credential"]["credential_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let works = |issued: &Value| {
+        hub.get(&format!("/v1/workspaces/{workspace_a}"))
+            .header(
+                "Authorization",
+                format!("Bearer {}", issued["token"].as_str().unwrap()),
+            )
+            .send()
+    };
+    let target = mint(&cookie, &csrf, &owner_principal).await;
+    let unknown = Uuid::new_v4().to_string();
+    for action in ["revoke", "rotate"] {
+        for id in [&id_of(&target), &unknown] {
+            json_error(
+                manage(&member_cookie, &member_csrf, id, action)
+                    .await
+                    .unwrap(),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            )
+            .await;
+        }
+    }
+    json_ok(works(&target).await.unwrap(), StatusCode::OK).await;
+    // Repeating an already applied revoke discloses nothing to a non-owner.
+    json_ok(
+        manage(&cookie, &csrf, &id_of(&target), "revoke")
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    json_error(
+        manage(&member_cookie, &member_csrf, &id_of(&target), "revoke")
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
+
+    // The principal itself, then the workspace owner for containment.
+    let own = mint(&member_cookie, &member_csrf, &member_principal).await;
+    for _ in 0..2 {
+        json_ok(
+            manage(&member_cookie, &member_csrf, &id_of(&own), "revoke")
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    let contained = mint(&member_cookie, &member_csrf, &member_principal).await;
+    json_ok(
+        manage(&cookie, &csrf, &id_of(&contained), "revoke")
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    json_error(
+        works(&contained).await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "invalid_credential",
+    )
+    .await;
+
+    // The direct owner of an agent. An admin is no owner of it.
+    let owned = json_ok(
+        hub.post(&format!("/v1/workspaces/{workspace_a}/agents"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &member_cookie)
+            .header("X-AW-CSRF", &member_csrf)
+            .json(&json!({"display_name":"Member agent"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let owned_id = owned["agent_id"].as_str().unwrap();
+    let owned_token = mint(&member_cookie, &member_csrf, owned_id).await;
+    json_ok(
+        manage(&member_cookie, &member_csrf, &id_of(&owned_token), "revoke")
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let foreign = mint(&cookie, &csrf, &owner_principal).await;
+    sqlx::query("UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid")
+        .bind(&member_principal)
+        .execute(&admin)
+        .await
+        .unwrap();
+    json_error(
+        manage(&member_cookie, &member_csrf, &id_of(&foreign), "revoke")
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
+    json_ok(works(&foreign).await.unwrap(), StatusCode::OK).await;
+
     let _ = member_id;
     let _ = proof_from_cookie(&cookie);
 }

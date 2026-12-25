@@ -1212,14 +1212,14 @@ async fn revoke_credential(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    if let Err(error) =
-        human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await
-    {
-        return fail(&prepared.request_id, error);
-    }
+    let actor =
+        match human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await {
+            Ok((_, _, principal_id)) => principal_id,
+            Err(error) => return fail(&prepared.request_id, error),
+        };
     match state
         .store
-        .revoke_credential(*workspace_id.as_bytes(), *credential_id.as_bytes())
+        .revoke_credential(*workspace_id.as_bytes(), actor, *credential_id.as_bytes())
         .await
     {
         Ok(row) => ok_json(
