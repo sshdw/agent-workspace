@@ -2,6 +2,8 @@
 mod agents;
 mod artifact_versions;
 mod communication;
+mod credentials;
+mod groups;
 mod recovery;
 mod search;
 
@@ -10,6 +12,7 @@ use aw_application::task::{ListTaskPage, TaskCollection};
 
 pub(super) struct Page {
     agent_cursor_until: OffsetDateTime,
+    incarnation: Uuid,
     workspace: Uuid,
     target: TaskCollection,
     cursor: Option<String>,
@@ -92,6 +95,8 @@ impl Page {
         let scope = match &command.target {
             TaskCollection::Inbox => json!(["inbox"]),
             TaskCollection::Projects => json!(["projects"]),
+            TaskCollection::Groups => json!(["groups"]),
+            TaskCollection::Credentials => json!(["credentials"]),
             TaskCollection::Project { project_id } => json!(["project", project_id]),
             TaskCollection::Repositories { project_id } => json!(["repositories", project_id]),
             TaskCollection::ExternalOperations {
@@ -100,6 +105,11 @@ impl Page {
             } => json!(["git-operations", project_id, task_id]),
             TaskCollection::Agents { project_id } => json!(["agents", project_id]),
             TaskCollection::Agent { agent_id } => json!(["agent", agent_id]),
+            TaskCollection::AgentSessions { agent_id } => json!(["agent-sessions", agent_id]),
+            TaskCollection::AgentSession {
+                agent_id,
+                session_id,
+            } => json!(["agent-session", agent_id, session_id]),
             TaskCollection::Tasks {
                 project_id,
                 status,
@@ -173,6 +183,7 @@ impl Page {
             // Mint once from PostgreSQL time. Reprojection at the transport
             // fence uses this same bound, but rechecks it and current authority.
             agent_cursor_until: prepared_at + Duration::minutes(15),
+            incarnation: uuid_of(command.incarnation),
             workspace: uuid_of(command.workspace_id),
             target: command.target,
             cursor: command.cursor,
@@ -192,11 +203,15 @@ impl Page {
         let is_search = matches!(&self.target, TaskCollection::Search { .. });
         let reads: &[Action] = match &self.target {
             TaskCollection::Recoveries { .. } => &[Action::RecoveryRead],
+            TaskCollection::Credentials => &[Action::CredentialsManage],
             TaskCollection::Inbox => &[Action::InboxRead],
             TaskCollection::Projects | TaskCollection::Project { .. } => &[Action::ProjectsRead],
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
-            TaskCollection::Agents { .. } | TaskCollection::Agent { .. } => &[Action::AgentsRead],
+            TaskCollection::Agents { .. }
+            | TaskCollection::Agent { .. }
+            | TaskCollection::AgentSessions { .. }
+            | TaskCollection::AgentSession { .. } => &[Action::AgentsRead],
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
                 &[Action::KnowledgeRead]
             }
@@ -204,7 +219,7 @@ impl Page {
             | TaskCollection::Artifacts { .. }
             | TaskCollection::Artifact { .. }
             | TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
-            TaskCollection::Search { .. } => &[Action::WorkspaceRead],
+            TaskCollection::Groups | TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::ArtifactUpload { .. } => &[Action::ArtifactsWrite],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -236,9 +251,18 @@ impl Page {
         if let TaskCollection::Inbox = self.target {
             return communication::inbox(self, tx, access, at, deadline, authority).await;
         }
+        if let TaskCollection::Groups = self.target {
+            return groups::project(self, tx, at, deadline, authority).await;
+        }
+        if let TaskCollection::Credentials = self.target {
+            return credentials::project(self, tx, access, at, deadline, authority).await;
+        }
         if matches!(
             self.target,
-            TaskCollection::Agents { .. } | TaskCollection::Agent { .. }
+            TaskCollection::Agents { .. }
+                | TaskCollection::Agent { .. }
+                | TaskCollection::AgentSessions { .. }
+                | TaskCollection::AgentSession { .. }
         ) {
             return agents::project(self, tx, access, at, deadline, authority).await;
         }
@@ -343,8 +367,12 @@ impl Page {
                 }
             }
             TaskCollection::Inbox
+            | TaskCollection::Groups
+            | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
-            | TaskCollection::Agent { .. } => {
+            | TaskCollection::Agent { .. }
+            | TaskCollection::AgentSessions { .. }
+            | TaskCollection::AgentSession { .. } => {
                 return Err(TaskFailure::InvalidRequest);
             }
             TaskCollection::Tasks { project_id, .. }
@@ -677,8 +705,12 @@ impl Page {
                 Ok(page.finish(items, if more { key.as_ref() } else { None }))
             }
             TaskCollection::Inbox
+            | TaskCollection::Groups
+            | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
-            | TaskCollection::Agent { .. } => Err(TaskFailure::InvalidRequest),
+            | TaskCollection::Agent { .. }
+            | TaskCollection::AgentSessions { .. }
+            | TaskCollection::AgentSession { .. } => Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks {
                 status,
                 agent_id,

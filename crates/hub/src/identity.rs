@@ -55,7 +55,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/credentials",
-            post(issue_credential),
+            get(crate::task::list_credentials).post(issue_credential),
         )
         .route(
             "/v1/workspaces/{workspace_id}/credentials/{credential_id}/rotate",
@@ -99,7 +99,11 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions",
-            post(open_session),
+            get(crate::task::list_agent_sessions).post(open_session),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}",
+            get(crate::task::get_agent_session),
         )
 }
 
@@ -1224,7 +1228,8 @@ async fn revoke_credential(
             json!({
                 "credential_id": fmt_id(row.credential_id),
                 "principal_id": fmt_id(row.principal_id),
-                "revision": "1",
+                // Revoking is the only change a credential row ever takes.
+                "revision": "2",
                 "expires_at": row.expires_at,
                 "authority": { "scopes": row.scopes },
                 "status": row.status,
@@ -1518,7 +1523,7 @@ async fn open_session(
                 "presence": "online",
                 "lifecycle": "active",
                 "capabilities": {
-                    "selected_version": "1.0",
+                    "selected_version": aw_application::task::SESSION_VERSION,
                     "capabilities": {},
                     "deployment_incarnation": state.identity.incarnation().map(|id| id.to_string()),
                 },

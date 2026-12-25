@@ -2,6 +2,8 @@
 //! child policy or verified process capability; never infer either from a name,
 //! credential scope or reported session manifest.
 use super::*;
+use crate::identity::ts;
+use aw_application::task::SESSION_VERSION;
 
 /// Resolve the existing project policy *for agents.read*, not tasks.read.
 /// A project filter is not a grant to enumerate another user's agents.
@@ -70,7 +72,9 @@ pub(super) async fn project(
     // A single read applies the same row predicate as the list.
     let (project, only) = match query.target {
         TaskCollection::Agents { project_id } => (project_id.map(uuid_of), None),
-        TaskCollection::Agent { agent_id } => (None, Some(uuid_of(agent_id))),
+        TaskCollection::Agent { agent_id }
+        | TaskCollection::AgentSessions { agent_id }
+        | TaskCollection::AgentSession { agent_id, .. } => (None, Some(uuid_of(agent_id))),
         _ => return Err(TaskFailure::InvalidRequest),
     };
     if let Some(project) = project {
@@ -89,6 +93,12 @@ pub(super) async fn project(
         .transpose()?;
     let mut until = cursor_until(query, after.as_ref(), at)?;
     *deadline = (*deadline).min(until);
+    // A session cursor seeks over session IDs, never over the owning agent.
+    let sessions_of = matches!(
+        query.target,
+        TaskCollection::AgentSessions { .. } | TaskCollection::AgentSession { .. }
+    );
+    let agent_after = after.as_ref().filter(|_| !sessions_of).map(|key| key.2);
     // Current direct ownership/self is the same safe relationship used by the
     // existing task assignee filter. Do not expand private owners or descend
     // through a lineage whose delegation closure cannot yet be established.
@@ -120,7 +130,7 @@ pub(super) async fn project(
            AND ($8::uuid IS NULL OR a.agent_id = $8)
          ORDER BY a.agent_id LIMIT $7",
     ).bind(query.workspace).bind(actor.principal_id).bind(actor.kind==PrincipalKind::Human)
-     .bind(project).bind(at).bind(after.map(|key| key.2)).bind(query.limit+1)
+     .bind(project).bind(at).bind(agent_after).bind(query.limit+1)
      .bind(only)
      .fetch_all(&mut **tx).await.map_err(unavailable)?;
     let more = rows.len() > query.limit as usize;
@@ -134,6 +144,14 @@ pub(super) async fn project(
             *deadline = (*deadline).min(expiry);
             until = until.min(expiry);
         }
+    }
+    if sessions_of {
+        // Sessions are readable exactly when getAgent would disclose the agent.
+        if rows.is_empty() {
+            return Err(TaskFailure::NotFound);
+        }
+        let agent = only.ok_or(TaskFailure::InvalidRequest)?;
+        return sessions(query, tx, &page, agent, after, until, at, deadline).await;
     }
     for row in rows.into_iter().take(query.limit as usize) {
         let id: Uuid = row.try_get("agent_id").map_err(unavailable)?;
@@ -149,6 +167,90 @@ pub(super) async fn project(
     }
     if only.is_some() {
         // Hidden and unknown agents are indistinguishable.
+        return items
+            .pop()
+            .map(|item| item.to_string())
+            .ok_or(TaskFailure::NotFound);
+    }
+    Ok(page.finish(items, if more { last.as_ref() } else { None }))
+}
+
+/// Project recorded sessions. The stored manifest is the client's raw request,
+/// not a negotiated result, and no heartbeat observes presence yet, so neither
+/// is turned into a claim. Lifecycle follows the session end and the validity of
+/// the credential that bounds it.
+#[allow(clippy::too_many_arguments)]
+async fn sessions(
+    query: &Page,
+    tx: &mut Transaction<'_, Postgres>,
+    page: &BoundPage<'_>,
+    agent: Uuid,
+    after: Option<Key>,
+    until: OffsetDateTime,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<String, TaskFailure> {
+    let only = match query.target {
+        TaskCollection::AgentSession { session_id, .. } => Some(uuid_of(session_id)),
+        _ => None,
+    };
+    let rows = sqlx::query(
+        "SELECT s.session_id, s.capability_revision::bigint AS revision, s.last_seen_at,
+                s.ended_at, t.revoked_at, t.expires_at
+         FROM aw.agent_sessions s JOIN aw.api_tokens t
+           ON (t.workspace_id,t.principal_id,t.api_token_id)
+              =(s.workspace_id,s.agent_id,s.api_token_id)
+         WHERE s.workspace_id=$1 AND s.agent_id=$2
+           AND ($3::uuid IS NULL OR s.session_id > $3)
+           AND ($4::uuid IS NULL OR s.session_id = $4)
+         ORDER BY s.session_id LIMIT $5",
+    )
+    .bind(query.workspace)
+    .bind(agent)
+    .bind(after.map(|key| key.2))
+    .bind(only)
+    .bind(query.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let more = rows.len() > query.limit as usize;
+    let mut items = Vec::new();
+    let mut last = None;
+    for row in rows.into_iter().take(query.limit as usize) {
+        let id: Uuid = row.try_get("session_id").map_err(unavailable)?;
+        let ended: Option<OffsetDateTime> = row.try_get("ended_at").map_err(unavailable)?;
+        let revoked: Option<OffsetDateTime> = row.try_get("revoked_at").map_err(unavailable)?;
+        let expires: OffsetDateTime = row.try_get("expires_at").map_err(unavailable)?;
+        let lifecycle = if ended.is_some() || revoked.is_some() {
+            "stopped"
+        } else if expires <= at {
+            "expired"
+        } else {
+            *deadline = (*deadline).min(expires);
+            "active"
+        };
+        // The contract requires an observation time; never substitute one.
+        let seen: Option<OffsetDateTime> = row.try_get("last_seen_at").map_err(unavailable)?;
+        let mut item = json!({
+            "session_id": id,
+            "agent_id": agent,
+            "revision": row.try_get::<i64,_>("revision").map_err(unavailable)?.to_string(),
+            "presence": "unknown",
+            "lifecycle": lifecycle,
+            "capabilities": {
+                "selected_version": SESSION_VERSION,
+                "capabilities": {},
+                "deployment_incarnation": query.incarnation,
+            },
+            "last_seen_at": ts(seen.ok_or(TaskFailure::Unavailable)?),
+        });
+        if let Some(ended) = ended {
+            item["ended_at"] = json!(ts(ended));
+        }
+        items.push(item);
+        last = Some(Key(0, until, id));
+    }
+    if only.is_some() {
         return items
             .pop()
             .map(|item| item.to_string())

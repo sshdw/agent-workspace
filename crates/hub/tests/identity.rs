@@ -1189,6 +1189,482 @@ async fn identity_auth_acl_and_revocation() {
         .execute(&admin)
         .await
         .unwrap();
+    // Sessions follow the single agent read: same rows, same not_found.
+    let session_holder = |agent: String| {
+        let request = hub
+            .post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({"principal_id":agent,"authority":{"scopes":["agents.session"]},"expires_at":expires}));
+        async move { json_ok(request.send().await.unwrap(), StatusCode::CREATED).await }
+    };
+    let holder = session_holder(agent_id.clone()).await;
+    let other_holder = session_holder(second_id.to_owned()).await;
+    let open = |agent: &str, holder: &Value| {
+        let request = hub
+            .post(&format!("{agents_url}/{agent}/sessions"))
+            .bearer_auth(holder["token"].as_str().unwrap())
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(
+                &json!({"negotiation":{"client_kind":"cli","client_version":"private-client",
+                "versions":["1.0"],"capabilities":["claimed.capability"]}}),
+            );
+        async move { json_ok(request.send().await.unwrap(), StatusCode::CREATED).await }
+    };
+    let opened = [
+        open(&agent_id, &holder).await,
+        open(&agent_id, &holder).await,
+    ];
+    let foreign = open(second_id, &other_holder).await;
+    let sessions_url = format!("{agent_url}/sessions");
+    let read = |url: String| {
+        let request = hub.get(&url).header("Cookie", &cookie);
+        async move { request.send().await.unwrap() }
+    };
+    let first = json_ok(
+        read(format!("{sessions_url}?limit=1")).await,
+        StatusCode::OK,
+    )
+    .await;
+    let next = first["next_cursor"].as_str().unwrap();
+    let last = json_ok(
+        read(format!("{sessions_url}?limit=1&page_cursor={next}")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(last["next_cursor"], Value::Null);
+    let mut seen = Vec::new();
+    for page in [&first, &last] {
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        let item = &page["items"][0];
+        let id = item["session_id"].as_str().unwrap();
+        let single = json_ok(read(format!("{sessions_url}/{id}")).await, StatusCode::OK).await;
+        assert_eq!(&single, item);
+        // Nothing observes presence, and the reported manifest is never echoed.
+        assert_eq!(
+            item,
+            &json!({"session_id":id,"agent_id":agent_id,"revision":"1","presence":"unknown",
+                "lifecycle":"active","capabilities":opened[0]["capabilities"],
+                "last_seen_at":item["last_seen_at"]})
+        );
+        seen.push(id.to_owned());
+    }
+    for session in &opened {
+        assert!(seen.iter().any(|id| session["session_id"] == id.as_str()));
+    }
+    let own = json_ok(
+        hub.get(&sessions_url)
+            .bearer_auth(selfread)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(own["items"].as_array().unwrap().len(), 2);
+    let foreign_id = foreign["session_id"].as_str().unwrap();
+    for url in [
+        format!("{sessions_url}/{foreign_id}"),
+        format!("{sessions_url}/{}", Uuid::new_v4()),
+        format!("{agents_url}/{}/sessions", Uuid::new_v4()),
+        format!(
+            "{agents_url}/{}/sessions",
+            child["agent_id"].as_str().unwrap()
+        ),
+    ] {
+        json_error(read(url).await, StatusCode::NOT_FOUND, "not_found").await;
+    }
+    for url in [
+        format!("{second_url}/sessions"),
+        format!("{second_url}/sessions/{foreign_id}"),
+    ] {
+        let denied = hub.get(&url).bearer_auth(selfread).send().await.unwrap();
+        json_error(denied, StatusCode::NOT_FOUND, "not_found").await;
+        let denied = hub.get(&url).header("Cookie", &member_cookie);
+        json_error(
+            denied.send().await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    for url in [sessions_url.clone(), format!("{sessions_url}/{}", seen[0])] {
+        let denied = hub.get(&url).bearer_auth(&rotating_token);
+        json_error(
+            denied.send().await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+    }
+    // A revoked credential stops the sessions it opened.
+    let holder_id = holder["credential"]["credential_id"].as_str().unwrap();
+    let revoked_holder = hub
+        .post(&format!(
+            "/v1/workspaces/{workspace_a}/credentials/{holder_id}/revoke"
+        ))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .json(&json!({ "expected_revision": "1", "reason": "sessions" }))
+        .send()
+        .await
+        .unwrap();
+    json_ok(revoked_holder, StatusCode::OK).await;
+    let stopped = json_ok(
+        read(format!("{sessions_url}/{}", seen[0])).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(stopped["lifecycle"], "stopped");
+    // So does the credential deadline, without waiting for any maintenance job.
+    sqlx::query(
+        "UPDATE aw.api_tokens SET expires_at = created_at + interval '1 microsecond'
+         WHERE api_token_id = $1::uuid",
+    )
+    .bind(
+        other_holder["credential"]["credential_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    let foreign_url = format!("{second_url}/sessions/{foreign_id}");
+    let expired = json_ok(read(foreign_url.clone()).await, StatusCode::OK).await;
+    assert_eq!(expired["lifecycle"], "expired");
+    assert!(expired.get("ended_at").is_none());
+    // A recorded end is reported, its internal reason is not.
+    sqlx::query(
+        "UPDATE aw.agent_sessions SET ended_at = created_at, end_reason = 'private-reason'
+         WHERE session_id = $1::uuid",
+    )
+    .bind(foreign_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let ended = json_ok(read(foreign_url).await, StatusCode::OK).await;
+    assert_eq!(ended["lifecycle"], "stopped");
+    assert!(ended["ended_at"].is_string());
+    assert!(!ended.to_string().contains("private-reason"));
+    // Groups have no write route yet, so the rows are inserted directly.
+    let groups_url = format!("/v1/workspaces/{workspace_a}/groups");
+    let other_groups_url = format!("/v1/workspaces/{workspace_b}/groups");
+    let mut group_ids = [Uuid::new_v4(), Uuid::new_v4()];
+    group_ids.sort();
+    let archived_group = Uuid::new_v4();
+    let other_group = Uuid::new_v4();
+    for (workspace, group, name, archived) in [
+        (&workspace_a, group_ids[0], "first", false),
+        (&workspace_a, group_ids[1], "second", false),
+        (&workspace_a, archived_group, "archived", true),
+        (&workspace_b, other_group, "elsewhere", false),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.workspace_groups (workspace_id, group_id, name, archived_at)
+             VALUES ($1::uuid, $2, $3, CASE WHEN $4 THEN clock_timestamp() END)",
+        )
+        .bind(workspace.as_str())
+        .bind(group)
+        .bind(name)
+        .bind(archived)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    // Membership exists but is not projected.
+    sqlx::query(
+        "INSERT INTO aw.workspace_group_members (workspace_id, group_id, principal_id, added_at)
+         VALUES ($1::uuid, $2, $3::uuid, clock_timestamp())",
+    )
+    .bind(workspace_a.as_str())
+    .bind(group_ids[0])
+    .bind(agent_id.as_str())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let first = json_ok(read(format!("{groups_url}?limit=1")).await, StatusCode::OK).await;
+    assert_eq!(
+        first["items"],
+        json!([{"group_id":group_ids[0],"name":"first","revision":"1"}])
+    );
+    let next = first["next_cursor"].as_str().unwrap();
+    let last = json_ok(
+        read(format!("{groups_url}?limit=1&page_cursor={next}")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        last,
+        json!({"items":[{"group_id":group_ids[1],"name":"second","revision":"1"}],
+            "next_cursor":null})
+    );
+    // A bearer with workspace.read and an ordinary member see the same rows.
+    for request in [
+        hub.get(&groups_url).bearer_auth(&rotating_token),
+        hub.get(&groups_url).header("Cookie", &member_cookie),
+    ] {
+        let listed = json_ok(request.send().await.unwrap(), StatusCode::OK).await;
+        assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    }
+    let denied = hub.get(&groups_url).bearer_auth(selfread);
+    json_error(
+        denied.send().await.unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    for request in [
+        hub.get(&other_groups_url).bearer_auth(&rotating_token),
+        hub.get(&other_groups_url).header("Cookie", &member_cookie),
+    ] {
+        json_error(
+            request.send().await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    for query in [
+        "limit=0",
+        "limit=201",
+        "limit=",
+        "limit=1&limit=1",
+        "project_id=00000000-0000-4000-8000-000000000000",
+    ] {
+        json_error(
+            read(format!("{groups_url}?{query}")).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    json_error(
+        read(format!("{groups_url}?page_cursor=not-a-real-cursor")).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    // Credential metadata: the caller's own and directly owned agents' only.
+    let credentials_url = format!("/v1/workspaces/{workspace_a}/credentials");
+    let member_agent = hub
+        .post(&agents_url)
+        .header("Origin", ORIGIN)
+        .header("Cookie", &member_cookie)
+        .header("X-AW-CSRF", &member_csrf)
+        .json(&json!({"display_name":"Member agent"}))
+        .send()
+        .await
+        .unwrap();
+    let member_agent = json_ok(member_agent, StatusCode::CREATED).await["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let issue = |principal: &str, session: &str, proof: &str, scope: &str| {
+        let request = hub
+            .post(&credentials_url)
+            .header("Origin", ORIGIN)
+            .header("Cookie", session)
+            .header("X-AW-CSRF", proof)
+            .json(
+                &json!({"principal_id":principal,"authority":{"scopes":[scope]},
+                "expires_at":expires}),
+            );
+        async move { json_ok(request.send().await.unwrap(), StatusCode::CREATED).await }
+    };
+    let member_agent_issued = issue(
+        &member_agent,
+        &member_cookie,
+        &member_csrf,
+        "agents.session",
+    )
+    .await;
+    let managing = [
+        issue(&owner_principal, &cookie, &csrf, "credentials.manage").await,
+        issue(&agent_id, &cookie, &csrf, "credentials.manage").await,
+    ];
+    let list = |url: String, session: &str| {
+        let request = hub.get(&url).header("Cookie", session);
+        async move { request.send().await.unwrap() }
+    };
+    let listed = list(credentials_url.clone(), &member_cookie).await;
+    assert_eq!(listed.headers()["cache-control"], "no-store");
+    let member_list = json_ok(listed, StatusCode::OK).await;
+    let member_items = member_list["items"].as_array().unwrap();
+    assert_eq!(member_items.len(), 2);
+    assert_eq!(member_list["next_cursor"], Value::Null);
+    assert!(member_items.contains(&member_agent_issued["credential"]));
+    assert!(
+        member_items
+            .iter()
+            .any(|item| item["principal_id"] == member_principal.as_str()
+                && item["authority"] == json!({"scopes":["workspace.read"]})
+                && item["revision"] == "1"
+                && item["status"] == "active")
+    );
+    // Workspace ownership widens nothing: exactly self and directly owned agents.
+    let owner_list = json_ok(
+        list(format!("{credentials_url}?limit=200"), &cookie).await,
+        StatusCode::OK,
+    )
+    .await;
+    let owner_items = owner_list["items"].as_array().unwrap();
+    let mut owned: Vec<String> = sqlx::query_scalar(
+        "SELECT api_token_id::text FROM aw.api_tokens
+         WHERE workspace_id = $1::uuid AND principal_id = ANY($2::text[]::uuid[])",
+    )
+    .bind(workspace_a.as_str())
+    .bind(vec![
+        owner_principal.clone(),
+        agent_id.clone(),
+        second_id.to_owned(),
+    ])
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    owned.sort();
+    let shown: Vec<&str> = owner_items
+        .iter()
+        .map(|item| item["credential_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(shown, owned);
+    for item in member_items {
+        assert!(
+            !owner_list
+                .to_string()
+                .contains(item["credential_id"].as_str().unwrap())
+        );
+    }
+    let status_of = |credential: &Value| {
+        let id = &credential["credential"]["credential_id"];
+        let item = owner_items
+            .iter()
+            .find(|item| &item["credential_id"] == id)
+            .unwrap();
+        (item["status"].clone(), item["revision"].clone())
+    };
+    assert_eq!(status_of(&holder), (json!("revoked"), json!("2")));
+    assert_eq!(status_of(&other_holder), (json!("expired"), json!("1")));
+    // Neither a token, a stored digest nor any further field is projected.
+    let digests: Vec<String> =
+        sqlx::query_scalar("SELECT encode(secret_hash, 'hex') FROM aw.api_tokens")
+            .fetch_all(&admin)
+            .await
+            .unwrap();
+    let both = format!("{member_list}{owner_list}");
+    for secret in digests.iter().map(String::as_str).chain(
+        [&member_agent_issued, &managing[0], &managing[1], &holder]
+            .map(|issued| issued["token"].as_str().unwrap()),
+    ) {
+        assert!(!both.contains(secret));
+    }
+    for item in member_items.iter().chain(owner_items) {
+        let mut keys: Vec<&String> = item.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "authority",
+                "credential_id",
+                "expires_at",
+                "principal_id",
+                "revision",
+                "status"
+            ]
+        );
+    }
+    let first = json_ok(
+        list(format!("{credentials_url}?limit=1"), &member_cookie).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(first["items"], json!([member_items[0]]));
+    let next = first["next_cursor"].as_str().unwrap();
+    let next_url = format!("{credentials_url}?limit=1&page_cursor={next}");
+    let last = json_ok(list(next_url.clone(), &member_cookie).await, StatusCode::OK).await;
+    assert_eq!(last, json!({"items":[member_items[1]],"next_cursor":null}));
+    json_error(
+        list(next_url.clone(), &cookie).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    // No bearer is admitted, whatever its ceiling.
+    for token in [&managing[0], &managing[1], &member_agent_issued]
+        .map(|issued| issued["token"].as_str().unwrap())
+        .into_iter()
+        .chain([bearer_a.as_str()])
+    {
+        let denied = hub.get(&credentials_url).bearer_auth(token);
+        json_error(
+            denied.send().await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+    }
+    let other_url = format!("/v1/workspaces/{workspace_b}/credentials");
+    for request in [
+        hub.get(&other_url)
+            .bearer_auth(managing[0]["token"].as_str().unwrap()),
+        hub.get(&other_url).header("Cookie", &member_cookie),
+    ] {
+        json_error(
+            request.send().await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    json_error(
+        hub.get(&credentials_url).send().await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    )
+    .await;
+    // A viewer has no credentials.manage.
+    let set_role = |role: &'static str| {
+        sqlx::query("UPDATE aw.memberships SET role = $2 WHERE principal_id = $1::uuid")
+            .bind(member_principal.as_str())
+            .bind(role)
+            .execute(&admin)
+    };
+    set_role("viewer").await.unwrap();
+    json_error(
+        list(credentials_url.clone(), &member_cookie).await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    set_role("member").await.unwrap();
+    // Revocation is reported identically by both routes and retires the cursor.
+    let target = member_agent_issued["credential"]["credential_id"]
+        .as_str()
+        .unwrap();
+    let revoked = hub
+        .post(&format!("{credentials_url}/{target}/revoke"))
+        .header("Origin", ORIGIN)
+        .header("Cookie", &member_cookie)
+        .header("X-AW-CSRF", &member_csrf)
+        .json(&json!({ "expected_revision": "1", "reason": "listing" }))
+        .send()
+        .await
+        .unwrap();
+    let revoked = json_ok(revoked, StatusCode::OK).await;
+    assert_eq!(revoked["revision"], "2");
+    let after = json_ok(
+        list(credentials_url.clone(), &member_cookie).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(after["items"].as_array().unwrap().contains(&revoked));
+    json_error(
+        list(next_url, &member_cookie).await,
+        StatusCode::CONFLICT,
+        "scope_changed",
+    )
+    .await;
     let rotating_id = rotating["credential"]["credential_id"]
         .as_str()
         .unwrap()
