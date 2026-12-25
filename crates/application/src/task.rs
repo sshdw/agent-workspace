@@ -234,6 +234,9 @@ pub enum TaskCollection {
     Agents {
         project_id: Option<[u8; 16]>,
     },
+    Agent {
+        agent_id: [u8; 16],
+    },
     Tasks {
         project_id: Option<[u8; 16]>,
         status: Option<String>,

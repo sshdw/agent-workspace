@@ -63,11 +63,16 @@ pub(super) async fn project(
     query: &Page,
     tx: &mut Transaction<'_, Postgres>,
     actor: &Access,
-    project: Option<Uuid>,
     at: OffsetDateTime,
     deadline: &mut OffsetDateTime,
     authority: Hmac<Sha256>,
 ) -> Result<String, TaskFailure> {
+    // A single read applies the same row predicate as the list.
+    let (project, only) = match query.target {
+        TaskCollection::Agents { project_id } => (project_id.map(uuid_of), None),
+        TaskCollection::Agent { agent_id } => (None, Some(uuid_of(agent_id))),
+        _ => return Err(TaskFailure::InvalidRequest),
+    };
     if let Some(project) = project {
         filter_project(tx, query.workspace, actor, project, at, deadline).await?;
     }
@@ -112,9 +117,11 @@ pub(super) async fn project(
            AND ((p.owner_principal_id=$2 AND $3) OR (a.agent_id=$2 AND NOT $3))
            AND ($4::uuid IS NULL OR g.linked)
            AND ($6::uuid IS NULL OR a.agent_id > $6)
+           AND ($8::uuid IS NULL OR a.agent_id = $8)
          ORDER BY a.agent_id LIMIT $7",
     ).bind(query.workspace).bind(actor.principal_id).bind(actor.kind==PrincipalKind::Human)
      .bind(project).bind(at).bind(after.map(|key| key.2)).bind(query.limit+1)
+     .bind(only)
      .fetch_all(&mut **tx).await.map_err(unavailable)?;
     let more = rows.len() > query.limit as usize;
     let mut items = Vec::new();
@@ -139,6 +146,13 @@ pub(super) async fn project(
             "authority":{"scopes":[]}, "capabilities":[]
         }));
         last = Some(Key(0, until, id));
+    }
+    if only.is_some() {
+        // Hidden and unknown agents are indistinguishable.
+        return items
+            .pop()
+            .map(|item| item.to_string())
+            .ok_or(TaskFailure::NotFound);
     }
     Ok(page.finish(items, if more { last.as_ref() } else { None }))
 }

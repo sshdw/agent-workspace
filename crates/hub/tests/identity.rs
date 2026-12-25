@@ -1080,6 +1080,115 @@ async fn identity_auth_acl_and_revocation() {
         "permission_denied",
     )
     .await;
+    // The single read uses the list's row rule and projection.
+    let agent_url = format!("{agents_url}/{agent_id}");
+    let second_id = second["agent_id"].as_str().unwrap();
+    let second_url = format!("{agents_url}/{second_id}");
+    let listed = json_ok(
+        hub.get(&agents_url)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    for item in listed["items"].as_array().unwrap() {
+        let url = format!("{agents_url}/{}", item["agent_id"].as_str().unwrap());
+        let single = hub
+            .get(&url)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(&json_ok(single, StatusCode::OK).await, item);
+    }
+    let selfread = json_ok(
+        hub.post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({"principal_id":agent_id,"authority":{"scopes":["agents.read"]},"expires_at":expires}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let selfread = selfread["token"].as_str().unwrap();
+    let own = json_ok(
+        hub.get(&agent_url)
+            .bearer_auth(selfread)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(own["agent_id"], agent_id);
+    for url in [
+        second_url.clone(),
+        format!("/v1/workspaces/{workspace_b}/agents/{agent_id}"),
+    ] {
+        let denied = hub.get(&url).bearer_auth(selfread).send().await.unwrap();
+        json_error(denied, StatusCode::NOT_FOUND, "not_found").await;
+    }
+    for (url, session) in [
+        (agent_url.clone(), &member_cookie),
+        (
+            format!("{agents_url}/{}", child["agent_id"].as_str().unwrap()),
+            &cookie,
+        ),
+        (format!("{agents_url}/{}", Uuid::new_v4()), &cookie),
+    ] {
+        let denied = hub
+            .get(&url)
+            .header("Cookie", session)
+            .send()
+            .await
+            .unwrap();
+        json_error(denied, StatusCode::NOT_FOUND, "not_found").await;
+    }
+    json_error(
+        hub.get(&agent_url)
+            .bearer_auth(&rotating_token)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    json_error(
+        hub.get(&agent_url).send().await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    )
+    .await;
+    for inactive in [
+        "UPDATE aw.agents SET lifecycle = 'stopped' WHERE agent_id = $1::uuid",
+        "UPDATE aw.agents SET lifecycle = 'active',
+             lifetime_ends_at = created_at + interval '1 microsecond'
+         WHERE agent_id = $1::uuid",
+    ] {
+        sqlx::query(inactive)
+            .bind(second_id)
+            .execute(&admin)
+            .await
+            .unwrap();
+        let denied = hub
+            .get(&second_url)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        json_error(denied, StatusCode::NOT_FOUND, "not_found").await;
+    }
+    sqlx::query("UPDATE aw.agents SET lifetime_ends_at = NULL WHERE agent_id = $1::uuid")
+        .bind(second_id)
+        .execute(&admin)
+        .await
+        .unwrap();
     let rotating_id = rotating["credential"]["credential_id"]
         .as_str()
         .unwrap()

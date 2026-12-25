@@ -99,6 +99,7 @@ impl Page {
                 task_id,
             } => json!(["git-operations", project_id, task_id]),
             TaskCollection::Agents { project_id } => json!(["agents", project_id]),
+            TaskCollection::Agent { agent_id } => json!(["agent", agent_id]),
             TaskCollection::Tasks {
                 project_id,
                 status,
@@ -195,7 +196,7 @@ impl Page {
             TaskCollection::Projects | TaskCollection::Project { .. } => &[Action::ProjectsRead],
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
-            TaskCollection::Agents { .. } => &[Action::AgentsRead],
+            TaskCollection::Agents { .. } | TaskCollection::Agent { .. } => &[Action::AgentsRead],
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
                 &[Action::KnowledgeRead]
             }
@@ -235,17 +236,11 @@ impl Page {
         if let TaskCollection::Inbox = self.target {
             return communication::inbox(self, tx, access, at, deadline, authority).await;
         }
-        if let TaskCollection::Agents { project_id } = self.target {
-            return agents::project(
-                self,
-                tx,
-                access,
-                project_id.map(uuid_of),
-                at,
-                deadline,
-                authority,
-            )
-            .await;
+        if matches!(
+            self.target,
+            TaskCollection::Agents { .. } | TaskCollection::Agent { .. }
+        ) {
+            return agents::project(self, tx, access, at, deadline, authority).await;
         }
         let artifact_task_project = if let TaskCollection::Artifacts {
             task_id: Some(task_id),
@@ -347,7 +342,9 @@ impl Page {
                     project
                 }
             }
-            TaskCollection::Inbox | TaskCollection::Agents { .. } => {
+            TaskCollection::Inbox
+            | TaskCollection::Agents { .. }
+            | TaskCollection::Agent { .. } => {
                 return Err(TaskFailure::InvalidRequest);
             }
             TaskCollection::Tasks { project_id, .. }
@@ -679,9 +676,9 @@ impl Page {
                     .collect();
                 Ok(page.finish(items, if more { key.as_ref() } else { None }))
             }
-            TaskCollection::Inbox | TaskCollection::Agents { .. } => {
-                Err(TaskFailure::InvalidRequest)
-            }
+            TaskCollection::Inbox
+            | TaskCollection::Agents { .. }
+            | TaskCollection::Agent { .. } => Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks {
                 status,
                 agent_id,

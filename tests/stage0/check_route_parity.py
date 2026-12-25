@@ -177,7 +177,6 @@ KNOWN_MISSING = {
     ("deregisterAgent", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/deregister"): 'TASK-02-IDENTITY',
     ("exportAudit", "GET", "/v1/workspaces/{workspace_id}/audit/export"): 'P1.5',
     ("failTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/fail"): 'TASK-04-COORDINATION',
-    ("getAgent", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}"): 'TASK-02-IDENTITY',
     ("getAgentControl", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}"): 'TASK-05-RELIABILITY',
     ("getAgentSession", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}"): 'TASK-02-IDENTITY',
     ("getMessage", "GET", "/v1/workspaces/{workspace_id}/messages/{message_id}"): 'TASK-05-RELIABILITY',
