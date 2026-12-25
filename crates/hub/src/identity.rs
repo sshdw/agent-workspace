@@ -1060,10 +1060,15 @@ async fn create_invitation(
     };
     let issued_by =
         match human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await {
+            // `members.manage` lets a token list and revoke invitations. Issuing one
+            // could end in a web session, so the contract requires a web session.
+            Ok(_) if matches!(caller, Caller::Bearer { .. }) => {
+                return fail(&prepared.request_id, IdentityError::PermissionDenied);
+            }
             Ok((_, role, principal_id)) => {
                 let target = Role::parse(&body.role).ok_or(IdentityError::InvalidRequest);
                 match target {
-                    Ok(target) if role.can_assign(target) => principal_id,
+                    Ok(target) if role.may_invite(target) => principal_id,
                     Ok(_) => return fail(&prepared.request_id, IdentityError::PermissionDenied),
                     Err(error) => return fail(&prepared.request_id, error),
                 }

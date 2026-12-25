@@ -535,8 +535,18 @@ impl IdentityStore for IdentityAdapter {
             .to_owned();
         let record = hash_password(password).await?;
         let mut tx = self.pool.begin().await.map_err(err_sql)?;
+        // The clock comes before any row lock, as in every management command, so the
+        // invitation and its issuer are read after a concurrent revocation commits.
+        let workspace_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT workspace_id FROM aw.invitations WHERE secret_hash = $1")
+                .bind(digest.as_storage_bytes().as_slice())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(err_sql)?;
+        let workspace_id = workspace_id.ok_or(IdentityError::InvalidCredential)?;
+        lock_clock(&mut tx, workspace_id).await?;
         let invite: Option<(Uuid, Uuid, String, OffsetDateTime, Option<String>)> = sqlx::query_as(
-            "SELECT invitation_id, workspace_id, role, expires_at, recipient_login_key
+            "SELECT invitation_id, issued_by_principal_id, role, expires_at, recipient_login_key
              FROM aw.invitations
              WHERE secret_hash = $1 AND revoked_at IS NULL AND accepted_at IS NULL
              FOR UPDATE",
@@ -545,7 +555,7 @@ impl IdentityStore for IdentityAdapter {
         .fetch_optional(&mut *tx)
         .await
         .map_err(err_sql)?;
-        let Some((invitation_id, workspace_id, role, expires, intended)) = invite else {
+        let Some((invitation_id, issuer, role, expires, intended)) = invite else {
             return Err(IdentityError::InvalidCredential);
         };
         let at = now(&mut tx).await?;
@@ -557,7 +567,26 @@ impl IdentityStore for IdentityAdapter {
         {
             return Err(IdentityError::InvalidCredential);
         }
-        lock_clock(&mut tx, workspace_id).await?;
+        // An invitation carries its issuer's current authority, not the authority
+        // held when it was issued.
+        let issuer_role: Option<String> = sqlx::query_scalar(
+            "SELECT m.role FROM aw.memberships m
+             JOIN aw.human_users u ON u.user_id = m.user_id
+             WHERE m.workspace_id = $1 AND m.principal_id = $2
+               AND m.removed_at IS NULL AND u.disabled_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(issuer)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err_sql)?;
+        let issuer_role = issuer_role.as_deref().and_then(Role::parse);
+        if !issuer_role
+            .zip(Role::parse(&role))
+            .is_some_and(|(issuer, invited)| issuer.may_invite(invited))
+        {
+            return Err(IdentityError::InvalidCredential);
+        }
         let user_id = new_id()?;
         sqlx::query(
             "INSERT INTO aw.human_users (user_id, login_key, display_name, password_verifier, created_at)

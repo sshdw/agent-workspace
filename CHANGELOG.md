@@ -2,6 +2,7 @@
 
 ## Unreleased · Development only
 
+- Security fix: `inviteMember` now requires a human web session, as the contract declares, and refuses every bearer token with `403 permission_denied`. `acceptInvitation` now requires the issuer to still be an active member who may issue that invitation. Pending invitations from a removed, demoted or disabled issuer fail with the same `401 invalid_credential` as an expired or revoked invitation.
 - Behavior change: the Hub now returns `400 invalid_request` for authority it would previously have dropped silently. Credential issue, project grants, `registerAgent` and `registerChildAgent` refuse `project_ids`, `task_ids`, `resource_prefixes`, undeclared fields and scopes outside the contract constraints; credential rotation refuses undeclared fields. Both registration operations also refuse `lifetime_expires_at` and non-empty `authority.scopes`, because the Hub does not store them yet. Send `scopes: []` when registering an agent and bound its access through credentials and project grants.
 - Task event polling also recovers with a fresh snapshot and bounded backoff after `400 cursor_invalid` or `410 snapshot_expired` on poll and snapshot reads.
 - Task event polling refreshes the authorized snapshot and resumes from its cursor after `410 cursor_expired` or `409 scope_changed`. Recovery clears stale event sync state and paces retries after failures.
