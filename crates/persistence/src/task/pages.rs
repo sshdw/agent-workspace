@@ -2,6 +2,7 @@
 mod agents;
 mod artifact_versions;
 mod communication;
+mod groups;
 mod recovery;
 mod search;
 
@@ -93,6 +94,7 @@ impl Page {
         let scope = match &command.target {
             TaskCollection::Inbox => json!(["inbox"]),
             TaskCollection::Projects => json!(["projects"]),
+            TaskCollection::Groups => json!(["groups"]),
             TaskCollection::Project { project_id } => json!(["project", project_id]),
             TaskCollection::Repositories { project_id } => json!(["repositories", project_id]),
             TaskCollection::ExternalOperations {
@@ -214,7 +216,7 @@ impl Page {
             | TaskCollection::Artifacts { .. }
             | TaskCollection::Artifact { .. }
             | TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
-            TaskCollection::Search { .. } => &[Action::WorkspaceRead],
+            TaskCollection::Groups | TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::ArtifactUpload { .. } => &[Action::ArtifactsWrite],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -245,6 +247,9 @@ impl Page {
         }
         if let TaskCollection::Inbox = self.target {
             return communication::inbox(self, tx, access, at, deadline, authority).await;
+        }
+        if let TaskCollection::Groups = self.target {
+            return groups::project(self, tx, at, deadline, authority).await;
         }
         if matches!(
             self.target,
@@ -356,6 +361,7 @@ impl Page {
                 }
             }
             TaskCollection::Inbox
+            | TaskCollection::Groups
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
             | TaskCollection::AgentSessions { .. }
@@ -692,6 +698,7 @@ impl Page {
                 Ok(page.finish(items, if more { key.as_ref() } else { None }))
             }
             TaskCollection::Inbox
+            | TaskCollection::Groups
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
             | TaskCollection::AgentSessions { .. }

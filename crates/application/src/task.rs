@@ -266,6 +266,7 @@ pub enum TaskCollection {
     Folders {
         project_id: Option<[u8; 16]>,
     },
+    Groups,
     Artifacts {
         project_id: Option<[u8; 16]>,
         task_id: Option<[u8; 16]>,

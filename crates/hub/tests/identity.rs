@@ -1348,6 +1348,104 @@ async fn identity_auth_acl_and_revocation() {
     assert_eq!(ended["lifecycle"], "stopped");
     assert!(ended["ended_at"].is_string());
     assert!(!ended.to_string().contains("private-reason"));
+    // Groups have no write route yet, so the rows are inserted directly.
+    let groups_url = format!("/v1/workspaces/{workspace_a}/groups");
+    let other_groups_url = format!("/v1/workspaces/{workspace_b}/groups");
+    let mut group_ids = [Uuid::new_v4(), Uuid::new_v4()];
+    group_ids.sort();
+    let archived_group = Uuid::new_v4();
+    let other_group = Uuid::new_v4();
+    for (workspace, group, name, archived) in [
+        (&workspace_a, group_ids[0], "first", false),
+        (&workspace_a, group_ids[1], "second", false),
+        (&workspace_a, archived_group, "archived", true),
+        (&workspace_b, other_group, "elsewhere", false),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.workspace_groups (workspace_id, group_id, name, archived_at)
+             VALUES ($1::uuid, $2, $3, CASE WHEN $4 THEN clock_timestamp() END)",
+        )
+        .bind(workspace.as_str())
+        .bind(group)
+        .bind(name)
+        .bind(archived)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    // Membership exists but is not projected.
+    sqlx::query(
+        "INSERT INTO aw.workspace_group_members (workspace_id, group_id, principal_id, added_at)
+         VALUES ($1::uuid, $2, $3::uuid, clock_timestamp())",
+    )
+    .bind(workspace_a.as_str())
+    .bind(group_ids[0])
+    .bind(agent_id.as_str())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let first = json_ok(read(format!("{groups_url}?limit=1")).await, StatusCode::OK).await;
+    assert_eq!(
+        first["items"],
+        json!([{"group_id":group_ids[0],"name":"first","revision":"1"}])
+    );
+    let next = first["next_cursor"].as_str().unwrap();
+    let last = json_ok(
+        read(format!("{groups_url}?limit=1&page_cursor={next}")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        last,
+        json!({"items":[{"group_id":group_ids[1],"name":"second","revision":"1"}],
+            "next_cursor":null})
+    );
+    // A bearer with workspace.read and an ordinary member see the same rows.
+    for request in [
+        hub.get(&groups_url).bearer_auth(&rotating_token),
+        hub.get(&groups_url).header("Cookie", &member_cookie),
+    ] {
+        let listed = json_ok(request.send().await.unwrap(), StatusCode::OK).await;
+        assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    }
+    let denied = hub.get(&groups_url).bearer_auth(selfread);
+    json_error(
+        denied.send().await.unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    for request in [
+        hub.get(&other_groups_url).bearer_auth(&rotating_token),
+        hub.get(&other_groups_url).header("Cookie", &member_cookie),
+    ] {
+        json_error(
+            request.send().await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    for query in [
+        "limit=0",
+        "limit=201",
+        "limit=",
+        "limit=1&limit=1",
+        "project_id=00000000-0000-4000-8000-000000000000",
+    ] {
+        json_error(
+            read(format!("{groups_url}?{query}")).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    json_error(
+        read(format!("{groups_url}?page_cursor=not-a-real-cursor")).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
     let rotating_id = rotating["credential"]["credential_id"]
         .as_str()
         .unwrap()
