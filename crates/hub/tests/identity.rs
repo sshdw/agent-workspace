@@ -801,7 +801,7 @@ async fn identity_auth_acl_and_revocation() {
         .header("X-AW-CSRF", &csrf)
         .json(&json!({
             "display_name": "Root agent",
-            "authority": { "scopes": ["agents.session"] }
+            "authority": { "scopes": [] }
         }))
         .send()
         .await
@@ -821,12 +821,13 @@ async fn identity_auth_acl_and_revocation() {
     ).await;
     let agent_auth = format!("Bearer {}", reader["token"].as_str().unwrap());
 
-    // Authority the Hub cannot enforce, unknown fields and scopes outside the
-    // contract are refused before anything is written.
+    // Authority the Hub cannot enforce or store, unknown fields and scopes outside
+    // the contract are refused after authentication and before anything is written.
     let authority_rows = || {
-        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
             "SELECT (SELECT count(*) FROM aw.api_tokens),
                     (SELECT count(*) FROM aw.api_tokens WHERE revoked_at IS NOT NULL),
+                    (SELECT count(*) FROM aw.principals),
                     (SELECT count(*) FROM aw.agents),
                     (SELECT count(*) FROM aw.project_grants)",
         )
@@ -878,14 +879,16 @@ async fn identity_auth_acl_and_revocation() {
         &credentials,
         json!({"principal_id":agent_id,"authority":scoped,"expires_at":expires,"task_ids":[id]}),
     ));
-    attempts.push((
-        &agents,
-        json!({"display_name":"Narrow","lifetime_expires_at":expires}),
-    ));
-    attempts.push((
-        &children,
-        json!({"display_name":"Narrow","lifetime_expires_at":expires}),
-    ));
+    // Registration stores no authority, so scopes valid elsewhere are refused too.
+    for path in [&agents, &children] {
+        for body in [
+            json!({"display_name":"Narrow","authority":scoped}),
+            json!({"display_name":"Narrow","authority":{"scopes":["agents.session","tasks.read"]}}),
+            json!({"display_name":"Narrow","lifetime_expires_at":expires}),
+        ] {
+            attempts.push((path, body));
+        }
+    }
     attempts.push((
         &grant_url,
         json!({"principal_id":owner_principal,"authority":scoped,"expires_at":expires}),
@@ -896,6 +899,13 @@ async fn identity_auth_acl_and_revocation() {
     ));
     let mut accepted = Vec::new();
     for (path, body) in attempts {
+        let anonymous = hub.post(path).header("Origin", ORIGIN).json(&body);
+        json_error(
+            anonymous.send().await.unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
         let response = hub
             .post(path)
             .header("Origin", ORIGIN)

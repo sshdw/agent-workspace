@@ -29,7 +29,6 @@ pub trait RegistryStore: Clone + Send + Sync + 'static {
         workspace_id: [u8; 16],
         owner_principal: [u8; 16],
         display_name: String,
-        scopes: Vec<String>,
         parent_agent_id: Option<[u8; 16]>,
     ) -> impl Future<Output = Result<AgentRow, IdentityError>> + Send;
 

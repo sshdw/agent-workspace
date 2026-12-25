@@ -1491,7 +1491,6 @@ impl RegistryStore for IdentityAdapter {
         workspace_id: [u8; 16],
         owner_principal: [u8; 16],
         display_name: String,
-        scopes: Vec<String>,
         parent_agent_id: Option<[u8; 16]>,
     ) -> Result<AgentRow, IdentityError> {
         let display = aw_domain::identity::display_name(&display_name)
@@ -1571,7 +1570,6 @@ impl RegistryStore for IdentityAdapter {
         .await
         .map_err(err_sql)?;
         tx.commit().await.map_err(err_sql)?;
-        let _ = scopes;
         Ok(AgentRow {
             agent_id: bytes(agent_id),
             display_name: display,

@@ -513,7 +513,9 @@ struct AuthorityBody {
     unsupported: Unknown,
 }
 
-/// The scopes of a request that asks for nothing the Hub would have to drop.
+/// The scopes a body asks for, or a refusal when it also carries undeclared
+/// fields, restrictions the Hub cannot enforce or scopes outside the contract.
+/// The caller must store the scopes or refuse them, never drop them.
 fn requested_scopes(
     authority: AuthorityBody,
     unknown: &Unknown,
@@ -535,6 +537,17 @@ fn requested_scopes(
         && scopes.iter().all(well_formed)
     {
         Ok(scopes)
+    } else {
+        Err(IdentityError::InvalidRequest)
+    }
+}
+
+/// Agent registration stores no authority, so it refuses any requested scope
+/// rather than reporting success without the bound.
+fn refuse_agent_authority(body: &mut AgentRegister) -> Result<(), IdentityError> {
+    let authority = body.authority.take().unwrap_or_default();
+    if requested_scopes(authority, &body.unknown)?.is_empty() {
+        Ok(())
     } else {
         Err(IdentityError::InvalidRequest)
     }
@@ -1470,7 +1483,7 @@ async fn register_agent(
     State(state): State<health::HubState>,
     Path(workspace_id): Path<Uuid>,
     headers: HeaderMap,
-    Json(body): Json<AgentRegister>,
+    Json(mut body): Json<AgentRegister>,
 ) -> Response {
     let prepared = match prepare(&state, &headers) {
         Ok(value) => value,
@@ -1485,19 +1498,12 @@ async fn register_agent(
             Ok((_, _, principal_id)) => principal_id,
             Err(error) => return fail(&prepared.request_id, error),
         };
-    let scopes = match requested_scopes(body.authority.unwrap_or_default(), &body.unknown) {
-        Ok(value) => value,
-        Err(error) => return fail(&prepared.request_id, error),
-    };
+    if let Err(error) = refuse_agent_authority(&mut body) {
+        return fail(&prepared.request_id, error);
+    }
     match state
         .store
-        .register_agent(
-            *workspace_id.as_bytes(),
-            owner,
-            body.display_name,
-            scopes,
-            None,
-        )
+        .register_agent(*workspace_id.as_bytes(), owner, body.display_name, None)
         .await
     {
         Ok(row) => ok_json(&prepared.request_id, StatusCode::CREATED, agent_json(&row)),
@@ -1509,7 +1515,7 @@ async fn register_child(
     State(state): State<health::HubState>,
     Path((workspace_id, agent_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    Json(body): Json<AgentRegister>,
+    Json(mut body): Json<AgentRegister>,
 ) -> Response {
     let prepared = match prepare(&state, &headers) {
         Ok(value) => value,
@@ -1523,17 +1529,15 @@ async fn register_child(
         Ok((_, _, principal_id)) => principal_id,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let scopes = match requested_scopes(body.authority.unwrap_or_default(), &body.unknown) {
-        Ok(value) => value,
-        Err(error) => return fail(&prepared.request_id, error),
-    };
+    if let Err(error) = refuse_agent_authority(&mut body) {
+        return fail(&prepared.request_id, error);
+    }
     match state
         .store
         .register_agent(
             *workspace_id.as_bytes(),
             owner,
             body.display_name,
-            scopes,
             Some(*agent_id.as_bytes()),
         )
         .await
@@ -1613,13 +1617,8 @@ mod tests {
 
     #[test]
     fn requested_authority_accepts_the_contract_shape_only() {
-        let body: AgentRegister = serde_json::from_value(json!({
-            "display_name": "a", "harness": "h", "harness_version": "1",
-            "provider": "p", "model": "m",
-            "authority": { "scopes": ["tasks.read", "a_b-c.9"] }
-        }))
-        .unwrap();
-        let scopes = requested_scopes(body.authority.unwrap(), &body.unknown);
+        let authority = serde_json::from_value(json!({"scopes": ["tasks.read", "a_b-c.9"]}));
+        let scopes = requested_scopes(authority.unwrap(), &Unknown::new());
         assert_eq!(scopes.unwrap(), ["tasks.read", "a_b-c.9"]);
         for scope in ["9a", ".a", "a b", "a:b", "é"] {
             let authority = AuthorityBody {
@@ -1631,6 +1630,20 @@ mod tests {
                 "{scope}"
             );
         }
+    }
+
+    #[test]
+    fn agent_registration_accepts_no_scopes() {
+        let register = |scopes: Value| {
+            let mut body: AgentRegister = serde_json::from_value(json!({
+                "display_name": "a", "harness": "h", "harness_version": "1",
+                "provider": "p", "model": "m", "authority": { "scopes": scopes }
+            }))
+            .unwrap();
+            refuse_agent_authority(&mut body)
+        };
+        assert!(register(json!([])).is_ok());
+        assert!(register(json!(["tasks.read"])).is_err());
     }
 
     #[test]
