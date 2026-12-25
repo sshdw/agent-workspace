@@ -1136,6 +1136,153 @@ fn version_body(
     )
 }
 
+pub(crate) struct ArtifactTarget {
+    pub(crate) id: Uuid,
+    pub(crate) project_id: Option<Uuid>,
+    pub(crate) folder_id: Option<Uuid>,
+    pub(crate) created_by_principal_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) revision: i64,
+}
+
+pub(crate) async fn artifact_target(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<ArtifactTarget, TaskFailure> {
+    let row = sqlx::query(
+        "SELECT project_id, folder_id, created_by_principal_id, name, revision
+         FROM aw.artifacts
+         WHERE workspace_id = $1 AND artifact_id = $2 AND archived_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(artifact_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    Ok(ArtifactTarget {
+        id: artifact_id,
+        project_id: row.try_get(0).map_err(task::unavailable)?,
+        folder_id: row.try_get(1).map_err(task::unavailable)?,
+        created_by_principal_id: row.try_get(2).map_err(task::unavailable)?,
+        name: row.try_get(3).map_err(task::unavailable)?,
+        revision: row.try_get(4).map_err(task::unavailable)?,
+    })
+}
+
+pub(crate) async fn artifact_detail(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    artifact: &ArtifactTarget,
+    at: time::OffsetDateTime,
+    deadline: &mut time::OffsetDateTime,
+) -> Result<String, TaskFailure> {
+    let current_version_id: Uuid = sqlx::query_scalar(
+        "SELECT artifact_version_id
+         FROM aw.artifact_versions
+         WHERE workspace_id = $1 AND artifact_id = $2 AND withdrawn_at IS NULL
+         ORDER BY version DESC
+         LIMIT 1",
+    )
+    .bind(workspace_id)
+    .bind(artifact.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+
+    let owner_row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT kind, owner_principal_id
+         FROM aw.principals
+         WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(artifact.created_by_principal_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let owner = match owner_row {
+        Some((kind, owner_id)) => {
+            let mut actor = json!({
+                "principal_id": artifact.created_by_principal_id.to_string(),
+                "kind": kind,
+            });
+            if let Some(owner_id) = owner_id {
+                actor["owner_id"] = json!(owner_id.to_string());
+            }
+            actor
+        }
+        None => Value::Null,
+    };
+
+    let visible_folder_id = if let Some(folder_id) = artifact.folder_id {
+        let folder_row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+            "SELECT project_id, archived_at IS NOT NULL
+             FROM aw.folders
+             WHERE workspace_id = $1 AND folder_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(folder_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(task::unavailable)?;
+        match folder_row {
+            Some((folder_project_id, false)) if folder_project_id == artifact.project_id => {
+                Some(folder_id)
+            }
+            Some((Some(folder_project_id), false)) => {
+                let decision = task::disclosure::gate_project_visibility(
+                    tx,
+                    access,
+                    workspace_id,
+                    folder_project_id,
+                    &[aw_domain::identity::Action::ArtifactsRead],
+                    at,
+                )
+                .await?;
+                if decision.gate == task::Gate::Allowed {
+                    if let Some(expires) = decision.deadline {
+                        *deadline = (*deadline).min(expires);
+                    }
+                    Some(folder_id)
+                } else {
+                    None
+                }
+            }
+            Some((None, false)) => {
+                if task::disclosure::evaluate_workspace_visibility(
+                    access,
+                    &[aw_domain::identity::Action::ArtifactsRead],
+                ) == task::Gate::Allowed
+                {
+                    Some(folder_id)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut body = json!({
+        "artifact_id": artifact.id.to_string(),
+        "revision": artifact.revision.to_string(),
+        "current_version_id": current_version_id.to_string(),
+        "name": artifact.name,
+        "status": "published",
+        "owner": owner,
+        "folder_id": visible_folder_id.map(|id| id.to_string()),
+    });
+    if let Some(project_id) = artifact.project_id {
+        body["project_id"] = json!(project_id.to_string());
+    }
+    serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn version_metadata(
     artifact_id: Uuid,

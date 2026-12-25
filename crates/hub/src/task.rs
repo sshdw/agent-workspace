@@ -923,6 +923,7 @@ enum CollectionRoute {
     Agents,
     Tasks,
     Checkpoints(Uuid),
+    Artifact(Uuid),
     ArtifactVersions(Uuid),
     Results(Uuid),
     Reviews(Uuid),
@@ -1079,6 +1080,23 @@ async fn list_checkpoints(
     list_page(&state, &headers, &uri, ids).await
 }
 
+pub(super) async fn get_artifact(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, artifact_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::Artifact(page_uuid(&artifact_id)?),
+            ))
+        },
+    );
+    list_page(&state, &headers, &uri, ids).await
+}
+
 pub(super) async fn list_artifact_versions(
     State(state): State<health::HubState>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -1218,6 +1236,7 @@ async fn list_page(
             | CollectionRoute::Repositories(_)
             | CollectionRoute::ExternalOperations
             | CollectionRoute::Checkpoints(_)
+            | CollectionRoute::Artifact(_)
             | CollectionRoute::ArtifactVersions(_)
             | CollectionRoute::Results(_)
             | CollectionRoute::Recoveries(_)
@@ -1333,6 +1352,10 @@ fn page_command(
         TaskCollection::Checkpoints {
             task_id: *id.as_bytes(),
         }
+    } else if let CollectionRoute::Artifact(id) = route {
+        TaskCollection::Artifact {
+            artifact_id: *id.as_bytes(),
+        }
     } else if let CollectionRoute::ArtifactVersions(id) = route {
         TaskCollection::ArtifactVersions {
             artifact_id: *id.as_bytes(),
@@ -1384,7 +1407,10 @@ fn page_command(
             },
         }
     };
-    let (limit, cursor) = if matches!(route, CollectionRoute::Project(_)) {
+    let (limit, cursor) = if matches!(
+        route,
+        CollectionRoute::Project(_) | CollectionRoute::Artifact(_)
+    ) {
         (1, None)
     } else {
         let limit = page_limit(

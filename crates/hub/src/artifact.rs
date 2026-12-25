@@ -38,6 +38,10 @@ pub fn routes() -> Router<health::HubState> {
             post(publish),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}",
+            get(task::get_artifact),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions",
             get(task::list_artifact_versions),
         )
