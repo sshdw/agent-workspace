@@ -132,6 +132,128 @@ pub(crate) async fn knowledge_page_rows(
     Ok((items, has_more))
 }
 
+pub(crate) struct KnowledgeTarget {
+    pub knowledge_id: Uuid,
+    pub project_id: Option<Uuid>,
+}
+
+pub(crate) async fn knowledge_target(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    knowledge_id: Uuid,
+) -> Result<KnowledgeTarget, TaskFailure> {
+    let project_id: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT project_id
+         FROM aw.knowledge_items
+         WHERE workspace_id = $1 AND knowledge_id = $2 AND archived_at IS NULL",
+    )
+    .bind(workspace)
+    .bind(knowledge_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    Ok(KnowledgeTarget {
+        knowledge_id,
+        project_id,
+    })
+}
+
+pub(crate) struct KnowledgeVersionPage {
+    pub workspace: Uuid,
+    pub knowledge_id: Uuid,
+    pub after: Option<(OffsetDateTime, Uuid)>,
+    pub limit: i64,
+}
+
+pub(crate) async fn knowledge_version_page_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    access: &Access,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+    page: KnowledgeVersionPage,
+) -> Result<(Vec<(OffsetDateTime, Uuid, Value)>, bool), TaskFailure> {
+    let rows = sqlx::query(
+        "SELECT v.knowledge_id, v.knowledge_version_id, v.version, i.revision, i.kind, v.state,
+                v.title, v.content, v.sources, i.project_id, v.author_principal_id, v.created_at,
+                v.replaced_by_knowledge_version_id, v.disposition_reason, v.artifact_version_id,
+                i.archived_at IS NOT NULL,
+                rv.knowledge_id, ri.project_id, ri.archived_at IS NOT NULL
+         FROM aw.knowledge_versions v
+         JOIN aw.knowledge_items i
+           ON i.workspace_id = v.workspace_id AND i.knowledge_id = v.knowledge_id
+         LEFT JOIN aw.knowledge_versions rv
+           ON rv.workspace_id = v.workspace_id
+          AND rv.knowledge_version_id = v.replaced_by_knowledge_version_id
+         LEFT JOIN aw.knowledge_items ri
+           ON ri.workspace_id = rv.workspace_id AND ri.knowledge_id = rv.knowledge_id
+         WHERE v.workspace_id = $1
+           AND v.knowledge_id = $2
+           AND i.archived_at IS NULL
+           AND ($3::timestamptz IS NULL
+                OR v.created_at < $3
+                OR (v.created_at = $3 AND v.knowledge_version_id > $4))
+         ORDER BY v.created_at DESC, v.knowledge_version_id ASC
+         LIMIT $5",
+    )
+    .bind(page.workspace)
+    .bind(page.knowledge_id)
+    .bind(page.after.map(|(created_at, _)| created_at))
+    .bind(page.after.map(|(_, version_id)| version_id))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let limit = page.limit as usize;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit));
+    for row in rows.into_iter().take(limit) {
+        let replaced_knowledge_id: Option<Uuid> = row.try_get(16).map_err(task::unavailable)?;
+        let replaced_project_id: Option<Uuid> = row.try_get(17).map_err(task::unavailable)?;
+        let replaced_archived: Option<bool> = row.try_get(18).map_err(task::unavailable)?;
+        let mut version = version_from(row)?;
+        if version.replaced_by.is_some() {
+            let visible = match (replaced_knowledge_id, replaced_archived) {
+                (Some(rk_id), Some(false)) if rk_id == version.knowledge_id => true,
+                (Some(_), Some(false)) => match replaced_project_id {
+                    Some(project_id) => {
+                        let decision = task::disclosure::gate_project_visibility(
+                            tx,
+                            access,
+                            page.workspace,
+                            project_id,
+                            &[Action::KnowledgeRead],
+                            at,
+                        )
+                        .await?;
+                        if decision.gate == Gate::Allowed {
+                            if let Some(expires) = decision.deadline {
+                                *deadline = (*deadline).min(expires);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => {
+                        task::disclosure::evaluate_workspace_visibility(
+                            access,
+                            &[Action::KnowledgeRead],
+                        ) == Gate::Allowed
+                    }
+                },
+                _ => false,
+            };
+            if !visible {
+                version.replaced_by = None;
+            }
+        }
+        let body = document(tx, page.workspace, &version).await?;
+        items.push((version.created_at, version.version_id, body));
+    }
+    Ok((items, has_more))
+}
+
 struct Item {
     project_id: Option<Uuid>,
     kind: String,

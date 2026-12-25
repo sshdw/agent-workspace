@@ -928,6 +928,7 @@ enum CollectionRoute {
     Reviews(Uuid),
     Recoveries(Uuid),
     Knowledge,
+    KnowledgeVersions(Uuid),
     Search,
 }
 
@@ -1158,6 +1159,23 @@ pub(super) async fn list_knowledge(
     list_page(&state, &headers, &uri, ids).await
 }
 
+pub(super) async fn list_knowledge_versions(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, knowledge_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::KnowledgeVersions(page_uuid(&knowledge_id)?),
+            ))
+        },
+    );
+    list_page(&state, &headers, &uri, ids).await
+}
+
 pub(super) async fn list_search(
     State(state): State<health::HubState>,
     path: Result<Path<String>, PathRejection>,
@@ -1204,6 +1222,7 @@ async fn list_page(
             | CollectionRoute::Results(_)
             | CollectionRoute::Recoveries(_)
             | CollectionRoute::Knowledge
+            | CollectionRoute::KnowledgeVersions(_)
     )
     .then_some(workspace_id);
     let (request_id, proof) =
@@ -1317,6 +1336,10 @@ fn page_command(
     } else if let CollectionRoute::ArtifactVersions(id) = route {
         TaskCollection::ArtifactVersions {
             artifact_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::KnowledgeVersions(id) = route {
+        TaskCollection::KnowledgeVersions {
+            knowledge_id: *id.as_bytes(),
         }
     } else if let CollectionRoute::Results(id) = route {
         TaskCollection::Results {

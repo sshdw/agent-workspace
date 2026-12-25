@@ -261,6 +261,9 @@ pub enum TaskCollection {
         status: Option<String>,
         oldest: bool,
     },
+    KnowledgeVersions {
+        knowledge_id: [u8; 16],
+    },
     /// Search authorized titles/content through the same finite-disclosure fence.
     Search {
         query: String,

@@ -118,6 +118,9 @@ impl Page {
                 status,
                 oldest,
             } => json!(["knowledge", project_id, kind, status, oldest]),
+            TaskCollection::KnowledgeVersions { knowledge_id } => {
+                json!(["knowledge-versions", knowledge_id])
+            }
             TaskCollection::Search {
                 query,
                 kind,
@@ -180,7 +183,9 @@ impl Page {
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
             TaskCollection::Agents { .. } => &[Action::AgentsRead],
-            TaskCollection::Knowledge { .. } => &[Action::KnowledgeRead],
+            TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
+                &[Action::KnowledgeRead]
+            }
             TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::Tasks { .. }
@@ -229,12 +234,23 @@ impl Page {
         } else {
             None
         };
+        let knowledge = if let TaskCollection::KnowledgeVersions { knowledge_id } = self.target {
+            Some(
+                crate::knowledge::knowledge_target(tx, self.workspace, uuid_of(knowledge_id))
+                    .await?,
+            )
+        } else {
+            None
+        };
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
             TaskCollection::Projects => None,
             TaskCollection::ArtifactVersions { .. } => {
                 artifact.as_ref().and_then(|target| target.project_id)
+            }
+            TaskCollection::KnowledgeVersions { .. } => {
+                knowledge.as_ref().and_then(|target| target.project_id)
             }
             TaskCollection::Project { project_id }
             | TaskCollection::Repositories { project_id } => Some(uuid_of(*project_id)),
@@ -281,11 +297,20 @@ impl Page {
         };
         let candidates = match filter {
             Some(id) => vec![id],
-            None if artifact.is_some() => Vec::new(),
+            None if artifact.is_some() || knowledge.is_some() => Vec::new(),
             None => sqlx::query_scalar(
                 "SELECT project_id FROM aw.projects WHERE workspace_id = $1 AND archived_at IS NULL ORDER BY project_id")
                 .bind(self.workspace).fetch_all(&mut **tx).await.map_err(unavailable)?,
         };
+        if knowledge
+            .as_ref()
+            .is_some_and(|target| target.project_id.is_none())
+        {
+            apply_gate(disclosure::evaluate_workspace_visibility(
+                access,
+                &[Action::KnowledgeRead],
+            ))?;
+        }
         // Apply the shared, owner-bounded gate before sorting, including the
         // overflow row. Hidden explicit targets are not empty successful pages.
         let mut searchable = search::Projects::new(self.workspace);
@@ -592,6 +617,31 @@ impl Page {
                         kind: kind.as_deref(),
                         status: status.as_deref(),
                         oldest: *oldest,
+                        after: after.map(|key| (key.1, key.2)),
+                        limit: self.limit,
+                    },
+                )
+                .await?;
+                let mut last = None;
+                let mut items = Vec::with_capacity(rows.len());
+                for (created_at, id, body) in rows {
+                    last = Some(Key(timestamp_micros(until), created_at, id));
+                    items.push(body);
+                }
+                Ok(page.finish(items, if has_more { last.as_ref() } else { None }))
+            }
+            TaskCollection::KnowledgeVersions { .. } => {
+                let until = cursor_until(after.as_ref(), self.agent_cursor_until, at)?;
+                *deadline = (*deadline).min(until);
+                let target = knowledge.ok_or(TaskFailure::NotFound)?;
+                let (rows, has_more) = crate::knowledge::knowledge_version_page_rows(
+                    tx,
+                    access,
+                    at,
+                    deadline,
+                    crate::knowledge::KnowledgeVersionPage {
+                        workspace: self.workspace,
+                        knowledge_id: target.knowledge_id,
                         after: after.map(|key| (key.1, key.2)),
                         limit: self.limit,
                     },
@@ -925,6 +975,21 @@ async fn reviews(
     Ok(page.finish(items, None))
 }
 
+fn cursor_until(
+    after: Option<&Key>,
+    default_until: OffsetDateTime,
+    at: OffsetDateTime,
+) -> Result<OffsetDateTime, TaskFailure> {
+    let until = match after {
+        Some(key) => from_epoch_us(i128::from(key.0))?,
+        None => default_until,
+    };
+    if until <= at {
+        return Err(TaskFailure::Gone("cursor_expired"));
+    }
+    Ok(until)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,6 +1094,117 @@ mod tests {
             assert!(matches!(
                 bound_other.decode(&cursor),
                 Err(TaskFailure::Cursor)
+            ));
+        }
+    }
+
+    #[test]
+    fn knowledge_versions_cursor_binds_target_limit_and_authority_scope() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(40);
+        let workspace = Uuid::from_u128(10);
+        let knowledge_a = Uuid::from_u128(101);
+        let knowledge_b = Uuid::from_u128(102);
+        let access = Access {
+            principal_id: Uuid::from_u128(20),
+            kind: PrincipalKind::Agent,
+            class: ProofClass::Bearer,
+            role: None,
+            owner_role: Some(aw_domain::workspace::Role::Member),
+            owner_principal_id: Some(Uuid::from_u128(30)),
+            scopes: vec!["knowledge.read".to_owned()],
+            token_id: Some(Uuid::from_u128(40)),
+            user_id: None,
+            web_session_id: None,
+        };
+        let digest = CredentialDigest::from_storage([7; 32]);
+        let make_page = |knowledge_id: Uuid, limit: i64| {
+            Page::new(
+                ListTaskPage {
+                    proof: Proof {
+                        class: ProofClass::Bearer,
+                        hex: "fixture-secret".to_owned(),
+                    },
+                    workspace_id: *workspace.as_bytes(),
+                    target: TaskCollection::KnowledgeVersions {
+                        knowledge_id: *knowledge_id.as_bytes(),
+                    },
+                    limit,
+                    cursor: None,
+                    cursor_key: [3; 32],
+                    incarnation: [5; 16],
+                },
+                &access,
+                1,
+                Uuid::from_u128(50),
+                &digest,
+                now,
+            )
+            .unwrap()
+        };
+
+        let base = make_page(knowledge_a, 10);
+        let bound_a = BoundPage {
+            workspace,
+            limit: base.limit,
+            signer: &base.signer,
+            scope: [1; 32],
+        };
+        let until = now + Duration::minutes(15);
+        let version_id = Uuid::from_u128(201);
+        let cursor = bound_a.encode(&Key(timestamp_micros(until), now, version_id));
+
+        let decoded = bound_a.decode(&cursor).unwrap();
+        assert_eq!(decoded.0, timestamp_micros(until));
+        assert_eq!(decoded.1, now);
+        assert_eq!(decoded.2, version_id);
+
+        // Authority scope change yields scope_changed.
+        let bound_changed = BoundPage {
+            workspace,
+            limit: base.limit,
+            signer: &base.signer,
+            scope: [2; 32],
+        };
+        assert!(matches!(
+            bound_changed.decode(&cursor),
+            Err(TaskFailure::Conflict(TaskConflict::ScopeChanged))
+        ));
+
+        // Replaying cursor on a different knowledge_id or limit yields cursor_invalid.
+        for other in [make_page(knowledge_b, 10), make_page(knowledge_a, 5)] {
+            let bound_other = BoundPage {
+                workspace,
+                limit: other.limit,
+                signer: &other.signer,
+                scope: [1; 32],
+            };
+            assert!(matches!(
+                bound_other.decode(&cursor),
+                Err(TaskFailure::Cursor)
+            ));
+        }
+
+        // Tampered cursor yields cursor_invalid.
+        let mut tampered = cursor.clone();
+        tampered.pop();
+        tampered.push(if cursor.ends_with('a') { 'b' } else { 'a' });
+        assert!(matches!(
+            bound_a.decode(&tampered),
+            Err(TaskFailure::Cursor)
+        ));
+
+        // Expired cursor yields 410 cursor_expired; unexpired cursor succeeds.
+        assert_eq!(
+            cursor_until(Some(&decoded), base.agent_cursor_until, now).unwrap(),
+            until
+        );
+        for expired_until in [now, now - Duration::seconds(1)] {
+            let expired_cursor =
+                bound_a.encode(&Key(timestamp_micros(expired_until), now, version_id));
+            let expired_key = bound_a.decode(&expired_cursor).unwrap();
+            assert!(matches!(
+                cursor_until(Some(&expired_key), base.agent_cursor_until, now),
+                Err(TaskFailure::Gone("cursor_expired"))
             ));
         }
     }

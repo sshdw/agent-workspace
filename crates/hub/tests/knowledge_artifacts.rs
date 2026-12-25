@@ -1087,6 +1087,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
 
     verify_canonical_visibility_d8a(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_list_knowledge(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_list_knowledge_versions(&hub, &admin, &workspace, &cookie, &csrf).await;
 }
 
 #[tokio::test]
@@ -2283,6 +2284,780 @@ async fn verify_list_knowledge(
         StatusCode::NOT_FOUND,
     )
     .await;
+}
+
+/// End-to-end P1-BE-14 verification for `listKnowledgeVersions`
+/// (`GET /v1/workspaces/{workspace_id}/knowledge/{knowledge_id}/versions`).
+async fn verify_list_knowledge_versions(
+    hub: &Hub,
+    admin: &PgPool,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let post_human = |path: String, body: Value, status: StatusCode| async move {
+        let response = hub
+            .client
+            .post(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        json_at(response, status).await
+    };
+
+    let restricted_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LKV Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let workspace_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LKV Workspace", "visibility": "workspace", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Workspace-level knowledge item (project_id = None).
+    let ws_item = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "lkv-workspace-note",
+            "reason": "Workspace-level note for listKnowledgeVersions.",
+            "body": "workspace note body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let ws_k_id = ws_item["knowledge_id"].as_str().unwrap().to_owned();
+    let ws_v1_id = ws_item["knowledge_version_id"].as_str().unwrap().to_owned();
+
+    // Multi-version workspace-visible project item covering superseded, active, rejected, draft.
+    let v1 = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "spec",
+            "title": "lkv-spec-v1",
+            "reason": "Initial spec version.",
+            "project_id": workspace_project,
+            "body": "spec body v1"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let spec_k_id = v1["knowledge_id"].as_str().unwrap().to_owned();
+    let spec_v1_id = v1["knowledge_version_id"].as_str().unwrap().to_owned();
+    let v1_proposed = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/promote"),
+        json!({
+            "expected_revision": v1["revision"],
+            "knowledge_version_id": spec_v1_id,
+            "reason": "Submit v1."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let v1_active = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/approve"),
+        json!({
+            "expected_revision": v1_proposed["revision"],
+            "knowledge_version_id": spec_v1_id,
+            "reason": "Approve v1."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let v2 = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/versions"),
+        json!({
+            "expected_revision": v1_active["revision"],
+            "title": "lkv-spec-v2",
+            "reason": "Revise spec to v2.",
+            "body": "spec body v2"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let spec_v2_id = v2["knowledge_version_id"].as_str().unwrap().to_owned();
+    let v2_proposed = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/promote"),
+        json!({
+            "expected_revision": v2["revision"],
+            "knowledge_version_id": spec_v2_id,
+            "reason": "Submit v2."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let v2_active = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/approve"),
+        json!({
+            "expected_revision": v2_proposed["revision"],
+            "knowledge_version_id": spec_v2_id,
+            "reason": "Approve v2, superseding v1."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let v3 = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/versions"),
+        json!({
+            "expected_revision": v2_active["revision"],
+            "title": "lkv-spec-v3-rejected",
+            "reason": "Revise spec to v3.",
+            "body": "spec body v3"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let spec_v3_id = v3["knowledge_version_id"].as_str().unwrap().to_owned();
+    let v3_proposed = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/promote"),
+        json!({
+            "expected_revision": v3["revision"],
+            "knowledge_version_id": spec_v3_id,
+            "reason": "Submit v3."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let v3_rejected = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/reject"),
+        json!({
+            "expected_revision": v3_proposed["revision"],
+            "knowledge_version_id": spec_v3_id,
+            "reason": "Reject v3."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let v4 = post_human(
+        format!("{prefix}/knowledge/{spec_k_id}/versions"),
+        json!({
+            "expected_revision": v3_rejected["revision"],
+            "title": "lkv-spec-v4-draft",
+            "reason": "Draft v4.",
+            "body": "spec body v4"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let spec_v4_id = v4["knowledge_version_id"].as_str().unwrap().to_owned();
+
+    // Restricted-project knowledge item with two versions.
+    let res_v1 = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "runbook",
+            "title": "lkv-restricted-v1",
+            "reason": "Restricted runbook v1.",
+            "project_id": restricted_project,
+            "body": "restricted v1 body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let res_k_id = res_v1["knowledge_id"].as_str().unwrap().to_owned();
+    let res_v1_id = res_v1["knowledge_version_id"].as_str().unwrap().to_owned();
+    let res_v2 = post_human(
+        format!("{prefix}/knowledge/{res_k_id}/versions"),
+        json!({
+            "expected_revision": res_v1["revision"],
+            "title": "lkv-restricted-v2",
+            "reason": "Restricted runbook v2.",
+            "body": "restricted v2 body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let res_v2_id = res_v2["knowledge_version_id"].as_str().unwrap().to_owned();
+
+    // Archived knowledge item (must be concealed as 404).
+    let archived_item = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "lkv-archived-note",
+            "reason": "Will be archived.",
+            "project_id": workspace_project,
+            "body": "archived body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let archived_k_id = archived_item["knowledge_id"].as_str().unwrap().to_owned();
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    sqlx::query(
+        "UPDATE aw.knowledge_items SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND knowledge_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&archived_k_id).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+
+    // Create agent + tokens.
+    let agent = post_human(
+        format!("{prefix}/agents"),
+        json!({ "display_name": "LKV Agent" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_id = agent["agent_id"].as_str().unwrap().to_owned();
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let full_token = post_human(
+        format!("{prefix}/credentials"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["workspace.read", "knowledge.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let no_knowledge_token = post_human(
+        format!("{prefix}/credentials"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["workspace.read", "tasks.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let agent_get = |path: &str, token: &str| {
+        let url = format!("{}{path}", hub.base);
+        let token = token.to_owned();
+        async move {
+            hub.client
+                .get(url)
+                .header("X-AW-Version", "1.0")
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Unauthenticated -> 401; missing knowledge.read -> 403 permission_denied.
+    let unauth = hub
+        .client
+        .get(format!(
+            "{}{prefix}/knowledge/{spec_k_id}/versions",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let denied = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{spec_k_id}/versions"),
+            &no_knowledge_token,
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+
+    // Invalid params & malformed path ID -> 400.
+    for bad_path in [
+        format!("{prefix}/knowledge/not-a-uuid/versions"),
+        format!("{prefix}/knowledge/{spec_k_id}/versions?limit=0"),
+        format!("{prefix}/knowledge/{spec_k_id}/versions?limit=201"),
+        format!("{prefix}/knowledge/{spec_k_id}/versions?page_size=10"),
+        format!("{prefix}/knowledge/{spec_k_id}/versions?sort=oldest"),
+        format!("{prefix}/knowledge/{spec_k_id}/versions?kind=spec"),
+    ] {
+        json_at(
+            agent_get(&bad_path, &full_token).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let bad_cursor = json_at(
+        agent_get(
+            &format!(
+                "{prefix}/knowledge/{spec_k_id}/versions?page_cursor=invalid_cursor_token_1234"
+            ),
+            &full_token,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(bad_cursor["error"]["code"], "cursor_invalid");
+
+    // Workspace-level knowledge item version listing succeeds.
+    let ws_page = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{ws_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ws_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(ws_page["items"][0]["knowledge_version_id"], ws_v1_id);
+    assert!(ws_page["next_cursor"].is_null());
+
+    // Multi-version ordering: newest-first [v4 draft, v3 rejected, v2 active, v1 superseded],
+    // matching getKnowledgeVersion field-for-field.
+    let all_versions = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{spec_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let items = all_versions["items"].as_array().unwrap();
+    let expected_ids = vec![
+        spec_v4_id.as_str(),
+        spec_v3_id.as_str(),
+        spec_v2_id.as_str(),
+        spec_v1_id.as_str(),
+    ];
+    let actual_ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["knowledge_version_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(actual_ids, expected_ids);
+    assert_eq!(items[0]["status"], "draft");
+    assert_eq!(items[1]["status"], "rejected");
+    assert_eq!(items[2]["status"], "active");
+    assert_eq!(items[3]["status"], "superseded");
+    assert_eq!(items[3]["replaced_by"], spec_v2_id);
+    assert!(all_versions["next_cursor"].is_null());
+    for item in items {
+        let vid = item["knowledge_version_id"].as_str().unwrap();
+        let direct = json_at(
+            agent_get(
+                &format!("{prefix}/knowledge/{spec_k_id}/versions/{vid}"),
+                &full_token,
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(item, &direct);
+    }
+
+    // Cursor pagination with limit=1 across all 4 versions.
+    let mut paged_ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut first_cursor = None;
+    for _ in 0..4 {
+        let path = match &cursor {
+            Some(c) => format!("{prefix}/knowledge/{spec_k_id}/versions?limit=1&page_cursor={c}"),
+            None => format!("{prefix}/knowledge/{spec_k_id}/versions?limit=1"),
+        };
+        let page = json_at(agent_get(&path, &full_token).await, StatusCode::OK).await;
+        let page_items = page["items"].as_array().unwrap();
+        assert_eq!(page_items.len(), 1);
+        paged_ids.push(
+            page_items[0]["knowledge_version_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if first_cursor.is_none() {
+            first_cursor = cursor.clone();
+        }
+    }
+    assert!(cursor.is_none());
+    let paged_refs: Vec<&str> = paged_ids.iter().map(String::as_str).collect();
+    assert_eq!(paged_refs, expected_ids);
+
+    // Cursor bound to target knowledge_id, limit, and tamper-resistant MAC.
+    let c1 = first_cursor.unwrap();
+    let wrong_target = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{ws_k_id}/versions?limit=1&page_cursor={c1}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(wrong_target["error"]["code"], "cursor_invalid");
+    let wrong_limit = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{spec_k_id}/versions?limit=2&page_cursor={c1}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(wrong_limit["error"]["code"], "cursor_invalid");
+    let mut tampered = c1.clone();
+    tampered.pop();
+    tampered.push(if c1.ends_with('a') { 'b' } else { 'a' });
+    let tampered_res = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{spec_k_id}/versions?limit=1&page_cursor={tampered}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(tampered_res["error"]["code"], "cursor_invalid");
+
+    // Nonexistent and archived items -> 404 not_found.
+    let missing_res = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{}/versions", Uuid::new_v4()),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(missing_res["error"]["code"], "not_found");
+    let archived_res = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{archived_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(archived_res["error"]["code"], "not_found");
+
+    // D8 A restricted-project 2x2 matrix for listKnowledgeVersions:
+    // (a) Owner-only grant -> hidden == nonexistent (404 not_found).
+    let owner_only = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{res_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(owner_only["error"]["code"], "not_found");
+
+    // (b) Both owner + agent grants -> 200 OK with [res_v2_id, res_v1_id].
+    let agent_grant = post_human(
+        format!("{prefix}/projects/{restricted_project}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["knowledge.read"] }
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_grant_id = agent_grant["project_grant_id"].as_str().unwrap().to_owned();
+
+    let both_page1 = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{res_k_id}/versions?limit=1"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(both_page1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(both_page1["items"][0]["knowledge_version_id"], res_v2_id);
+    let res_cursor = both_page1["next_cursor"].as_str().unwrap().to_owned();
+
+    let both_page2 = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{res_k_id}/versions?limit=1&page_cursor={res_cursor}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(both_page2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(both_page2["items"][0]["knowledge_version_id"], res_v1_id);
+    assert!(both_page2["next_cursor"].is_null());
+
+    // Structured non-action-list-only grant -> hidden (404 not_found).
+    let agent_grant_uuid = Uuid::parse_str(&agent_grant_id).unwrap();
+    sqlx::query(
+        "UPDATE aw.project_grants SET permission_scope = $3
+         WHERE workspace_id = $1 AND grant_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(agent_grant_uuid)
+    .bind(json!({ "scopes": ["knowledge.read"], "task_ids": [] }))
+    .execute(admin)
+    .await
+    .unwrap();
+    let structured_hidden = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{res_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(structured_hidden["error"]["code"], "not_found");
+    // Restore clean flat grant and bump revision -> prior cursor fails with 409 scope_changed.
+    sqlx::query(
+        "UPDATE aw.project_grants SET permission_scope = $3, revision = revision + 1
+         WHERE workspace_id = $1 AND grant_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(agent_grant_uuid)
+    .bind(json!({ "scopes": ["knowledge.read"] }))
+    .execute(admin)
+    .await
+    .unwrap();
+    let scope_changed = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{res_k_id}/versions?limit=1&page_cursor={res_cursor}"),
+            &full_token,
+        )
+        .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(scope_changed["error"]["code"], "scope_changed");
+
+    // (c) Agent-only grant (revoke owner grant) -> hidden (404 not_found).
+    let owner_principal: Uuid = sqlx::query_scalar(
+        "SELECT owner_principal_id FROM aw.principals WHERE workspace_id = $1 AND principal_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&agent_id).unwrap())
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let owner_grant_id: Uuid = sqlx::query_scalar(
+        "SELECT grant_id FROM aw.project_grants
+         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3 AND revoked_at IS NULL",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&restricted_project).unwrap())
+    .bind(owner_principal)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants/{owner_grant_id}/revoke"),
+        json!({ "expected_revision": "1", "reason": "LKV agent-only matrix cell" }),
+        StatusCode::OK,
+    )
+    .await;
+    let agent_only = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{res_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(agent_only["error"]["code"], "not_found");
+
+    // (d) Neither grant (revoke agent grant too) -> hidden (404 not_found).
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants/{agent_grant_id}/revoke"),
+        json!({ "expected_revision": "2", "reason": "LKV neither-grant matrix cell" }),
+        StatusCode::OK,
+    )
+    .await;
+    let neither = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{res_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(neither["error"]["code"], "not_found");
+
+    // Cross-item replaced_by redaction: hidden restricted -> omitted, visible -> preserved,
+    // archived -> omitted.
+    let cross_restricted = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LKV Cross Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_src = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "lkv-cross-src",
+            "reason": "Source note for cross-item supersession.",
+            "project_id": workspace_project,
+            "body": "cross source body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let cross_src_k_id = cross_src["knowledge_id"].as_str().unwrap().to_owned();
+    let cross_src_v1_id = cross_src["knowledge_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_src_proposed = post_human(
+        format!("{prefix}/knowledge/{cross_src_k_id}/promote"),
+        json!({
+            "expected_revision": cross_src["revision"],
+            "knowledge_version_id": cross_src_v1_id,
+            "reason": "Promote cross source."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let cross_src_active = post_human(
+        format!("{prefix}/knowledge/{cross_src_k_id}/approve"),
+        json!({
+            "expected_revision": cross_src_proposed["revision"],
+            "knowledge_version_id": cross_src_v1_id,
+            "reason": "Activate cross source."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+
+    let cross_dst = post_human(
+        format!("{prefix}/knowledge"),
+        json!({
+            "kind": "note",
+            "title": "lkv-cross-dst-restricted",
+            "reason": "Restricted replacement note.",
+            "project_id": cross_restricted,
+            "body": "cross restricted replacement body"
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let cross_dst_k_id = cross_dst["knowledge_id"].as_str().unwrap().to_owned();
+    let cross_dst_v1_id = cross_dst["knowledge_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_dst_proposed = post_human(
+        format!("{prefix}/knowledge/{cross_dst_k_id}/promote"),
+        json!({
+            "expected_revision": cross_dst["revision"],
+            "knowledge_version_id": cross_dst_v1_id,
+            "reason": "Promote restricted replacement."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+
+    post_human(
+        format!("{prefix}/knowledge/{cross_src_k_id}/supersede"),
+        json!({
+            "expected_revision": cross_src_active["revision"],
+            "knowledge_version_id": cross_src_v1_id,
+            "replacement_knowledge_id": cross_dst_k_id,
+            "replacement_version_id": cross_dst_v1_id,
+            "expected_replacement_revision": cross_dst_proposed["revision"],
+            "reason": "Supersede with restricted target."
+        }),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Without agent grant on cross_restricted, replaced_by is omitted.
+    let cross_hidden = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{cross_src_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cross_hidden["items"][0]["status"], "superseded");
+    assert!(cross_hidden["items"][0].get("replaced_by").is_none());
+
+    // With active agent grant on cross_restricted, replaced_by is preserved.
+    post_human(
+        format!("{prefix}/projects/{cross_restricted}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["knowledge.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let cross_visible = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{cross_src_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cross_visible["items"][0]["status"], "superseded");
+    assert_eq!(cross_visible["items"][0]["replaced_by"], cross_dst_v1_id);
+
+    // Once the replacement item is archived, replaced_by is omitted again.
+    sqlx::query(
+        "UPDATE aw.knowledge_items SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND knowledge_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&cross_dst_k_id).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+    let cross_archived = json_at(
+        agent_get(
+            &format!("{prefix}/knowledge/{cross_src_k_id}/versions"),
+            &full_token,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cross_archived["items"][0]["status"], "superseded");
+    assert!(cross_archived["items"][0].get("replaced_by").is_none());
 }
 
 fn hex(bytes: &[u8]) -> String {
