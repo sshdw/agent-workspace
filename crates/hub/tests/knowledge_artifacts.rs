@@ -1089,6 +1089,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     verify_list_knowledge(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_list_knowledge_versions(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_get_artifact(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_list_artifacts(&hub, &admin, &workspace, &cookie, &csrf).await;
 }
 
 #[tokio::test]
@@ -3710,6 +3711,733 @@ async fn verify_get_artifact(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
     )
     .await;
     assert_eq!(cross_visible["folder_id"], cross_folder.to_string());
+}
+
+/// Focused Hub/PostgreSQL integration verification for `listArtifacts`
+/// (`GET /v1/workspaces/{workspace_id}/artifacts`).
+async fn verify_list_artifacts(
+    hub: &Hub,
+    admin: &PgPool,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let post_human = |path: String, body: Value, status: StatusCode| async move {
+        let response = hub
+            .client
+            .post(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        json_at(response, status).await
+    };
+    let human_get = |path: &str| {
+        hub.client
+            .get(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", cookie)
+            .send()
+    };
+    let agent_get = |path: &str, token: &str| {
+        hub.client
+            .get(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+    };
+
+    let publish_version =
+        |project_id: Option<&str>, folder_id: Option<&str>, name: &str, bytes: &'static [u8]| {
+            let project_id = project_id.map(str::to_owned);
+            let folder_id = folder_id.map(str::to_owned);
+            let name = name.to_owned();
+            let prefix = prefix.clone();
+            async move {
+                let mut create_body = json!({
+                    "name": name,
+                    "media_type": "text/plain",
+                    "size_bytes": bytes.len().to_string(),
+                    "sha256": hex(&Sha256::digest(bytes)),
+                });
+                if let Some(pid) = project_id {
+                    create_body["project_id"] = json!(pid);
+                }
+                if let Some(fid) = folder_id {
+                    create_body["folder_id"] = json!(fid);
+                }
+                let upload = post_human(
+                    format!("{prefix}/artifact-uploads"),
+                    create_body,
+                    StatusCode::CREATED,
+                )
+                .await;
+                let upload_id = upload["upload_id"].as_str().unwrap().to_owned();
+                let staged = hub
+                    .client
+                    .put(format!(
+                        "{}{prefix}/artifact-uploads/{upload_id}/content",
+                        hub.base
+                    ))
+                    .header("X-AW-Version", "1.0")
+                    .header("Content-Type", "application/octet-stream")
+                    .header("Origin", ORIGIN)
+                    .header("Cookie", cookie)
+                    .header("X-AW-CSRF", csrf)
+                    .header("Idempotency-Key", Uuid::new_v4().to_string())
+                    .body(bytes)
+                    .send()
+                    .await
+                    .unwrap();
+                json_at(staged, StatusCode::OK).await;
+                post_human(
+                    format!("{prefix}/artifact-uploads/{upload_id}/publish"),
+                    json!({}),
+                    StatusCode::CREATED,
+                )
+                .await
+            }
+        };
+
+    let ws_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LA Workspace", "visibility": "workspace", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let restricted_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LA Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_folder_project = post_human(
+        format!("{prefix}/projects"),
+        json!({ "name": "LA Cross Folder Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Unique invitee email for listArtifacts verification.
+    let la_invite = post_human(
+        format!("{prefix}/invitations"),
+        json!({ "email": "la-member@example.test", "role": "member" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let la_accepted = hub
+        .client
+        .post(format!("{}/v1/auth/invitations/accept", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "invite_secret": la_invite["invite_secret"],
+            "email": "la-member@example.test",
+            "password": PASSWORD,
+            "display_name": "LA Member"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let member_cookie = la_accepted.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let la_accepted = json_at(la_accepted, StatusCode::OK).await;
+    let member_csrf = la_accepted["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let member_id = la_accepted["identity"]["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let agent = hub
+        .client
+        .post(format!("{}{prefix}/agents", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &member_cookie)
+        .header("X-AW-CSRF", &member_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "display_name": "la-agent" }))
+        .send()
+        .await
+        .unwrap();
+    let agent_id = json_at(agent, StatusCode::CREATED).await["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let issue_token = |scopes: Value| {
+        let agent_id = agent_id.clone();
+        let member_cookie = member_cookie.clone();
+        let member_csrf = member_csrf.clone();
+        let prefix = prefix.clone();
+        let expires = expires.clone();
+        async move {
+            let response = hub
+                .client
+                .post(format!("{}{prefix}/credentials", hub.base))
+                .header("X-AW-Version", "1.0")
+                .header("Content-Type", "application/json")
+                .header("Origin", ORIGIN)
+                .header("Cookie", &member_cookie)
+                .header("X-AW-CSRF", &member_csrf)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({
+                    "principal_id": agent_id,
+                    "authority": { "scopes": scopes },
+                    "expires_at": expires
+                }))
+                .send()
+                .await
+                .unwrap();
+            json_at(response, StatusCode::CREATED).await["token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let read_token = issue_token(json!(["artifacts.read"])).await;
+    let read_with_tasks_token = issue_token(json!(["artifacts.read", "tasks.read"])).await;
+    let no_read_token = issue_token(json!(["knowledge.read"])).await;
+
+    // 1. Auth & query validation.
+    let unauth = hub
+        .client
+        .get(format!("{}{prefix}/artifacts", hub.base))
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let forbidden = agent_get(&format!("{prefix}/artifacts"), &no_read_token)
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let dual = hub
+        .client
+        .get(format!("{}{prefix}/artifacts", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", cookie)
+        .header("Authorization", format!("Bearer {read_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dual.status(), StatusCode::UNAUTHORIZED);
+
+    for bad_qs in [
+        "?foo=bar",
+        "?sort=oldest",
+        "?folder_id=00000000-0000-0000-0000-000000000000",
+        "?limit=0",
+        "?limit=201",
+        "?limit=abc",
+        "?project_id=not-a-uuid",
+        "?task_id=not-a-uuid",
+    ] {
+        let bad = human_get(&format!("{prefix}/artifacts{bad_qs}"))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "{bad_qs}");
+    }
+
+    // 2. Publish 3 visible artifacts in ws_project + 3 hidden ones (unpublished, archived, all-withdrawn).
+    let a1 = publish_version(Some(&ws_project), None, "la-first.txt", b"la-1").await;
+    let a2 = publish_version(Some(&ws_project), None, "la-second.txt", b"la-2").await;
+    let a3 = publish_version(Some(&ws_project), None, "la-third.txt", b"la-3").await;
+    let a1_id = a1["artifact_id"].as_str().unwrap().to_owned();
+    let a2_id = a2["artifact_id"].as_str().unwrap().to_owned();
+    let a3_id = a3["artifact_id"].as_str().unwrap().to_owned();
+
+    // Unpublished (staging-only).
+    post_human(
+        format!("{prefix}/artifact-uploads"),
+        json!({
+            "project_id": ws_project,
+            "name": "la-unpublished.txt",
+            "media_type": "text/plain",
+            "size_bytes": "4",
+            "sha256": hex(&Sha256::digest(b"stgd"))
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    // Archived artifact.
+    let archived = publish_version(Some(&ws_project), None, "la-archived.txt", b"arch").await;
+    let archived_id = archived["artifact_id"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "UPDATE aw.artifacts SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND artifact_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&archived_id).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+
+    // All-withdrawn artifact.
+    let withdrawn = publish_version(Some(&ws_project), None, "la-withdrawn.txt", b"wdrn").await;
+    let withdrawn_id = withdrawn["artifact_id"].as_str().unwrap().to_owned();
+    let withdrawn_ver = withdrawn["artifact_version_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    post_human(
+        format!("{prefix}/artifacts/{withdrawn_id}/versions/{withdrawn_ver}/tombstone"),
+        json!({ "expected_revision": withdrawn["revision"], "reason": "Withdraw only version." }),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Restricted project artifact (must be excluded before limit/count when unauthorized).
+    let restricted = publish_version(
+        Some(&restricted_project),
+        None,
+        "la-restricted.txt",
+        b"restr",
+    )
+    .await;
+    let restricted_id = restricted["artifact_id"].as_str().unwrap().to_owned();
+
+    // Multi-item ordering (created_at DESC) + limit=1 pagination on ws_project.
+    let p1 = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p1["items"][0]["artifact_id"], a3_id);
+    assert_eq!(
+        p1["items"][0]["current_version_id"],
+        a3["artifact_version_id"]
+    );
+    assert_eq!(p1["items"][0]["status"], "published");
+    let c1 = p1["next_cursor"].as_str().unwrap().to_owned();
+
+    // Tampered cursor -> 400 cursor_invalid.
+    let mut tampered = c1.clone();
+    tampered.pop();
+    tampered.push(if c1.ends_with('a') { 'b' } else { 'a' });
+    let tampered_err = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1&page_cursor={tampered}"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(tampered_err["error"]["code"], "cursor_invalid");
+
+    // Replaying cursor with different limit -> 400 cursor_invalid.
+    let diff_limit = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=2&page_cursor={c1}"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(diff_limit["error"]["code"], "cursor_invalid");
+
+    let p2 = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1&page_cursor={c1}"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["items"][0]["artifact_id"], a2_id);
+    let c2 = p2["next_cursor"].as_str().unwrap().to_owned();
+
+    let p3 = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1&page_cursor={c2}"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(p3["items"].as_array().unwrap().len(), 1);
+    assert_eq!(p3["items"][0]["artifact_id"], a1_id);
+    assert!(p3["next_cursor"].is_null());
+
+    // 3. 2x2 restricted grant matrix + 409 scope_changed.
+    // (d) Neither grant -> excluded from workspace-wide list; explicit project_id -> 404.
+    let ws_list_hidden = json_at(
+        agent_get(&format!("{prefix}/artifacts?limit=200"), &read_token)
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        !ws_list_hidden["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["artifact_id"] == restricted_id)
+    );
+    let explicit_hidden = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={restricted_project}"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(explicit_hidden["error"]["code"], "not_found");
+
+    // (a) Owner-only grant -> still 404 on explicit filter and excluded from list.
+    let owner_grant = post_human(
+        format!("{prefix}/projects/{restricted_project}/grants"),
+        json!({
+            "principal_id": member_id,
+            "authority": { "scopes": ["projects.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let owner_grant_id = owner_grant["project_grant_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={restricted_project}"),
+            &read_token,
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // (c) Both owner + agent grants -> visible in both filtered and workspace-wide list!
+    let agent_grant = post_human(
+        format!("{prefix}/projects/{restricted_project}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["artifacts.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let both_filtered = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={restricted_project}"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(both_filtered["items"].as_array().unwrap().len(), 1);
+    assert_eq!(both_filtered["items"][0]["artifact_id"], restricted_id);
+
+    // Grab a workspace-wide cursor while restricted_project is granted, then revoke owner grant -> 409 scope_changed!
+    let ws_page1 = json_at(
+        agent_get(&format!("{prefix}/artifacts?limit=1"), &read_token)
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let ws_cursor = ws_page1["next_cursor"].as_str().unwrap().to_owned();
+
+    // (b) Agent-only grant (revoke owner grant) -> 404 on explicit filter, and 409 scope_changed on cursor replay.
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants/{owner_grant_id}/revoke"),
+        json!({ "expected_revision": owner_grant["revision"], "reason": "Revoke owner grant." }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={restricted_project}"),
+            &read_token,
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let scope_err = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?limit=1&page_cursor={ws_cursor}"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(scope_err["error"]["code"], "scope_changed");
+
+    // Structured grant rejection -> still 404 even with owner grant restored.
+    post_human(
+        format!("{prefix}/projects/{restricted_project}/grants"),
+        json!({
+            "principal_id": member_id,
+            "authority": { "scopes": ["projects.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_grant_uuid =
+        Uuid::parse_str(agent_grant["project_grant_id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "UPDATE aw.project_grants
+         SET permission_scope = '{\"scopes\":[\"artifacts.read\"],\"task_ids\":[]}'::jsonb
+         WHERE workspace_id = $1 AND grant_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(agent_grant_uuid)
+    .execute(admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={restricted_project}"),
+            &read_token,
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 4. task_id filter: authorized task returns only linked artifact; missing tasks.read or hidden task -> 404.
+    let ws_task = post_human(
+        format!("{prefix}/tasks"),
+        json!({
+            "project_id": ws_project,
+            "title": "LA Filter Task",
+            "description": "Task for artifact list filtering.",
+            "priority": 0,
+            "acceptance_criteria": ["filters by task_id"]
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let ws_task_id = ws_task["task_id"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "INSERT INTO aw.task_artifacts (workspace_id, task_id, artifact_version_id, relation)
+         VALUES ($1, $2, $3, 'output')",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&ws_task_id).unwrap())
+    .bind(Uuid::parse_str(a2["artifact_version_id"].as_str().unwrap()).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+
+    // Agent without tasks.read cannot use task_id filter -> 404 (no task existence disclosure).
+    assert_eq!(
+        agent_get(
+            &format!("{prefix}/artifacts?task_id={ws_task_id}"),
+            &read_token,
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Agent with artifacts.read + tasks.read gets exactly the linked artifact a2.
+    let by_task = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?task_id={ws_task_id}"),
+            &read_with_tasks_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(by_task["items"].as_array().unwrap().len(), 1);
+    assert_eq!(by_task["items"][0]["artifact_id"], a2_id);
+
+    // 5. folder_id redaction on listed items (same-project, archived, cross-project restricted).
+    let same_folder = Uuid::new_v4();
+    let ws_proj_uuid = Uuid::parse_str(&ws_project).unwrap();
+    sqlx::query(
+        "INSERT INTO aw.folders (workspace_id, folder_id, project_id, name)
+         VALUES ($1, $2, $3, 'LA Same Folder')",
+    )
+    .bind(ws_uuid)
+    .bind(same_folder)
+    .bind(ws_proj_uuid)
+    .execute(admin)
+    .await
+    .unwrap();
+    let folder_art = publish_version(
+        Some(&ws_project),
+        Some(&same_folder.to_string()),
+        "la-foldered.txt",
+        b"fld",
+    )
+    .await;
+    let folder_art_id = folder_art["artifact_id"].as_str().unwrap().to_owned();
+    let list_same = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(list_same["items"][0]["artifact_id"], folder_art_id);
+    assert_eq!(list_same["items"][0]["folder_id"], same_folder.to_string());
+
+    // Archived folder -> redacted to null.
+    sqlx::query(
+        "UPDATE aw.folders SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND folder_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(same_folder)
+    .execute(admin)
+    .await
+    .unwrap();
+    let list_archived_folder = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        list_archived_folder["items"][0]["artifact_id"],
+        folder_art_id
+    );
+    assert!(list_archived_folder["items"][0]["folder_id"].is_null());
+
+    // Cross-project restricted folder -> redacted without grant, disclosed with both owner + agent grants.
+    let cross_folder = Uuid::new_v4();
+    let cross_proj_uuid = Uuid::parse_str(&cross_folder_project).unwrap();
+    sqlx::query(
+        "INSERT INTO aw.folders (workspace_id, folder_id, project_id, name)
+         VALUES ($1, $2, $3, 'LA Cross Restricted Folder')",
+    )
+    .bind(ws_uuid)
+    .bind(cross_folder)
+    .bind(cross_proj_uuid)
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE aw.artifacts SET folder_id = $3
+         WHERE workspace_id = $1 AND artifact_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&folder_art_id).unwrap())
+    .bind(cross_folder)
+    .execute(admin)
+    .await
+    .unwrap();
+    let list_cross_hidden = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(list_cross_hidden["items"][0]["folder_id"].is_null());
+
+    post_human(
+        format!("{prefix}/projects/{cross_folder_project}/grants"),
+        json!({
+            "principal_id": member_id,
+            "authority": { "scopes": ["projects.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    post_human(
+        format!("{prefix}/projects/{cross_folder_project}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["artifacts.read"] },
+            "expires_at": expires
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let list_cross_visible = json_at(
+        agent_get(
+            &format!("{prefix}/artifacts?project_id={ws_project}&limit=1"),
+            &read_token,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        list_cross_visible["items"][0]["folder_id"],
+        cross_folder.to_string()
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {

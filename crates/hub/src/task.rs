@@ -923,6 +923,7 @@ enum CollectionRoute {
     Agents,
     Tasks,
     Checkpoints(Uuid),
+    Artifacts,
     Artifact(Uuid),
     ArtifactVersions(Uuid),
     Results(Uuid),
@@ -1077,6 +1078,18 @@ async fn list_checkpoints(
                     CollectionRoute::Checkpoints(page_uuid(&task_id)?),
                 ))
             });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_artifacts(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Artifacts)));
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1236,6 +1249,7 @@ async fn list_page(
             | CollectionRoute::Repositories(_)
             | CollectionRoute::ExternalOperations
             | CollectionRoute::Checkpoints(_)
+            | CollectionRoute::Artifacts
             | CollectionRoute::Artifact(_)
             | CollectionRoute::ArtifactVersions(_)
             | CollectionRoute::Results(_)
@@ -1351,6 +1365,11 @@ fn page_command(
     } else if let CollectionRoute::Checkpoints(id) = route {
         TaskCollection::Checkpoints {
             task_id: *id.as_bytes(),
+        }
+    } else if matches!(route, CollectionRoute::Artifacts) {
+        TaskCollection::Artifacts {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            task_id: params.remove("task_id").map(parse_id).transpose()?,
         }
     } else if let CollectionRoute::Artifact(id) = route {
         TaskCollection::Artifact {

@@ -1193,6 +1193,127 @@ pub(crate) async fn artifact_detail(
     .map_err(task::unavailable)?
     .ok_or(TaskFailure::NotFound)?;
 
+    let body = render_artifact(
+        tx,
+        access,
+        workspace_id,
+        artifact,
+        current_version_id,
+        at,
+        deadline,
+    )
+    .await?;
+    serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)
+}
+
+pub(crate) struct ArtifactPage<'a> {
+    pub workspace: Uuid,
+    pub projects: &'a [Uuid],
+    pub include_workspace_level: bool,
+    pub task_id: Option<Uuid>,
+    pub after: Option<(time::OffsetDateTime, Uuid)>,
+    pub limit: i64,
+}
+
+pub(crate) async fn artifact_page_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    at: time::OffsetDateTime,
+    deadline: &mut time::OffsetDateTime,
+    page: ArtifactPage<'_>,
+) -> Result<(Vec<(time::OffsetDateTime, Uuid, Value)>, bool), TaskFailure> {
+    let rows = sqlx::query(
+        "SELECT a.artifact_id, a.project_id, a.folder_id, a.created_by_principal_id,
+                a.name, a.revision, a.created_at, cv.artifact_version_id
+         FROM aw.artifacts a
+         JOIN LATERAL (
+             SELECT v.artifact_version_id
+             FROM aw.artifact_versions v
+             WHERE v.workspace_id = a.workspace_id
+               AND v.artifact_id = a.artifact_id
+               AND v.withdrawn_at IS NULL
+             ORDER BY v.version DESC
+             LIMIT 1
+         ) cv ON true
+         WHERE a.workspace_id = $1
+           AND a.archived_at IS NULL
+           AND (a.project_id = ANY($2) OR ($3 AND a.project_id IS NULL))
+           AND ($4::uuid IS NULL OR EXISTS (
+               SELECT 1
+               FROM aw.task_artifacts ta
+               JOIN aw.artifact_versions tav
+                 ON tav.workspace_id = ta.workspace_id
+                AND tav.artifact_version_id = ta.artifact_version_id
+               WHERE ta.workspace_id = a.workspace_id
+                 AND ta.task_id = $4
+                 AND tav.artifact_id = a.artifact_id
+                 AND tav.withdrawn_at IS NULL
+           ) OR EXISTS (
+               SELECT 1
+               FROM aw.artifact_uploads au
+               JOIN aw.artifact_versions uav
+                 ON uav.workspace_id = au.workspace_id
+                AND uav.upload_id = au.upload_id
+               WHERE au.workspace_id = a.workspace_id
+                 AND au.artifact_id = a.artifact_id
+                 AND au.task_id = $4
+                 AND au.state = 'published'
+                 AND uav.withdrawn_at IS NULL
+           ))
+           AND ($5::timestamptz IS NULL
+                OR a.created_at < $5
+                OR (a.created_at = $5 AND a.artifact_id > $6))
+         ORDER BY a.created_at DESC, a.artifact_id ASC
+         LIMIT $7",
+    )
+    .bind(page.workspace)
+    .bind(page.projects)
+    .bind(page.include_workspace_level)
+    .bind(page.task_id)
+    .bind(page.after.map(|(created_at, _)| created_at))
+    .bind(page.after.map(|(_, id)| id))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let limit = page.limit as usize;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit));
+    for row in rows.into_iter().take(limit) {
+        let artifact = ArtifactTarget {
+            id: row.try_get(0).map_err(task::unavailable)?,
+            project_id: row.try_get(1).map_err(task::unavailable)?,
+            folder_id: row.try_get(2).map_err(task::unavailable)?,
+            created_by_principal_id: row.try_get(3).map_err(task::unavailable)?,
+            name: row.try_get(4).map_err(task::unavailable)?,
+            revision: row.try_get(5).map_err(task::unavailable)?,
+        };
+        let created_at: time::OffsetDateTime = row.try_get(6).map_err(task::unavailable)?;
+        let current_version_id: Uuid = row.try_get(7).map_err(task::unavailable)?;
+        let body = render_artifact(
+            tx,
+            access,
+            page.workspace,
+            &artifact,
+            current_version_id,
+            at,
+            deadline,
+        )
+        .await?;
+        items.push((created_at, artifact.id, body));
+    }
+    Ok((items, has_more))
+}
+
+async fn render_artifact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    artifact: &ArtifactTarget,
+    current_version_id: Uuid,
+    at: time::OffsetDateTime,
+    deadline: &mut time::OffsetDateTime,
+) -> Result<Value, TaskFailure> {
     let owner_row: Option<(String, Option<Uuid>)> = sqlx::query_as(
         "SELECT kind, owner_principal_id
          FROM aw.principals
@@ -1280,7 +1401,7 @@ pub(crate) async fn artifact_detail(
     if let Some(project_id) = artifact.project_id {
         body["project_id"] = json!(project_id.to_string());
     }
-    serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)
+    Ok(body)
 }
 
 #[allow(clippy::too_many_arguments)]
