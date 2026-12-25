@@ -91,9 +91,12 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
         previous_token: Option<[u8; 16]>,
     ) -> impl Future<Output = Result<IssuedCredential, IdentityError>> + Send;
 
+    /// Revoke one token of the actor, of an agent the actor directly owns, or,
+    /// for a workspace owner, of any principal. Others get `NotFound`.
     fn revoke_credential(
         &self,
         workspace_id: [u8; 16],
+        actor_principal: [u8; 16],
         credential_id: [u8; 16],
     ) -> impl Future<Output = Result<CredentialRow, IdentityError>> + Send;
 

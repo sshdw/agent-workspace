@@ -1410,9 +1410,16 @@ impl Transport<'_> {
         drop(demand);
         let identity = IdentityAdapter::new(db.clone());
         let workspace = *self.workspace.as_bytes();
+        let owner: Uuid = sqlx::query_scalar(
+            "SELECT principal_id FROM aw.memberships WHERE workspace_id = $1 AND role = 'owner'",
+        )
+        .bind(self.workspace)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
         let revoke = tokio::spawn(async move {
             identity
-                .revoke_credential(workspace, *credential_id.as_bytes())
+                .revoke_credential(workspace, *owner.as_bytes(), *credential_id.as_bytes())
                 .await
         });
         self.wait_for_reader(reader, "%workspace_clocks%FOR UPDATE%")
