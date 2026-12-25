@@ -1091,6 +1091,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     verify_get_artifact(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_list_artifacts(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_list_folders(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_upload_readback(&hub, &admin, &workspace, &cookie, &csrf).await;
 }
 
 #[tokio::test]
@@ -4736,6 +4737,305 @@ async fn verify_list_folders(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         .unwrap();
     let orphaned = get(all, agent, StatusCode::OK).await;
     assert!(!orphaned.to_string().contains(&root.to_string()));
+}
+
+async fn verify_upload_readback(
+    hub: &Hub,
+    admin: &PgPool,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let project = mutate(
+        hub,
+        cookie,
+        csrf,
+        &format!("{prefix}/projects"),
+        json!({ "name": "UR Restricted", "visibility": "restricted", "review_policy": {} }),
+        StatusCode::CREATED,
+    )
+    .await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner_id: String = sqlx::query_scalar(
+        "SELECT principal_id::text FROM aw.principals p
+         JOIN aw.human_users u USING (user_id)
+         WHERE p.workspace_id = $1 AND u.login_key = 'owner@example.test'",
+    )
+    .bind(Uuid::parse_str(workspace).unwrap())
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let agent_id = mutate(
+        hub,
+        cookie,
+        csrf,
+        &format!("{prefix}/agents"),
+        json!({ "display_name": "ur-agent" }),
+        StatusCode::CREATED,
+    )
+    .await["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    for principal in [&owner_id, &agent_id] {
+        mutate(
+            hub,
+            cookie,
+            csrf,
+            &format!("{prefix}/projects/{project}/grants"),
+            json!({
+                "principal_id": principal,
+                "authority": { "scopes": ["artifacts.write", "artifacts.read"] },
+                "expires_at": expires
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+    let mut tokens = Vec::new();
+    for scopes in [
+        json!(["artifacts.write"]),
+        json!(["artifacts.write"]),
+        json!(["artifacts.read"]),
+    ] {
+        let token = mutate(
+            hub,
+            cookie,
+            csrf,
+            &format!("{prefix}/credentials"),
+            json!({
+                "principal_id": agent_id,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        tokens.push(token["token"].as_str().unwrap().to_owned());
+    }
+
+    let get = |upload: String, token: Option<String>, status: StatusCode| {
+        let prefix = prefix.clone();
+        async move {
+            let request = hub
+                .client
+                .get(format!("{}{prefix}/artifact-uploads/{upload}", hub.base))
+                .header("X-AW-Version", "1.0");
+            let request = match token {
+                Some(token) => request.header("Authorization", format!("Bearer {token}")),
+                None => request.header("Cookie", cookie),
+            };
+            json_at(request.send().await.unwrap(), status).await
+        }
+    };
+    let creator = Some(tokens[0].clone());
+    let sha = hex(&Sha256::digest(b"body"));
+    let intent = |name: &'static str| {
+        let prefix = prefix.clone();
+        let project = project.clone();
+        let sha = sha.clone();
+        let token = tokens[0].clone();
+        async move {
+            let response = hub
+                .client
+                .post(format!("{}{prefix}/artifact-uploads", hub.base))
+                .header("X-AW-Version", "1.0")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({
+                    "project_id": project,
+                    "name": name,
+                    "media_type": "text/plain",
+                    "size_bytes": "4",
+                    "sha256": sha
+                }))
+                .send()
+                .await
+                .unwrap();
+            json_at(response, StatusCode::CREATED).await["upload_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let stage = |upload: String, bytes: &'static [u8], status: StatusCode| {
+        let prefix = prefix.clone();
+        let token = tokens[0].clone();
+        async move {
+            let response = hub
+                .client
+                .put(format!(
+                    "{}{prefix}/artifact-uploads/{upload}/content",
+                    hub.base
+                ))
+                .header("X-AW-Version", "1.0")
+                .header("Content-Type", "application/octet-stream")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .body(bytes)
+                .send()
+                .await
+                .unwrap();
+            json_at(response, status).await
+        }
+    };
+
+    let upload = intent("ur-main.txt").await;
+    let pending = get(upload.clone(), creator.clone(), StatusCode::OK).await;
+    assert_eq!(pending["upload_id"], upload);
+    assert_eq!(pending["status"], "awaiting_bytes");
+    assert_eq!(pending["expected_size_bytes"], "4");
+    assert_eq!(pending["expected_sha256"], sha);
+    assert_eq!(pending.as_object().unwrap().len(), 5);
+
+    // Private to the exact credential: not another token of the same agent, not
+    // even the workspace owner who holds a grant on the project.
+    for other in [Some(tokens[1].clone()), None] {
+        let hidden = get(upload.clone(), other, StatusCode::NOT_FOUND).await;
+        assert_eq!(hidden["error"]["code"], "not_found");
+    }
+    get(
+        Uuid::new_v4().to_string(),
+        creator.clone(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let denied = get(
+        upload.clone(),
+        Some(tokens[2].clone()),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], "permission_denied");
+
+    stage(upload.clone(), b"body", StatusCode::OK).await;
+    let staged = get(upload.clone(), creator.clone(), StatusCode::OK).await;
+    assert_eq!(staged["status"], "staged");
+
+    let response = hub
+        .client
+        .post(format!(
+            "{}{prefix}/artifact-uploads/{upload}/publish",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {}", tokens[0]))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    json_at(response, StatusCode::CREATED).await;
+    let published = get(upload.clone(), creator.clone(), StatusCode::OK).await;
+    assert_eq!(published["status"], "published");
+    // Expiry applies only to unfinished uploads.
+    sqlx::query(
+        "UPDATE aw.artifact_uploads
+         SET created_at = clock_timestamp() - interval '2 days',
+             expires_at = clock_timestamp() - interval '1 day',
+             finished_at = clock_timestamp()
+         WHERE upload_id = $1",
+    )
+    .bind(Uuid::parse_str(&upload).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+    let published = get(upload.clone(), creator.clone(), StatusCode::OK).await;
+    assert_eq!(published["status"], "published");
+
+    let broken = intent("ur-broken.txt").await;
+    stage(broken.clone(), b"nope", StatusCode::UNPROCESSABLE_ENTITY).await;
+    let failed = get(broken, creator.clone(), StatusCode::OK).await;
+    assert_eq!(failed["status"], "failed");
+
+    let stale = intent("ur-stale.txt").await;
+    sqlx::query(
+        "UPDATE aw.artifact_uploads
+         SET created_at = clock_timestamp() - interval '2 days',
+             expires_at = clock_timestamp() - interval '1 day'
+         WHERE upload_id = $1",
+    )
+    .bind(Uuid::parse_str(&stale).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+    let expired = get(stale, creator.clone(), StatusCode::OK).await;
+    assert_eq!(expired["status"], "expired");
+
+    // A browser session reads its own intent; the agent does not see it.
+    let own = mutate(
+        hub,
+        cookie,
+        csrf,
+        &format!("{prefix}/artifact-uploads"),
+        json!({
+            "project_id": project,
+            "name": "ur-browser.txt",
+            "media_type": "text/plain",
+            "size_bytes": "4",
+            "sha256": sha
+        }),
+        StatusCode::CREATED,
+    )
+    .await["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let browser = get(own.clone(), None, StatusCode::OK).await;
+    assert_eq!(browser["status"], "awaiting_bytes");
+    get(own.clone(), creator.clone(), StatusCode::NOT_FOUND).await;
+
+    // A second sign-in of the same user is a different credential.
+    let login = hub
+        .client
+        .post(format!("{}/v1/auth/login", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Origin", ORIGIN)
+        .json(&json!({ "email": "owner@example.test", "password": PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    let second = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    json_at(login, StatusCode::OK).await;
+    assert_ne!(second, cookie);
+    let response = hub
+        .client
+        .get(format!("{}{prefix}/artifact-uploads/{own}", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", second)
+        .send()
+        .await
+        .unwrap();
+    let hidden = json_at(response, StatusCode::NOT_FOUND).await;
+    assert_eq!(hidden["error"]["code"], "not_found");
+
+    // Losing the grant hides the upload from its own creator.
+    sqlx::query(
+        "UPDATE aw.project_grants SET revoked_at = clock_timestamp()
+         WHERE project_id = $1 AND principal_id = $2",
+    )
+    .bind(Uuid::parse_str(&project).unwrap())
+    .bind(Uuid::parse_str(&agent_id).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+    get(upload, creator, StatusCode::NOT_FOUND).await;
 }
 
 fn hex(bytes: &[u8]) -> String {
