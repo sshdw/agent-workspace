@@ -4652,6 +4652,22 @@ async fn verify_list_folders(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         assert_eq!(missing["error"]["code"], "not_found");
     }
 
+    // Unfiltered pages are full until the last one: hidden rows are excluded
+    // before LIMIT, so a page never comes back short to betray them.
+    let mut walked = Vec::new();
+    let mut path = format!("{prefix}/folders?limit=1");
+    loop {
+        let page = get(path, agent.clone(), StatusCode::OK).await;
+        let items = page["items"].as_array().unwrap();
+        walked.extend(items.iter().cloned());
+        let Some(next) = page["next_cursor"].as_str() else {
+            break;
+        };
+        assert_eq!(items.len(), 1);
+        path = format!("{prefix}/folders?limit=1&page_cursor={next}");
+    }
+    assert_eq!(json!(walked), before["items"]);
+
     // Keyset pagination over the filtered project never counts hidden rows.
     let filtered = format!("{prefix}/folders?project_id={open}&limit=1");
     let first = get(filtered.clone(), agent.clone(), StatusCode::OK).await;
