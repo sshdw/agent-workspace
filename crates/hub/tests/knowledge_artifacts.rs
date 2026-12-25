@@ -1090,6 +1090,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     verify_list_knowledge_versions(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_get_artifact(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_list_artifacts(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_list_folders(&hub, &admin, &workspace, &cookie, &csrf).await;
 }
 
 #[tokio::test]
@@ -4438,6 +4439,287 @@ async fn verify_list_artifacts(
         list_cross_visible["items"][0]["folder_id"],
         cross_folder.to_string()
     );
+}
+
+async fn verify_list_folders(hub: &Hub, admin: &PgPool, workspace: &str, cookie: &str, csrf: &str) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let post_human = |path: String, body: Value, status: StatusCode| async move {
+        mutate(hub, cookie, csrf, &path, body, status).await
+    };
+    let get = |path: String, token: Option<String>, status: StatusCode| async move {
+        let request = hub
+            .client
+            .get(format!("{}{path}", hub.base))
+            .header("X-AW-Version", "1.0");
+        let request = match token {
+            Some(token) => request.header("Authorization", format!("Bearer {token}")),
+            None => request.header("Cookie", cookie),
+        };
+        json_at(request.send().await.unwrap(), status).await
+    };
+
+    let mut projects = Vec::new();
+    for (name, visibility) in [
+        ("LF Open", "workspace"),
+        ("LF Restricted", "restricted"),
+        ("LF Archived", "workspace"),
+    ] {
+        let created = post_human(
+            format!("{prefix}/projects"),
+            json!({ "name": name, "visibility": visibility, "review_policy": {} }),
+            StatusCode::CREATED,
+        )
+        .await;
+        projects.push(created["project_id"].as_str().unwrap().to_owned());
+    }
+    let [open, restricted, gone] = [&projects[0], &projects[1], &projects[2]];
+
+    let invite = post_human(
+        format!("{prefix}/invitations"),
+        json!({ "email": "lf-member@example.test", "role": "member" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let accepted = hub
+        .client
+        .post(format!("{}/v1/auth/invitations/accept", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "invite_secret": invite["invite_secret"],
+            "email": "lf-member@example.test",
+            "password": PASSWORD,
+            "display_name": "LF Member"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let member_cookie = accepted.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let accepted = json_at(accepted, StatusCode::OK).await;
+    let member_csrf = accepted["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let member_id = accepted["identity"]["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let agent_id = mutate(
+        hub,
+        &member_cookie,
+        &member_csrf,
+        &format!("{prefix}/agents"),
+        json!({ "display_name": "lf-agent" }),
+        StatusCode::CREATED,
+    )
+    .await["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let mut tokens = Vec::new();
+    for scopes in [json!(["artifacts.read"]), json!(["knowledge.read"])] {
+        let token = mutate(
+            hub,
+            &member_cookie,
+            &member_csrf,
+            &format!("{prefix}/credentials"),
+            json!({
+                "principal_id": agent_id,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        tokens.push(token["token"].as_str().unwrap().to_owned());
+    }
+    let agent = Some(tokens[0].clone());
+
+    // Folders have no write route yet. Seed rows with fixed creation times older
+    // than any folder left by earlier checks.
+    let ids: [Uuid; 6] = std::array::from_fn(|_| Uuid::new_v4());
+    let [root, hidden, child, loose, archived, in_gone] = ids;
+    let uuid = |value: &str| Uuid::parse_str(value).unwrap();
+    for (id, project, parent, name, day) in [
+        (root, Some(uuid(open)), None, "lf-root", 6),
+        (hidden, Some(uuid(restricted)), Some(root), "lf-hidden", 5),
+        (child, Some(uuid(open)), Some(hidden), "lf-child", 4),
+        (loose, None, Some(root), "lf-loose", 3),
+        (archived, Some(uuid(open)), None, "lf-archived", 2),
+        (in_gone, Some(uuid(gone)), None, "lf-gone", 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.folders
+                 (workspace_id, folder_id, project_id, parent_folder_id, name, created_at)
+             VALUES ($1, $2, $3, $4, $5, make_timestamptz(2001, 1, $6, 0, 0, 0, 'UTC'))",
+        )
+        .bind(ws_uuid)
+        .bind(id)
+        .bind(project)
+        .bind(parent)
+        .bind(name)
+        .bind(day)
+        .execute(admin)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE aw.folders SET archived_at = clock_timestamp() WHERE folder_id = $1")
+        .bind(archived)
+        .execute(admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE aw.projects SET archived_at = clock_timestamp() WHERE project_id = $1")
+        .bind(uuid(gone))
+        .execute(admin)
+        .await
+        .unwrap();
+
+    let seeded = |page: &Value| -> Vec<(String, Value)> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["name"].as_str().unwrap().starts_with("lf-"))
+            .map(|item| {
+                (
+                    item["name"].as_str().unwrap().to_owned(),
+                    item["parent_folder_id"].clone(),
+                )
+            })
+            .collect()
+    };
+    let row = |name: &str, parent: Option<Uuid>| {
+        (name.to_owned(), json!(parent.map(|id| id.to_string())))
+    };
+    let all = format!("{prefix}/folders?limit=200");
+
+    let forbidden = get(all.clone(), Some(tokens[1].clone()), StatusCode::FORBIDDEN).await;
+    assert_eq!(forbidden["error"]["code"], "permission_denied");
+    for bad in ["?sort=oldest", "?task_id=x", "?project_id=nope", "?limit=0"] {
+        get(
+            format!("{prefix}/folders{bad}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    // Without a grant the restricted folder is absent and so is every reference to it.
+    let before = get(all.clone(), agent.clone(), StatusCode::OK).await;
+    assert_eq!(
+        seeded(&before),
+        vec![
+            row("lf-root", None),
+            row("lf-child", None),
+            row("lf-loose", Some(root)),
+        ]
+    );
+    assert!(!before.to_string().contains(&hidden.to_string()));
+    let loose_item = before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["folder_id"] == loose.to_string())
+        .unwrap();
+    assert!(loose_item.get("project_id").is_none());
+    assert_eq!(loose_item["revision"], "1");
+    assert_eq!(loose_item["created_at"], "2001-01-03T00:00:00.000000Z");
+    for unreadable in [
+        restricted.to_string(),
+        gone.to_string(),
+        Uuid::new_v4().to_string(),
+    ] {
+        let missing = get(
+            format!("{prefix}/folders?project_id={unreadable}"),
+            agent.clone(),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        assert_eq!(missing["error"]["code"], "not_found");
+    }
+
+    // Keyset pagination over the filtered project never counts hidden rows.
+    let filtered = format!("{prefix}/folders?project_id={open}&limit=1");
+    let first = get(filtered.clone(), agent.clone(), StatusCode::OK).await;
+    assert_eq!(seeded(&first), vec![row("lf-root", None)]);
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let second = get(
+        format!("{filtered}&page_cursor={cursor}"),
+        agent.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(seeded(&second), vec![row("lf-child", None)]);
+    assert!(second["next_cursor"].is_null());
+
+    // Both the agent and its owner need the grant.
+    for (principal, both) in [(&member_id, false), (&agent_id, true)] {
+        post_human(
+            format!("{prefix}/projects/{restricted}/grants"),
+            json!({
+                "principal_id": principal,
+                "authority": { "scopes": ["artifacts.read"] },
+                "expires_at": expires
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        let listed = get(all.clone(), agent.clone(), StatusCode::OK).await;
+        assert_eq!(listed.to_string().contains(&hidden.to_string()), both);
+    }
+    let after = get(all.clone(), agent.clone(), StatusCode::OK).await;
+    assert_eq!(
+        seeded(&after),
+        vec![
+            row("lf-root", None),
+            row("lf-hidden", Some(root)),
+            row("lf-child", Some(hidden)),
+            row("lf-loose", Some(root)),
+        ]
+    );
+    // A parent in another readable project stays visible under a project filter.
+    let cross = get(
+        format!("{prefix}/folders?project_id={open}"),
+        agent.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        seeded(&cross),
+        vec![row("lf-root", None), row("lf-child", Some(hidden))]
+    );
+
+    // The new grants changed authority, so the earlier cursor is stale.
+    let stale = get(
+        format!("{filtered}&page_cursor={cursor}"),
+        agent.clone(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], "scope_changed");
+
+    // An archived parent is not disclosed either.
+    sqlx::query("UPDATE aw.folders SET archived_at = clock_timestamp() WHERE folder_id = $1")
+        .bind(root)
+        .execute(admin)
+        .await
+        .unwrap();
+    let orphaned = get(all, agent, StatusCode::OK).await;
+    assert!(!orphaned.to_string().contains(&root.to_string()));
 }
 
 fn hex(bytes: &[u8]) -> String {

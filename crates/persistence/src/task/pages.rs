@@ -106,6 +106,7 @@ impl Page {
                 oldest,
             } => json!(["tasks", project_id, status, agent_id, oldest]),
             TaskCollection::Checkpoints { task_id } => json!(["checkpoints", task_id]),
+            TaskCollection::Folders { project_id } => json!(["folders", project_id]),
             TaskCollection::Artifacts {
                 project_id,
                 task_id,
@@ -191,7 +192,8 @@ impl Page {
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
                 &[Action::KnowledgeRead]
             }
-            TaskCollection::Artifacts { .. }
+            TaskCollection::Folders { .. }
+            | TaskCollection::Artifacts { .. }
             | TaskCollection::Artifact { .. }
             | TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
             TaskCollection::Search { .. } => &[Action::WorkspaceRead],
@@ -293,7 +295,9 @@ impl Page {
         // Unsupported task-specific policy is not an implicit grant. Reject
         // nonempty scope equally on list rows, direct targets and linked IDs.
         let filter = match &self.target {
-            TaskCollection::Projects => None,
+            // Folders gate every project, so that a parent in another project is
+            // judged by the same set as the listed rows. The filter applies below.
+            TaskCollection::Projects | TaskCollection::Folders { .. } => None,
             TaskCollection::Artifact { .. } => artifact_detail
                 .as_ref()
                 .and_then(|target| target.project_id),
@@ -501,6 +505,22 @@ impl Page {
                 &json!(git_task_projects),
             )?);
         }
+        let folder_project = match self.target {
+            TaskCollection::Folders { project_id } => project_id.map(uuid_of),
+            _ => None,
+        };
+        if folder_project.is_some_and(|id| !projects.contains(&id)) {
+            return Err(TaskFailure::NotFound);
+        }
+        let include_workspace_folders = matches!(self.target, TaskCollection::Folders { .. })
+            && disclosure::evaluate_workspace_visibility(access, &[Action::ArtifactsRead])
+                == Gate::Allowed;
+        if matches!(self.target, TaskCollection::Folders { .. }) {
+            authority.update(&fingerprint(
+                "folders-workspace",
+                &json!(include_workspace_folders),
+            )?);
+        }
         let include_workspace_artifacts = matches!(self.target, TaskCollection::Artifacts { .. })
             && filter.is_none()
             && disclosure::evaluate_workspace_visibility(access, &[Action::ArtifactsRead])
@@ -664,6 +684,29 @@ impl Page {
                 } else {
                     results(tx, &page, after, task_id, until).await
                 }
+            }
+            TaskCollection::Folders { .. } => {
+                let until = cursor_until(after.as_ref(), self.agent_cursor_until, at)?;
+                *deadline = (*deadline).min(until);
+                let (rows, has_more) = crate::artifact::folder_page_rows(
+                    tx,
+                    crate::artifact::FolderPage {
+                        workspace: self.workspace,
+                        projects: &projects,
+                        include_workspace_level: include_workspace_folders,
+                        project_id: folder_project,
+                        after: after.map(|key| (key.1, key.2)),
+                        limit: self.limit,
+                    },
+                )
+                .await?;
+                let mut last = None;
+                let mut items = Vec::with_capacity(rows.len());
+                for (created_at, id, body) in rows {
+                    last = Some(Key(timestamp_micros(until), created_at, id));
+                    items.push(body);
+                }
+                Ok(page.finish(items, if has_more { last.as_ref() } else { None }))
             }
             TaskCollection::Artifacts { task_id, .. } => {
                 let until = cursor_until(after.as_ref(), self.agent_cursor_until, at)?;

@@ -1,8 +1,8 @@
 # ADR-0006 — Folder creation time
 
-- Status: proposed, pending owner approval of migration 9
+- Status: approved; the owner approved merging migration 9 ([PR #51](https://github.com/sshdw/agent-workspace/pull/51))
 - Owner: Product owner
-- Revision: 1
+- Revision: 2
 - Date: 2026-12-25
 - Requirements: [API schema `Folder`](../../03-contracts/schemas/api.schema.json), [database schema contract](../../03-contracts/DATABASE-SCHEMA.md), [change control](../../00-governance/CHANGE-CONTROL.md)
 

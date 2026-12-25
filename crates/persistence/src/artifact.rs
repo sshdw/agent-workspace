@@ -1206,6 +1206,77 @@ pub(crate) async fn artifact_detail(
     serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)
 }
 
+pub(crate) struct FolderPage<'a> {
+    pub workspace: Uuid,
+    /// Every project the actor may read, independent of the requested filter.
+    pub projects: &'a [Uuid],
+    pub include_workspace_level: bool,
+    pub project_id: Option<Uuid>,
+    pub after: Option<(time::OffsetDateTime, Uuid)>,
+    pub limit: i64,
+}
+
+pub(crate) async fn folder_page_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    page: FolderPage<'_>,
+) -> Result<(Vec<(time::OffsetDateTime, Uuid, Value)>, bool), TaskFailure> {
+    // A parent the actor cannot read is reported as absent: the self-join applies
+    // the same live-and-visible predicate that admits a listed folder.
+    let rows = sqlx::query(
+        "SELECT f.folder_id, f.project_id, f.name, f.revision, f.created_at,
+                parent.folder_id AS parent_folder_id
+         FROM aw.folders f
+         LEFT JOIN aw.folders parent
+           ON parent.workspace_id = f.workspace_id
+          AND parent.folder_id = f.parent_folder_id
+          AND parent.archived_at IS NULL
+          AND (parent.project_id = ANY($2) OR ($3 AND parent.project_id IS NULL))
+         WHERE f.workspace_id = $1
+           AND f.archived_at IS NULL
+           AND (f.project_id = ANY($2) OR ($3 AND f.project_id IS NULL))
+           AND ($4::uuid IS NULL OR f.project_id = $4)
+           AND ($5::timestamptz IS NULL
+                OR f.created_at < $5
+                OR (f.created_at = $5 AND f.folder_id > $6))
+         ORDER BY f.created_at DESC, f.folder_id ASC
+         LIMIT $7",
+    )
+    .bind(page.workspace)
+    .bind(page.projects)
+    .bind(page.include_workspace_level)
+    .bind(page.project_id)
+    .bind(page.after.map(|(created_at, _)| created_at))
+    .bind(page.after.map(|(_, id)| id))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let limit = page.limit as usize;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit));
+    for row in rows.into_iter().take(limit) {
+        let id: Uuid = row.try_get("folder_id").map_err(task::unavailable)?;
+        let created_at: time::OffsetDateTime =
+            row.try_get("created_at").map_err(task::unavailable)?;
+        let project_id: Option<Uuid> = row.try_get("project_id").map_err(task::unavailable)?;
+        let parent: Option<Uuid> = row.try_get("parent_folder_id").map_err(task::unavailable)?;
+        let name: String = row.try_get("name").map_err(task::unavailable)?;
+        let revision: i64 = row.try_get("revision").map_err(task::unavailable)?;
+        let mut body = json!({
+            "folder_id": id.to_string(),
+            "name": name,
+            "revision": revision.to_string(),
+            "created_at": task::format_ts(created_at),
+            "parent_folder_id": parent.map(|id| id.to_string()),
+        });
+        if let Some(project_id) = project_id {
+            body["project_id"] = json!(project_id.to_string());
+        }
+        items.push((created_at, id, body));
+    }
+    Ok((items, has_more))
+}
+
 pub(crate) struct ArtifactPage<'a> {
     pub workspace: Uuid,
     pub projects: &'a [Uuid],
