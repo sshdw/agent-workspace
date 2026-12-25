@@ -32,6 +32,7 @@ pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route("/v1/workspaces/{workspace_id}/negotiate", post(negotiate))
         .route("/v1/workspaces/{workspace_id}/inbox", get(list_inbox))
+        .route("/v1/workspaces/{workspace_id}/groups", get(list_groups))
         .route("/v1/workspaces/{workspace_id}/tasks", get(list_tasks).post(create_task))
         .route(
             "/v1/workspaces/{workspace_id}/available-tasks",
@@ -933,6 +934,7 @@ enum CollectionRoute {
     Checkpoint(Uuid, Uuid),
     ArtifactUpload(Uuid),
     Folders,
+    Groups,
     Artifacts,
     Artifact(Uuid),
     ArtifactVersions(Uuid),
@@ -1110,6 +1112,18 @@ pub(super) async fn get_agent_session(
             ))
         },
     );
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_groups(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Groups)));
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1362,6 +1376,7 @@ async fn list_page(
             | CollectionRoute::AgentSession(..)
             | CollectionRoute::ArtifactUpload(_)
             | CollectionRoute::Folders
+            | CollectionRoute::Groups
             | CollectionRoute::Artifacts
             | CollectionRoute::Artifact(_)
             | CollectionRoute::ArtifactVersions(_)
@@ -1417,6 +1432,8 @@ fn page_command(
         TaskCollection::Inbox
     } else if matches!(route, CollectionRoute::Projects) {
         TaskCollection::Projects
+    } else if matches!(route, CollectionRoute::Groups) {
+        TaskCollection::Groups
     } else if let CollectionRoute::Project(project_id) = route {
         TaskCollection::Project {
             project_id: *project_id.as_bytes(),
