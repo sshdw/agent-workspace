@@ -283,6 +283,17 @@ pub enum TaskCollection {
     },
     Groups,
     Subscriptions,
+    Messages {
+        project_id: Option<[u8; 16]>,
+        task_id: Option<[u8; 16]>,
+        /// Exclusive upper and inclusive lower UTC bounds, as received.
+        before: Option<String>,
+        after: Option<String>,
+        oldest: bool,
+    },
+    Message {
+        message_id: [u8; 16],
+    },
     Credentials,
     Artifacts {
         project_id: Option<[u8; 16]>,

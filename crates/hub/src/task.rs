@@ -32,6 +32,11 @@ pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route("/v1/workspaces/{workspace_id}/negotiate", post(negotiate))
         .route("/v1/workspaces/{workspace_id}/inbox", get(list_inbox))
+        .route("/v1/workspaces/{workspace_id}/messages", get(list_messages))
+        .route(
+            "/v1/workspaces/{workspace_id}/messages/{message_id}",
+            get(get_message),
+        )
         .route("/v1/workspaces/{workspace_id}/groups", get(list_groups))
         .route(
             "/v1/workspaces/{workspace_id}/subscriptions",
@@ -940,6 +945,8 @@ enum CollectionRoute {
     Folders,
     Groups,
     Subscriptions,
+    Messages,
+    Message(Uuid),
     Credentials,
     Artifacts,
     Artifact(Uuid),
@@ -1142,6 +1149,35 @@ async fn list_subscriptions(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Subscriptions)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_messages(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Messages)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn get_message(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace, message))| {
+                Ok((
+                    page_uuid(&workspace)?,
+                    CollectionRoute::Message(page_uuid(&message)?),
+                ))
+            });
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1408,6 +1444,8 @@ async fn list_page(
             | CollectionRoute::Folders
             | CollectionRoute::Groups
             | CollectionRoute::Subscriptions
+            | CollectionRoute::Messages
+            | CollectionRoute::Message(_)
             | CollectionRoute::Credentials
             | CollectionRoute::Artifacts
             | CollectionRoute::Artifact(_)
@@ -1468,6 +1506,22 @@ fn page_command(
         TaskCollection::Groups
     } else if matches!(route, CollectionRoute::Subscriptions) {
         TaskCollection::Subscriptions
+    } else if matches!(route, CollectionRoute::Messages) {
+        TaskCollection::Messages {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            task_id: params.remove("task_id").map(parse_id).transpose()?,
+            before: params.remove("before").map(percent_decode).transpose()?,
+            after: params.remove("after").map(percent_decode).transpose()?,
+            oldest: match params.remove("sort") {
+                None | Some("default") => false,
+                Some("oldest") => true,
+                _ => return Err(invalid),
+            },
+        }
+    } else if let CollectionRoute::Message(id) = route {
+        TaskCollection::Message {
+            message_id: *id.as_bytes(),
+        }
     } else if matches!(route, CollectionRoute::Credentials) {
         TaskCollection::Credentials
     } else if let CollectionRoute::Project(project_id) = route {
@@ -1626,6 +1680,7 @@ fn page_command(
             | CollectionRoute::Checkpoint(..)
             | CollectionRoute::Agent(_)
             | CollectionRoute::AgentSession(..)
+            | CollectionRoute::Message(_)
     ) {
         (1, None)
     } else {
