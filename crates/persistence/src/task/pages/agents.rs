@@ -2,6 +2,8 @@
 //! child policy or verified process capability; never infer either from a name,
 //! credential scope or reported session manifest.
 use super::*;
+use crate::identity::ts;
+use aw_application::task::SESSION_VERSION;
 
 /// Resolve the existing project policy *for agents.read*, not tasks.read.
 /// A project filter is not a grant to enumerate another user's agents.
@@ -13,41 +15,35 @@ async fn filter_project(
     at: OffsetDateTime,
     deadline: &mut OffsetDateTime,
 ) -> Result<(), TaskFailure> {
-    let visibility: Option<String> = sqlx::query_scalar(
-        "SELECT visibility FROM aw.projects WHERE workspace_id=$1 AND project_id=$2 AND archived_at IS NULL",
-    ).bind(workspace).bind(project).fetch_optional(&mut **tx).await.map_err(unavailable)?;
-    match visibility.as_deref() {
-        Some("workspace") => return Ok(()),
-        Some("restricted") => (),
-        _ => return Err(TaskFailure::NotFound),
-    }
-    let principal = actor.owner_principal_id.unwrap_or(actor.principal_id);
-    let grants: Vec<(Value, Option<Uuid>, Option<OffsetDateTime>)> = sqlx::query_as(
-        "SELECT permission_scope, parent_grant_id, expires_at FROM aw.project_grants
-         WHERE workspace_id=$1 AND project_id=$2 AND principal_id=$3 AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > $4)",
+    disclosure::gate_project_actions(
+        tx,
+        actor,
+        workspace,
+        project,
+        &[Action::AgentsRead],
+        at,
+        deadline,
+    )
+    .await?;
+    let grants: Vec<(Value, Option<Uuid>)> = sqlx::query_as(
+        "SELECT permission_scope, parent_grant_id FROM aw.project_grants
+         WHERE workspace_id=$1 AND project_id=$2
+           AND (principal_id=$3 OR principal_id=$4) AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > $5)",
     )
     .bind(workspace)
     .bind(project)
-    .bind(principal)
+    .bind(actor.principal_id)
+    .bind(actor.owner_principal_id)
     .bind(at)
     .fetch_all(&mut **tx)
     .await
     .map_err(unavailable)?;
     if grants
         .iter()
-        .any(|(v, parent, _)| parent.is_some() || !action_list_only(v))
+        .any(|(v, parent)| parent.is_some() || !action_list_only(v))
     {
         return Err(TaskFailure::NotFound);
-    }
-    let expiry = grants
-        .iter()
-        .filter(|(v, _, _)| access::grant_covers(&read_scopes(v), Action::AgentsRead))
-        .map(|(_, _, expiry)| *expiry)
-        .max_by_key(|e| (e.is_none(), *e))
-        .ok_or(TaskFailure::NotFound)?;
-    if let Some(expiry) = expiry {
-        *deadline = (*deadline).min(expiry);
     }
     Ok(())
 }
@@ -69,11 +65,18 @@ pub(super) async fn project(
     query: &Page,
     tx: &mut Transaction<'_, Postgres>,
     actor: &Access,
-    project: Option<Uuid>,
     at: OffsetDateTime,
     deadline: &mut OffsetDateTime,
     authority: Hmac<Sha256>,
 ) -> Result<String, TaskFailure> {
+    // A single read applies the same row predicate as the list.
+    let (project, only) = match query.target {
+        TaskCollection::Agents { project_id } => (project_id.map(uuid_of), None),
+        TaskCollection::Agent { agent_id }
+        | TaskCollection::AgentSessions { agent_id }
+        | TaskCollection::AgentSession { agent_id, .. } => (None, Some(uuid_of(agent_id))),
+        _ => return Err(TaskFailure::InvalidRequest),
+    };
     if let Some(project) = project {
         filter_project(tx, query.workspace, actor, project, at, deadline).await?;
     }
@@ -90,6 +93,12 @@ pub(super) async fn project(
         .transpose()?;
     let mut until = cursor_until(query, after.as_ref(), at)?;
     *deadline = (*deadline).min(until);
+    // A session cursor seeks over session IDs, never over the owning agent.
+    let sessions_of = matches!(
+        query.target,
+        TaskCollection::AgentSessions { .. } | TaskCollection::AgentSession { .. }
+    );
+    let agent_after = after.as_ref().filter(|_| !sessions_of).map(|key| key.2);
     // Current direct ownership/self is the same safe relationship used by the
     // existing task assignee filter. Do not expand private owners or descend
     // through a lineage whose delegation closure cannot yet be established.
@@ -118,9 +127,11 @@ pub(super) async fn project(
            AND ((p.owner_principal_id=$2 AND $3) OR (a.agent_id=$2 AND NOT $3))
            AND ($4::uuid IS NULL OR g.linked)
            AND ($6::uuid IS NULL OR a.agent_id > $6)
+           AND ($8::uuid IS NULL OR a.agent_id = $8)
          ORDER BY a.agent_id LIMIT $7",
     ).bind(query.workspace).bind(actor.principal_id).bind(actor.kind==PrincipalKind::Human)
-     .bind(project).bind(at).bind(after.map(|key| key.2)).bind(query.limit+1)
+     .bind(project).bind(at).bind(agent_after).bind(query.limit+1)
+     .bind(only)
      .fetch_all(&mut **tx).await.map_err(unavailable)?;
     let more = rows.len() > query.limit as usize;
     let mut items = Vec::new();
@@ -134,6 +145,14 @@ pub(super) async fn project(
             until = until.min(expiry);
         }
     }
+    if sessions_of {
+        // Sessions are readable exactly when getAgent would disclose the agent.
+        if rows.is_empty() {
+            return Err(TaskFailure::NotFound);
+        }
+        let agent = only.ok_or(TaskFailure::InvalidRequest)?;
+        return sessions(query, tx, &page, agent, after, until, at, deadline).await;
+    }
     for row in rows.into_iter().take(query.limit as usize) {
         let id: Uuid = row.try_get("agent_id").map_err(unavailable)?;
         items.push(json!({
@@ -145,6 +164,97 @@ pub(super) async fn project(
             "authority":{"scopes":[]}, "capabilities":[]
         }));
         last = Some(Key(0, until, id));
+    }
+    if only.is_some() {
+        // Hidden and unknown agents are indistinguishable.
+        return items
+            .pop()
+            .map(|item| item.to_string())
+            .ok_or(TaskFailure::NotFound);
+    }
+    Ok(page.finish(items, if more { last.as_ref() } else { None }))
+}
+
+/// Project recorded sessions. The stored manifest is the client's raw request,
+/// not a negotiated result, and no heartbeat observes presence yet, so neither
+/// is turned into a claim. Lifecycle follows the session end and the validity of
+/// the credential that bounds it.
+#[allow(clippy::too_many_arguments)]
+async fn sessions(
+    query: &Page,
+    tx: &mut Transaction<'_, Postgres>,
+    page: &BoundPage<'_>,
+    agent: Uuid,
+    after: Option<Key>,
+    until: OffsetDateTime,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<String, TaskFailure> {
+    let only = match query.target {
+        TaskCollection::AgentSession { session_id, .. } => Some(uuid_of(session_id)),
+        _ => None,
+    };
+    let rows = sqlx::query(
+        "SELECT s.session_id, s.capability_revision::bigint AS revision, s.last_seen_at,
+                s.ended_at, t.revoked_at, t.expires_at
+         FROM aw.agent_sessions s JOIN aw.api_tokens t
+           ON (t.workspace_id,t.principal_id,t.api_token_id)
+              =(s.workspace_id,s.agent_id,s.api_token_id)
+         WHERE s.workspace_id=$1 AND s.agent_id=$2
+           AND ($3::uuid IS NULL OR s.session_id > $3)
+           AND ($4::uuid IS NULL OR s.session_id = $4)
+         ORDER BY s.session_id LIMIT $5",
+    )
+    .bind(query.workspace)
+    .bind(agent)
+    .bind(after.map(|key| key.2))
+    .bind(only)
+    .bind(query.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let more = rows.len() > query.limit as usize;
+    let mut items = Vec::new();
+    let mut last = None;
+    for row in rows.into_iter().take(query.limit as usize) {
+        let id: Uuid = row.try_get("session_id").map_err(unavailable)?;
+        let ended: Option<OffsetDateTime> = row.try_get("ended_at").map_err(unavailable)?;
+        let revoked: Option<OffsetDateTime> = row.try_get("revoked_at").map_err(unavailable)?;
+        let expires: OffsetDateTime = row.try_get("expires_at").map_err(unavailable)?;
+        let lifecycle = if ended.is_some() || revoked.is_some() {
+            "stopped"
+        } else if expires <= at {
+            "expired"
+        } else {
+            *deadline = (*deadline).min(expires);
+            "active"
+        };
+        // The contract requires an observation time; never substitute one.
+        let seen: Option<OffsetDateTime> = row.try_get("last_seen_at").map_err(unavailable)?;
+        let mut item = json!({
+            "session_id": id,
+            "agent_id": agent,
+            "revision": row.try_get::<i64,_>("revision").map_err(unavailable)?.to_string(),
+            "presence": "unknown",
+            "lifecycle": lifecycle,
+            "capabilities": {
+                "selected_version": SESSION_VERSION,
+                "capabilities": {},
+                "deployment_incarnation": query.incarnation,
+            },
+            "last_seen_at": ts(seen.ok_or(TaskFailure::Unavailable)?),
+        });
+        if let Some(ended) = ended {
+            item["ended_at"] = json!(ts(ended));
+        }
+        items.push(item);
+        last = Some(Key(0, until, id));
+    }
+    if only.is_some() {
+        return items
+            .pop()
+            .map(|item| item.to_string())
+            .ok_or(TaskFailure::NotFound);
     }
     Ok(page.finish(items, if more { last.as_ref() } else { None }))
 }

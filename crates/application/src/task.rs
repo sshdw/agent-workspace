@@ -217,10 +217,34 @@ pub struct CreateTask {
     pub unsupported: bool,
 }
 
-/// Collection reads share the same read fence, not the ready-work eligibility filter.
+/// The only protocol version the Hub selects when it opens an agent session.
+pub const SESSION_VERSION: &str = "1.0";
+
+/// Judge the contract versions a client offers in a `Negotiation`.
+pub fn check_versions(versions: &[String]) -> Result<(), TaskFailure> {
+    if versions.is_empty()
+        || versions
+            .iter()
+            .any(|version| !version.starts_with("1.") || version.len() > 8)
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    if !versions.iter().any(|version| version == SESSION_VERSION) {
+        return Err(TaskFailure::VersionUnsupported);
+    }
+    Ok(())
+}
+
+/// These reads share the same disclosure fence.
 pub enum TaskCollection {
     Inbox,
     Projects,
+    Project {
+        project_id: [u8; 16],
+    },
+    Repositories {
+        project_id: [u8; 16],
+    },
     ExternalOperations {
         project_id: Option<[u8; 16]>,
         task_id: Option<[u8; 16]>,
@@ -228,17 +252,76 @@ pub enum TaskCollection {
     Agents {
         project_id: Option<[u8; 16]>,
     },
+    Agent {
+        agent_id: [u8; 16],
+    },
+    AgentSessions {
+        agent_id: [u8; 16],
+    },
+    AgentSession {
+        agent_id: [u8; 16],
+        session_id: [u8; 16],
+    },
     Tasks {
         project_id: Option<[u8; 16]>,
         status: Option<String>,
         agent_id: Option<[u8; 16]>,
         oldest: bool,
     },
+    Checkpoints {
+        task_id: [u8; 16],
+    },
+    Checkpoint {
+        task_id: [u8; 16],
+        checkpoint_id: [u8; 16],
+    },
+    ArtifactUpload {
+        upload_id: [u8; 16],
+    },
+    Folders {
+        project_id: Option<[u8; 16]>,
+    },
+    Groups,
+    Subscriptions,
+    Messages {
+        project_id: Option<[u8; 16]>,
+        task_id: Option<[u8; 16]>,
+        /// Exclusive upper and inclusive lower UTC bounds, as received.
+        before: Option<String>,
+        after: Option<String>,
+        oldest: bool,
+    },
+    Message {
+        message_id: [u8; 16],
+    },
+    Credentials,
+    Artifacts {
+        project_id: Option<[u8; 16]>,
+        task_id: Option<[u8; 16]>,
+    },
+    Artifact {
+        artifact_id: [u8; 16],
+    },
+    ArtifactVersions {
+        artifact_id: [u8; 16],
+    },
+    Results {
+        task_id: [u8; 16],
+    },
     Reviews {
         task_id: [u8; 16],
     },
     Recoveries {
         task_id: [u8; 16],
+    },
+    Knowledge {
+        project_id: Option<[u8; 16]>,
+        kind: Option<String>,
+        status: Option<String>,
+        oldest: bool,
+    },
+    KnowledgeVersions {
+        knowledge_id: [u8; 16],
     },
     /// Search authorized titles/content through the same finite-disclosure fence.
     Search {
@@ -380,6 +463,40 @@ pub struct StartTask {
     pub context_version: String,
 }
 
+/// `release` ends the attempt through recovery instead of keeping it blocked.
+pub struct BlockTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub reason: String,
+    pub release: bool,
+}
+
+pub struct UnblockTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub context_version: String,
+    pub reason: Option<String>,
+}
+
+pub struct FailTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub reason: String,
+    pub checkpoint_id: Option<[u8; 16]>,
+}
+
 pub struct PublishResult {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -475,6 +592,65 @@ pub struct EventPoll {
     pub cursor: Option<String>,
     pub last_event_id: Option<String>,
     pub cursor_key: [u8; 32],
+}
+
+/// Receipt, reading and processing are independent facts about one delivery. None
+/// implies another. Processing names the event that the delivery requires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InboxMark {
+    Delivered,
+    Read,
+    Acknowledged { event_id: [u8; 16] },
+}
+
+pub struct MarkInbox {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub inbox_item_id: [u8; 16],
+    pub expected_revision: i64,
+    pub mark: InboxMark,
+}
+
+/// `Selected` names the events by the listed targets and types.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventScope {
+    Selected,
+    AllAuthorized,
+}
+
+impl EventScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Selected => "selected",
+            Self::AllAuthorized => "all_authorized",
+        }
+    }
+}
+
+pub struct SubscriptionTarget {
+    pub kind: String,
+    pub id: [u8; 16],
+    pub project_id: Option<[u8; 16]>,
+    pub revision: Option<i64>,
+}
+
+pub struct Subscribe {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub targets: Vec<SubscriptionTarget>,
+    pub event_types: Vec<String>,
+    pub event_scope: EventScope,
+}
+
+pub struct Unsubscribe {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub subscription_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
 }
 
 pub trait TaskStore: Clone + Send + Sync + 'static {
@@ -601,6 +777,21 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
         command: ReleaseLease,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
+    fn block_task(
+        &self,
+        command: BlockTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn unblock_task(
+        &self,
+        command: UnblockTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn fail_task(
+        &self,
+        command: FailTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
     fn get_recovery(
         &self,
         command: ReadRecovery,
@@ -614,5 +805,20 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn poll_events(
         &self,
         command: EventPoll,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn subscribe(
+        &self,
+        command: Subscribe,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn unsubscribe(
+        &self,
+        command: Unsubscribe,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn mark_inbox(
+        &self,
+        command: MarkInbox,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

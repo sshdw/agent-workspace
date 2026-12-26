@@ -10,6 +10,55 @@ pub struct ArtifactOwnership {
     pub generation: i64,
 }
 
+pub struct CreateFolder {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub name: String,
+    pub project_id: Option<[u8; 16]>,
+    pub parent_folder_id: Option<[u8; 16]>,
+}
+
+pub struct UpdateFolder {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub folder_id: [u8; 16],
+    pub expected_revision: i64,
+    pub name: Option<String>,
+    /// `None` keeps the parent. `Some(None)` moves the folder to the root of its scope.
+    pub parent_folder_id: Option<Option<[u8; 16]>>,
+}
+
+pub struct ArchiveFolder {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub folder_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
+pub struct UpdateArtifact {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub artifact_id: [u8; 16],
+    pub expected_revision: i64,
+    pub name: Option<String>,
+    /// `None` keeps the folder. `Some(None)` takes the artifact out of its folder.
+    pub folder_id: Option<Option<[u8; 16]>>,
+}
+
+pub struct ArchiveArtifact {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub artifact_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 pub struct CreateUpload {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -45,6 +94,14 @@ pub struct PublishUpload {
     pub expected_task_revision: Option<i64>,
 }
 
+pub struct AbortUpload {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub upload_id: [u8; 16],
+    pub reason: String,
+}
+
 pub struct ReadArtifact {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -67,6 +124,31 @@ pub struct Download {
 }
 
 pub trait ArtifactStore: Clone + Send + Sync + 'static {
+    fn create_folder(
+        &self,
+        command: CreateFolder,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn update_folder(
+        &self,
+        command: UpdateFolder,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn archive_folder(
+        &self,
+        command: ArchiveFolder,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn update_artifact(
+        &self,
+        command: UpdateArtifact,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn archive_artifact(
+        &self,
+        command: ArchiveArtifact,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
     fn create_upload(
         &self,
         command: CreateUpload,
@@ -80,6 +162,11 @@ pub trait ArtifactStore: Clone + Send + Sync + 'static {
     fn publish(
         &self,
         command: PublishUpload,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn abort_upload(
+        &self,
+        command: AbortUpload,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn read_version(

@@ -48,6 +48,7 @@ pub(crate) async fn replay_authorized(
             .get("knowledge_id")
             .or_else(|| value.get("artifact_id"))
             .or_else(|| value.get("upload_id"))
+            .or_else(|| value.get("folder_id"))
             .and_then(Value::as_str)
             .and_then(|text| Uuid::parse_str(text).ok());
         if let Some(id) = id {
@@ -60,20 +61,23 @@ pub(crate) async fn replay_authorized(
                  UNION ALL
                  SELECT a.project_id FROM aw.artifact_uploads u
                  JOIN aw.artifacts a ON a.workspace_id = u.workspace_id AND a.artifact_id = u.artifact_id
-                 WHERE u.workspace_id = $1 AND u.upload_id = $2",
+                 WHERE u.workspace_id = $1 AND u.upload_id = $2
+                 UNION ALL
+                 SELECT project_id FROM aw.folders
+                 WHERE workspace_id = $1 AND folder_id = $2",
             )
             .bind(workspace_id)
             .bind(id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(task::unavailable)?;
-            if let Some(project_id) = project.flatten() {
-                task::apply_gate(
-                    task::gate_project(tx, access, workspace_id, project_id, action, at).await?,
-                )?;
-            } else if project.is_none() || !access.allows(action) {
+            let Some(project_id) = project else {
                 return Err(TaskFailure::NotFound);
-            }
+            };
+            task::apply_gate(
+                task::disclosure::gate_scope(tx, access, workspace_id, project_id, action, at)
+                    .await?,
+            )?;
         }
     }
     Ok(Some(prior))
@@ -129,7 +133,7 @@ pub(crate) async fn commit(
     .await
     .map_err(task::unavailable)?;
     if effect.succeeded
-        && let (Some(project_id), Some(event_type)) = (effect.project_id, effect.event_type)
+        && let Some(event_type) = effect.event_type
     {
         let facts = [Fact {
             event_type,
@@ -142,7 +146,7 @@ pub(crate) async fn commit(
             &mut tx,
             outbox::OutboxWrite {
                 workspace_id,
-                project_id,
+                project_id: effect.project_id,
                 actor_id: access.principal_id,
                 session_id: None,
                 operation_id,

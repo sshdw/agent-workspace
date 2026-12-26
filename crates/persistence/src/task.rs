@@ -1,6 +1,7 @@
 //! Task, lease and result adapter. Global session authority precedes the workspace clock.
 
 pub mod disclosure;
+mod lifecycle;
 mod pages;
 
 use aw_application::{
@@ -8,16 +9,18 @@ use aw_application::{
     context::CheckContext,
     operation::OperationKind,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
-        EventSnapshot, HoldTask, ListConflicts, ListReady, Negotiate, OverrideConflict, Proof,
-        ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
-        ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask, ReviewPolicy,
-        SaveCheckpoint, StartTask, TaskConflict, TaskFailure, TaskOutcome, TaskStore,
+        AssignTask, BlockTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
+        EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate,
+        OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
+        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
+        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskFailure,
+        TaskOutcome, TaskStore, UnblockTask, Unsubscribe, check_versions,
     },
 };
 use aw_domain::{
     graph,
     identity::{Action, CredentialClass, PrincipalKind},
+    registry::CHILD_LIFETIME_HOURS,
     resource::OVERRIDE_SECONDS,
     task::{self, LEASE_SECONDS, RenewIdle},
     workspace::Role,
@@ -152,7 +155,7 @@ pub(crate) fn fingerprint(kind: &str, body: &Value) -> Result<[u8; 32], TaskFail
     Ok(sha.finalize().into())
 }
 
-fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
@@ -240,7 +243,7 @@ impl Access {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Gate {
     Allowed,
     Hidden,
@@ -301,6 +304,69 @@ async fn membership_role(
     Ok(role.as_deref().and_then(Role::parse))
 }
 
+/// An agent whose own record and lineage currently carry authority.
+pub(crate) struct LiveAgent {
+    pub owner: Uuid,
+    pub root: Uuid,
+    /// Agents from this one up to the root, both included.
+    pub depth: i64,
+    /// Earliest lifetime end in the lineage.
+    pub until: Option<OffsetDateTime>,
+}
+
+/// Load an agent that may act now. Call it under the workspace clock lock.
+///
+/// The agent itself must be active. It and every ancestor must be enabled, unexpired
+/// and of one owner. A child lasts at most `CHILD_LIFETIME_HOURS`, also when its row
+/// stores no lifetime. The lifecycle of an ancestor does not cascade: the
+/// specification lets independent children continue after a parent fails.
+pub(crate) async fn live_agent(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+) -> Result<Option<LiveAgent>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, i64, Option<OffsetDateTime>)> = sqlx::query_as(
+        "WITH RECURSIVE lineage AS (
+            SELECT agent_id, parent_agent_id, lifecycle, lifetime_ends_at, created_at,
+                   1::bigint AS depth
+            FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2
+            UNION ALL
+            SELECT a.agent_id, a.parent_agent_id, a.lifecycle, a.lifetime_ends_at, a.created_at,
+                   l.depth + 1
+            FROM aw.agents a JOIN lineage l ON a.agent_id = l.parent_agent_id
+            WHERE a.workspace_id = $1 AND l.depth < 8
+         ), bounded AS (
+            SELECT l.agent_id, l.parent_agent_id, l.lifecycle, l.depth,
+                   p.owner_principal_id, p.disabled_at,
+                   CASE WHEN l.parent_agent_id IS NULL THEN l.lifetime_ends_at
+                        ELSE LEAST(l.lifetime_ends_at, l.created_at + $3 * interval '1 hour')
+                   END AS ends_at
+            FROM lineage l
+            JOIN aw.principals p ON p.workspace_id = $1 AND p.principal_id = l.agent_id
+         )
+         SELECT (array_agg(owner_principal_id ORDER BY depth))[1] AS owner,
+                (array_agg(agent_id ORDER BY depth DESC))[1] AS root,
+                max(depth) AS depth, min(ends_at) AS until
+         FROM bounded
+         HAVING bool_or(parent_agent_id IS NULL)
+            AND bool_and(depth > 1 OR lifecycle = 'active')
+            AND bool_and(disabled_at IS NULL AND owner_principal_id IS NOT NULL)
+            AND count(DISTINCT owner_principal_id) = 1
+            AND bool_and(ends_at IS NULL OR ends_at > clock_timestamp())",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .bind(CHILD_LIFETIME_HOURS)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|(owner, root, depth, until)| LiveAgent {
+        owner,
+        root,
+        depth,
+        until,
+    }))
+}
+
 fn proof_digest(proof: &Proof) -> Result<CredentialDigest, TaskFailure> {
     let kind = match proof.class {
         ProofClass::Bearer => CredentialKind::Bearer,
@@ -325,6 +391,8 @@ async fn load_access(
     }
 }
 
+/// Load a live bearer. A disabled account ends the tokens of its human and of every
+/// agent that human owns; a service principal belongs to no account.
 #[allow(clippy::type_complexity)]
 async fn load_bearer(
     tx: &mut Transaction<'_, Postgres>,
@@ -340,7 +408,13 @@ async fn load_bearer(
     };
     let sql = format!(
         "SELECT t.workspace_id, t.api_token_id, t.principal_id, t.permission_ceiling,
-                (t.expires_at > $2 AND t.revoked_at IS NULL AND p.disabled_at IS NULL),
+                (t.expires_at > $2 AND t.revoked_at IS NULL AND p.disabled_at IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM aw.principals h
+                        JOIN aw.human_users u ON u.user_id = h.user_id
+                        WHERE h.workspace_id = p.workspace_id
+                          AND h.principal_id = COALESCE(p.owner_principal_id, p.principal_id)
+                          AND u.disabled_at IS NOT NULL)),
                 p.kind, p.user_id, p.owner_principal_id
          FROM aw.api_tokens t
          JOIN aw.principals p ON p.workspace_id = t.workspace_id AND p.principal_id = t.principal_id
@@ -391,6 +465,10 @@ async fn load_bearer(
             if owner_role.is_none() {
                 return Err(TaskFailure::PermissionDenied);
             }
+            live_agent(tx, workspace_id, principal_id)
+                .await
+                .map_err(unavailable)?
+                .ok_or(TaskFailure::InvalidCredential)?;
             (None, owner_role)
         }
         PrincipalKind::Service => (None, None),
@@ -499,31 +577,6 @@ async fn load_session(
     })
 }
 
-async fn grants_cover(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: Uuid,
-    project_id: Uuid,
-    principal_id: Uuid,
-    action: Action,
-    at: OffsetDateTime,
-) -> Result<bool, TaskFailure> {
-    let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT permission_scope FROM aw.project_grants
-         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3
-           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4)",
-    )
-    .bind(workspace_id)
-    .bind(project_id)
-    .bind(principal_id)
-    .bind(at)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    Ok(rows
-        .iter()
-        .any(|scope| access::grant_covers(&read_scopes(scope), action)))
-}
-
 pub(crate) async fn gate_project(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
@@ -532,63 +585,11 @@ pub(crate) async fn gate_project(
     action: Action,
     at: OffsetDateTime,
 ) -> Result<Gate, TaskFailure> {
-    let row: Option<(String, Option<OffsetDateTime>)> = sqlx::query_as(
-        "SELECT visibility, archived_at FROM aw.projects
-         WHERE workspace_id = $1 AND project_id = $2",
+    Ok(
+        disclosure::gate_project_visibility(tx, access, workspace_id, project_id, &[action], at)
+            .await?
+            .gate,
     )
-    .bind(workspace_id)
-    .bind(project_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    let Some((visibility, archived)) = row else {
-        return Ok(Gate::Hidden);
-    };
-    if archived.is_some() {
-        return Ok(Gate::Hidden);
-    }
-    let workspace_visible = visibility == "workspace";
-    let actor_action = grants_cover(
-        tx,
-        workspace_id,
-        project_id,
-        access.principal_id,
-        action,
-        at,
-    )
-    .await?;
-    let owner_action = match access.owner_principal_id {
-        Some(owner) => grants_cover(tx, workspace_id, project_id, owner, action, at).await?,
-        None => false,
-    };
-    let actor_read = grants_cover(
-        tx,
-        workspace_id,
-        project_id,
-        access.principal_id,
-        Action::TasksRead,
-        at,
-    )
-    .await?;
-    let owner_read = match access.owner_principal_id {
-        Some(owner) => {
-            grants_cover(tx, workspace_id, project_id, owner, Action::TasksRead, at).await?
-        }
-        None => false,
-    };
-    let visible = (workspace_visible && access.allows(Action::TasksRead))
-        || actor_read
-        || owner_read
-        || actor_action
-        || owner_action;
-    if !visible {
-        return Ok(Gate::Hidden);
-    }
-    if access.allows(action) && (workspace_visible || actor_action || owner_action) {
-        Ok(Gate::Allowed)
-    } else {
-        Ok(Gate::Denied)
-    }
 }
 
 pub(crate) fn apply_gate(gate: Gate) -> Result<(), TaskFailure> {
@@ -705,6 +706,26 @@ async fn actor_value(
         actor["session_id"] = json!(session_id.to_string());
     }
     Ok(actor)
+}
+
+fn result_document(
+    result_id: Uuid,
+    task_id: Uuid,
+    attempt_id: Uuid,
+    version: i64,
+    summary: String,
+    author: Value,
+    published_at: OffsetDateTime,
+) -> Value {
+    json!({
+        "result_id": result_id.to_string(),
+        "task_id": task_id.to_string(),
+        "attempt_id": attempt_id.to_string(),
+        "revision": version.to_string(),
+        "summary": summary,
+        "author": author,
+        "created_at": format_ts(published_at),
+    })
 }
 
 async fn task_document(
@@ -942,11 +963,24 @@ struct Effect<'a> {
 }
 
 async fn commit_effect(
+    tx: Transaction<'_, Postgres>,
+    access: &Access,
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    effect: Effect<'_>,
+    at: OffsetDateTime,
+) -> Result<TaskOutcome, TaskFailure> {
+    commit_reasoned(tx, access, workspace_id, operation_id, effect, None, at).await
+}
+
+/// `commit_effect` with the caller's stated reason in the audit record.
+async fn commit_reasoned(
     mut tx: Transaction<'_, Postgres>,
     access: &Access,
     workspace_id: Uuid,
     operation_id: Uuid,
     effect: Effect<'_>,
+    reason: Option<&str>,
     at: OffsetDateTime,
 ) -> Result<TaskOutcome, TaskFailure> {
     outbox::insert_receipt(
@@ -984,7 +1018,7 @@ async fn commit_effect(
             } else {
                 "denied"
             },
-            reason: None,
+            reason,
             at,
         },
     )
@@ -995,7 +1029,7 @@ async fn commit_effect(
         &mut tx,
         outbox::OutboxWrite {
             workspace_id,
-            project_id: effect.project_id,
+            project_id: Some(effect.project_id),
             actor_id: access.principal_id,
             session_id: effect.session_id,
             operation_id,
@@ -1393,6 +1427,63 @@ pub(crate) async fn begin(
     Ok((tx, access, at, epoch))
 }
 
+/// Lock and check the browser session behind a command that belongs to no workspace.
+/// A write holds the account alone, so what one account creates is decided in turn,
+/// whichever of its sessions asks.
+pub(crate) async fn begin_account(
+    pool: &PgPool,
+    proof: &Proof,
+    write: bool,
+) -> Result<(Transaction<'static, Postgres>, Uuid, OffsetDateTime), TaskFailure> {
+    if proof.class != ProofClass::WebSession {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    let digest = proof_digest(proof)?;
+    let mut tx = pool.begin().await.map_err(unavailable)?;
+    if write {
+        // Before the shared lock below, which two sessions could not both upgrade.
+        sqlx::query(
+            "SELECT user_id FROM aw.human_users WHERE user_id =
+                (SELECT user_id FROM aw.web_sessions WHERE secret_hash = $1)
+             FOR NO KEY UPDATE",
+        )
+        .bind(digest.as_storage_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+    }
+    let (account, deadline) = lock_browser_authority(&mut tx, &digest, write).await?;
+    let at = decision_time(&mut tx).await?;
+    if deadline <= at {
+        return Err(TaskFailure::InvalidCredential);
+    }
+    Ok((tx, account, at))
+}
+
+/// Check, under its clock, that the session behind `begin_account` may still read a
+/// workspace. Returns the time of the decision and the current workspace revision.
+pub(crate) async fn authorize_workspace(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &Proof,
+    workspace_id: Uuid,
+) -> Result<(OffsetDateTime, i64), TaskFailure> {
+    let digest = proof_digest(proof)?;
+    lock_clock(tx, workspace_id, false).await?;
+    let at = decision_time(tx).await?;
+    let access = load_access(tx, proof.class, &digest, workspace_id, at, false).await?;
+    if !access.allows(Action::WorkspaceRead) {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    let revision: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM aw.workspaces WHERE workspace_id = $1 AND archived_at IS NULL",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok((at, revision.ok_or(TaskFailure::NotFound)?))
+}
+
 impl TaskStore for TaskAdapter {
     type PageDisclosure = disclosure::Disclosure;
 
@@ -1407,18 +1498,10 @@ impl TaskStore for TaskAdapter {
         &self,
         command: Negotiate,
     ) -> Result<(Vec<CapabilityReport>, String), TaskFailure> {
-        if command.versions.is_empty()
-            || command.capabilities.len() > 100
-            || command
-                .versions
-                .iter()
-                .any(|version| !version.starts_with("1.") || version.len() > 8)
-        {
+        if command.capabilities.len() > 100 {
             return Err(TaskFailure::InvalidRequest);
         }
-        if !command.versions.iter().any(|version| version == "1.0") {
-            return Err(TaskFailure::VersionUnsupported);
-        }
+        check_versions(&command.versions)?;
         let workspace_id = uuid_of(command.workspace_id);
         let (tx, access, at, _) = begin(&self.pool, &command.proof, workspace_id, false).await?;
         if !access.allows(Action::WorkspaceRead) {
@@ -2270,15 +2353,15 @@ impl TaskStore for TaskAdapter {
         let Some((attempt_id, version, summary, author, published)) = row else {
             return Err(TaskFailure::NotFound);
         };
-        let body = json!({
-            "result_id": result_id.to_string(),
-            "task_id": task_id.to_string(),
-            "attempt_id": attempt_id.to_string(),
-            "revision": version.to_string(),
-            "summary": summary,
-            "author": actor_value(&mut tx, workspace_id, author, None).await?,
-            "created_at": format_ts(published),
-        });
+        let body = result_document(
+            result_id,
+            task_id,
+            attempt_id,
+            version,
+            summary,
+            actor_value(&mut tx, workspace_id, author, None).await?,
+            published,
+        );
         let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         Ok(TaskOutcome {
@@ -2423,6 +2506,18 @@ impl TaskStore for TaskAdapter {
         release_lease(&self.pool, command).await
     }
 
+    async fn block_task(&self, command: BlockTask) -> Result<TaskOutcome, TaskFailure> {
+        lifecycle::block_task(&self.pool, command).await
+    }
+
+    async fn unblock_task(&self, command: UnblockTask) -> Result<TaskOutcome, TaskFailure> {
+        lifecycle::unblock_task(&self.pool, command).await
+    }
+
+    async fn fail_task(&self, command: FailTask) -> Result<TaskOutcome, TaskFailure> {
+        lifecycle::fail_task(&self.pool, command).await
+    }
+
     async fn get_recovery(&self, command: ReadRecovery) -> Result<TaskOutcome, TaskFailure> {
         get_recovery(&self.pool, command).await
     }
@@ -2433,6 +2528,18 @@ impl TaskStore for TaskAdapter {
 
     async fn poll_events(&self, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
         poll_events(&self.pool, command).await
+    }
+
+    async fn subscribe(&self, command: Subscribe) -> Result<TaskOutcome, TaskFailure> {
+        pages::subscribe(&self.pool, command).await
+    }
+
+    async fn unsubscribe(&self, command: Unsubscribe) -> Result<TaskOutcome, TaskFailure> {
+        pages::unsubscribe(&self.pool, command).await
+    }
+
+    async fn mark_inbox(&self, command: MarkInbox) -> Result<TaskOutcome, TaskFailure> {
+        pages::mark_inbox(&self.pool, command).await
     }
 }
 
@@ -3807,6 +3914,9 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
     if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
         tx.commit().await.map_err(unavailable)?;
         return Ok(prior);
+    }
+    if !access.allows(Action::TasksPause) {
+        return Err(TaskFailure::PermissionDenied);
     }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
@@ -5575,6 +5685,9 @@ async fn get_recovery(pool: &PgPool, command: ReadRecovery) -> Result<TaskOutcom
     let task_id = uuid_of(command.task_id);
     let recovery_id = uuid_of(command.recovery_id);
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, false).await?;
+    if !access.allows(Action::RecoveryRead) {
+        return Err(TaskFailure::PermissionDenied);
+    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
         return Err(TaskFailure::NotFound);
     };

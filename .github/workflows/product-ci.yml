@@ -23,6 +23,14 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Check Stage 0 contracts and static route parity
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/stage0-venv"
+          "$RUNNER_TEMP/stage0-venv/bin/python" -m pip --disable-pip-version-check --no-cache-dir install -r tests/stage0/requirements.txt
+          "$RUNNER_TEMP/stage0-venv/bin/python" -B tests/stage0/check_contracts.py
+          "$RUNNER_TEMP/stage0-venv/bin/python" -B tests/stage0/test_route_parity.py
+          "$RUNNER_TEMP/stage0-venv/bin/python" -B tests/stage0/check_route_parity.py
       - name: Install pinned Rust, rustfmt and Clippy
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
       - name: Check formatting

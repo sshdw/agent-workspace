@@ -46,7 +46,9 @@ impl Role {
             | Action::RecoveryRead
             | Action::EventsRead
             | Action::InboxRead
+            | Action::InboxAck
             | Action::MessagesRead
+            | Action::SubscriptionsManage
             | Action::KnowledgeRead
             | Action::ArtifactsRead
             | Action::QuotaRead
@@ -87,6 +89,28 @@ impl Role {
             Self::Member | Self::Viewer => false,
         }
     }
+
+    /// Checked when an invitation is issued and again when it is accepted.
+    pub fn may_invite(self, target: Self) -> bool {
+        self.allows(Action::MembersManage) && self.can_assign(target)
+    }
+
+    /// Whether an actor who already manages the project may issue or revoke this
+    /// grant on it. Only an owner designates project managers and changes the
+    /// grants of owners and admins. `beneficiary` is `None` for a principal
+    /// without an active membership, such as an agent.
+    pub fn may_delegate(self, beneficiary: Option<Self>, scopes: &[String]) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Admin => {
+                !matches!(beneficiary, Some(Self::Owner | Self::Admin))
+                    && !scopes
+                        .iter()
+                        .any(|scope| scope == Action::ProjectsManage.scope())
+            }
+            Self::Member | Self::Viewer => false,
+        }
+    }
 }
 
 /// Removing or demoting this owner would leave the workspace without an active owner.
@@ -121,5 +145,22 @@ mod tests {
         assert!(Role::Admin.can_assign(Role::Member));
         assert!(!Role::Member.allows(Action::MembersManage));
         assert!(Role::Owner.allows(Action::MembersManage));
+        assert!(Role::Owner.may_invite(Role::Owner));
+        assert!(!Role::Admin.may_invite(Role::Viewer));
+        assert!(!Role::Member.may_invite(Role::Viewer));
+    }
+
+    #[test]
+    fn only_an_owner_designates_or_touches_managers() {
+        let read = ["projects.read".to_owned()];
+        let manage = ["projects.read".to_owned(), "projects.manage".to_owned()];
+        assert!(Role::Owner.may_delegate(Some(Role::Owner), &manage));
+        for beneficiary in [None, Some(Role::Viewer), Some(Role::Member)] {
+            assert!(Role::Admin.may_delegate(beneficiary, &read));
+            assert!(!Role::Admin.may_delegate(beneficiary, &manage));
+            assert!(!Role::Member.may_delegate(beneficiary, &read));
+        }
+        assert!(!Role::Admin.may_delegate(Some(Role::Admin), &read));
+        assert!(!Role::Admin.may_delegate(Some(Role::Owner), &read));
     }
 }

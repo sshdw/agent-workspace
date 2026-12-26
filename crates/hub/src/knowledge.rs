@@ -24,7 +24,7 @@ pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route(
             "/v1/workspaces/{workspace_id}/knowledge",
-            post(create_knowledge),
+            get(task::list_knowledge).post(create_knowledge),
         )
         .route(
             "/v1/workspaces/{workspace_id}/knowledge/{knowledge_id}",
@@ -32,7 +32,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/knowledge/{knowledge_id}/versions",
-            post(revise_knowledge),
+            get(task::list_knowledge_versions).post(revise_knowledge),
         )
         .route(
             "/v1/workspaces/{workspace_id}/knowledge/{knowledge_id}/versions/{knowledge_version_id}",

@@ -114,7 +114,8 @@ pub(crate) async fn insert_audit_id(
 
 pub(crate) struct OutboxWrite<'a> {
     pub workspace_id: Uuid,
-    pub project_id: Uuid,
+    /// `None` marks a fact about an object that belongs to the workspace itself.
+    pub project_id: Option<Uuid>,
     pub actor_id: Uuid,
     pub session_id: Option<Uuid>,
     pub operation_id: Uuid,

@@ -1,29 +1,34 @@
 //! REST task baseline. Authentication, CSRF and ceilings match the identity routes.
 
+mod lifecycle;
+
 use aw_application::{
     context::CheckContext,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
-        EventSnapshot, HoldTask, ListConflicts, ListReady, ListTaskPage, Negotiate,
-        OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
-        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
-        ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, TaskCollection,
-        TaskFailure, TaskOutcome, TaskStore,
+        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll, EventScope,
+        EventSnapshot, HoldTask, InboxMark, ListConflicts, ListReady, ListTaskPage, MarkInbox,
+        Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
+        ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease,
+        ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint,
+        StartTask, Subscribe, SubscriptionTarget, TaskCollection, TaskFailure, TaskOutcome,
+        TaskStore, Unsubscribe,
     },
 };
 use aw_domain::ownership::Ownership;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, State, rejection::PathRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    artifact,
     health::{self, VERSION, VERSION_HEADER, with_headers},
     identity::{self, Caller},
 };
@@ -32,6 +37,43 @@ pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route("/v1/workspaces/{workspace_id}/negotiate", post(negotiate))
         .route("/v1/workspaces/{workspace_id}/inbox", get(list_inbox))
+        .route(
+            "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/delivered",
+            post(mark_inbox_delivered),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/read",
+            post(mark_inbox_read),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/ack",
+            post(ack_inbox_event),
+        )
+        .route("/v1/workspaces/{workspace_id}/messages", get(list_messages))
+        .route(
+            "/v1/workspaces/{workspace_id}/messages/{message_id}",
+            get(get_message),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/groups",
+            get(list_groups).post(identity::create_group),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/groups/{group_id}",
+            patch(identity::update_group),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/groups/{group_id}/archive",
+            post(identity::archive_group),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/subscriptions",
+            get(list_subscriptions).post(subscribe),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/subscriptions/{subscription_id}/revoke",
+            post(unsubscribe),
+        )
         .route("/v1/workspaces/{workspace_id}/tasks", get(list_tasks).post(create_task))
         .route(
             "/v1/workspaces/{workspace_id}/available-tasks",
@@ -75,7 +117,11 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints",
-            post(save_checkpoint),
+            get(list_checkpoints).post(save_checkpoint),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints/{checkpoint_id}",
+            get(get_checkpoint),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery",
@@ -93,6 +139,18 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/start",
             post(start_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/block",
+            post(lifecycle::block_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/unblock",
+            post(lifecycle::unblock_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/fail",
+            post(lifecycle::fail_task),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/hold",
@@ -116,7 +174,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/results",
-            post(publish_result),
+            get(list_results).post(publish_result),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/complete",
@@ -173,7 +231,15 @@ fn outcome_response(request_id: &str, outcome: TaskOutcome) -> Response {
         error.insert("request_id".to_owned(), json!(request_id));
     }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = identity::ok_json(request_id, status, value);
+    let mut response = if status == StatusCode::NO_CONTENT {
+        let mut response = with_headers(status.into_response(), request_id);
+        response
+            .headers_mut()
+            .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
+        response
+    } else {
+        identity::ok_json(request_id, status, value)
+    };
     if outcome.replay {
         response
             .headers_mut()
@@ -917,11 +983,31 @@ fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
 enum CollectionRoute {
     Inbox,
     Projects,
+    Project(Uuid),
+    Repositories(Uuid),
     ExternalOperations,
     Agents,
+    Agent(Uuid),
+    AgentSessions(Uuid),
+    AgentSession(Uuid, Uuid),
     Tasks,
+    Checkpoints(Uuid),
+    Checkpoint(Uuid, Uuid),
+    ArtifactUpload(Uuid),
+    Folders,
+    Groups,
+    Subscriptions,
+    Messages,
+    Message(Uuid),
+    Credentials,
+    Artifacts,
+    Artifact(Uuid),
+    ArtifactVersions(Uuid),
+    Results(Uuid),
     Reviews(Uuid),
     Recoveries(Uuid),
+    Knowledge,
+    KnowledgeVersions(Uuid),
     Search,
 }
 
@@ -961,6 +1047,95 @@ fn hex_nibble(byte: u8) -> Result<u8, TaskFailure> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxMarkBody {
+    #[serde(deserialize_with = "artifact::revision")]
+    expected_revision: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxAckBody {
+    #[serde(deserialize_with = "artifact::revision")]
+    expected_revision: i64,
+    event_id: String,
+}
+
+fn mark_body(bytes: &[u8], mark: InboxMark) -> Result<(i64, InboxMark), TaskFailure> {
+    let body: InboxMarkBody = artifact::object_body(bytes)?;
+    Ok((body.expected_revision, mark))
+}
+
+fn ack_body(bytes: &[u8]) -> Result<(i64, InboxMark), TaskFailure> {
+    let body: InboxAckBody = artifact::object_body(bytes)?;
+    let event_id = artifact::canonical_id::<serde_json::Error>(&body.event_id)
+        .map_err(|_| TaskFailure::InvalidRequest)?;
+    let mark = InboxMark::Acknowledged {
+        event_id: *event_id.as_bytes(),
+    };
+    Ok((body.expected_revision, mark))
+}
+
+async fn mark_inbox_delivered(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = mark_body(&bytes, InboxMark::Delivered);
+    mark_inbox(state, target, headers, body).await
+}
+
+async fn mark_inbox_read(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = mark_body(&bytes, InboxMark::Read);
+    mark_inbox(state, target, headers, body).await
+}
+
+async fn ack_inbox_event(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    mark_inbox(state, target, headers, ack_body(&bytes)).await
+}
+
+async fn mark_inbox(
+    state: health::HubState,
+    (workspace_id, inbox_item_id): (Uuid, Uuid),
+    headers: HeaderMap,
+    body: Result<(i64, InboxMark), TaskFailure>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let (expected_revision, mark) = match body {
+        Ok(body) => body,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .mark_inbox(MarkInbox {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                inbox_item_id: *inbox_item_id.as_bytes(),
+                expected_revision,
+                mark,
+            })
+            .await,
+    )
+}
+
 async fn list_inbox(
     State(state): State<health::HubState>,
     path: Result<Path<String>, PathRejection>,
@@ -985,6 +1160,23 @@ pub(super) async fn list_projects(
     list_page(&state, &headers, &uri, ids).await
 }
 
+pub(super) async fn get_project(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, project_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::Project(page_uuid(&project_id)?),
+            ))
+        },
+    );
+    list_page(&state, &headers, &uri, ids).await
+}
+
 pub(super) async fn list_external_operations(
     State(state): State<health::HubState>,
     path: Result<Path<String>, PathRejection>,
@@ -994,6 +1186,23 @@ pub(super) async fn list_external_operations(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::ExternalOperations)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_repositories(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, project_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::Repositories(page_uuid(&project_id)?),
+            ))
+        },
+    );
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1009,6 +1218,240 @@ pub(super) async fn list_agents(
     list_page(&state, &headers, &uri, ids).await
 }
 
+pub(super) async fn get_agent(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path((workspace, agent))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::Agent(page_uuid(&agent)?),
+            ))
+        });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_agent_sessions(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path((workspace, agent))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::AgentSessions(page_uuid(&agent)?),
+            ))
+        });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn get_agent_session(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace, agent, session))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::AgentSession(page_uuid(&agent)?, page_uuid(&session)?),
+            ))
+        },
+    );
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_groups(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Groups)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_subscriptions(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Subscriptions)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionBody {
+    // As objects, since Serde would also read the fields of a target from an array.
+    targets: Vec<serde_json::Map<String, Value>>,
+    event_types: Vec<String>,
+    #[serde(default, deserialize_with = "artifact::present_name")]
+    event_scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionTargetBody {
+    kind: String,
+    id: String,
+    #[serde(default, deserialize_with = "artifact::present_id")]
+    project_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present_revision")]
+    revision: Option<i64>,
+}
+
+fn present_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    artifact::revision(deserializer).map(Some)
+}
+
+fn subscription_target(
+    fields: serde_json::Map<String, Value>,
+) -> Result<SubscriptionTarget, serde_json::Error> {
+    let body: SubscriptionTargetBody = serde_json::from_value(Value::Object(fields))?;
+    Ok(SubscriptionTarget {
+        id: *artifact::canonical_id::<serde_json::Error>(&body.id)?.as_bytes(),
+        kind: body.kind,
+        project_id: body.project_id.map(|id| *id.as_bytes()),
+        revision: body.revision,
+    })
+}
+
+type Selection = (Vec<SubscriptionTarget>, Vec<String>, EventScope);
+
+fn selection(bytes: &[u8]) -> Result<Selection, TaskFailure> {
+    let body: SubscriptionBody = artifact::object_body(bytes)?;
+    // The contract names no default. Leaving the scope out never widens it.
+    let scope = match body.event_scope.as_deref() {
+        None | Some("selected") => EventScope::Selected,
+        Some("all_authorized") => EventScope::AllAuthorized,
+        Some(_) => return Err(TaskFailure::InvalidRequest),
+    };
+    let targets = body
+        .targets
+        .into_iter()
+        .map(subscription_target)
+        .collect::<Result<_, _>>()
+        .map_err(|_| TaskFailure::InvalidRequest)?;
+    Ok((targets, body.event_types, scope))
+}
+
+async fn subscribe(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let (targets, event_types, event_scope) = match selection(&bytes) {
+        Ok(selection) => selection,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .subscribe(Subscribe {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                targets,
+                event_types,
+                event_scope,
+            })
+            .await,
+    )
+}
+
+async fn unsubscribe(
+    State(state): State<health::HubState>,
+    Path((workspace_id, subscription_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: artifact::ArchiveBody = match artifact::object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .unsubscribe(Unsubscribe {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                subscription_id: *subscription_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
+            })
+            .await,
+    )
+}
+
+async fn list_messages(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Messages)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn get_message(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace, message))| {
+                Ok((
+                    page_uuid(&workspace)?,
+                    CollectionRoute::Message(page_uuid(&message)?),
+                ))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_credentials(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Credentials)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
 async fn list_tasks(
     State(state): State<health::HubState>,
     path: Result<Path<String>, PathRejection>,
@@ -1018,6 +1461,132 @@ async fn list_tasks(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(workspace_id)| Ok((page_uuid(&workspace_id)?, CollectionRoute::Tasks)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_checkpoints(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace_id, task_id))| {
+                Ok((
+                    page_uuid(&workspace_id)?,
+                    CollectionRoute::Checkpoints(page_uuid(&task_id)?),
+                ))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn get_checkpoint(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace, task, checkpoint))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::Checkpoint(page_uuid(&task)?, page_uuid(&checkpoint)?),
+            ))
+        },
+    );
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn get_artifact_upload(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace, upload))| {
+                Ok((
+                    page_uuid(&workspace)?,
+                    CollectionRoute::ArtifactUpload(page_uuid(&upload)?),
+                ))
+            });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_folders(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Folders)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_artifacts(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Artifacts)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn get_artifact(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, artifact_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::Artifact(page_uuid(&artifact_id)?),
+            ))
+        },
+    );
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_artifact_versions(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, artifact_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::ArtifactVersions(page_uuid(&artifact_id)?),
+            ))
+        },
+    );
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_results(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids =
+        path.map_err(|_| TaskFailure::InvalidRequest)
+            .and_then(|Path((workspace_id, task_id))| {
+                Ok((
+                    page_uuid(&workspace_id)?,
+                    CollectionRoute::Results(page_uuid(&task_id)?),
+                ))
+            });
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1052,6 +1621,35 @@ async fn list_recoveries(
                     CollectionRoute::Recoveries(page_uuid(&task_id)?),
                 ))
             });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_knowledge(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Knowledge)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_knowledge_versions(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, knowledge_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::KnowledgeVersions(page_uuid(&knowledge_id)?),
+            ))
+        },
+    );
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1093,8 +1691,28 @@ async fn list_page(
         route,
         CollectionRoute::Inbox
             | CollectionRoute::Projects
+            | CollectionRoute::Project(_)
+            | CollectionRoute::Repositories(_)
             | CollectionRoute::ExternalOperations
+            | CollectionRoute::Checkpoints(_)
+            | CollectionRoute::Checkpoint(..)
+            | CollectionRoute::Agent(_)
+            | CollectionRoute::AgentSessions(_)
+            | CollectionRoute::AgentSession(..)
+            | CollectionRoute::ArtifactUpload(_)
+            | CollectionRoute::Folders
+            | CollectionRoute::Groups
+            | CollectionRoute::Subscriptions
+            | CollectionRoute::Messages
+            | CollectionRoute::Message(_)
+            | CollectionRoute::Credentials
+            | CollectionRoute::Artifacts
+            | CollectionRoute::Artifact(_)
+            | CollectionRoute::ArtifactVersions(_)
+            | CollectionRoute::Results(_)
             | CollectionRoute::Recoveries(_)
+            | CollectionRoute::Knowledge
+            | CollectionRoute::KnowledgeVersions(_)
     )
     .then_some(workspace_id);
     let (request_id, proof) =
@@ -1143,14 +1761,81 @@ fn page_command(
         TaskCollection::Inbox
     } else if matches!(route, CollectionRoute::Projects) {
         TaskCollection::Projects
+    } else if matches!(route, CollectionRoute::Groups) {
+        TaskCollection::Groups
+    } else if matches!(route, CollectionRoute::Subscriptions) {
+        TaskCollection::Subscriptions
+    } else if matches!(route, CollectionRoute::Messages) {
+        TaskCollection::Messages {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            task_id: params.remove("task_id").map(parse_id).transpose()?,
+            before: params.remove("before").map(percent_decode).transpose()?,
+            after: params.remove("after").map(percent_decode).transpose()?,
+            oldest: match params.remove("sort") {
+                None | Some("default") => false,
+                Some("oldest") => true,
+                _ => return Err(invalid),
+            },
+        }
+    } else if let CollectionRoute::Message(id) = route {
+        TaskCollection::Message {
+            message_id: *id.as_bytes(),
+        }
+    } else if matches!(route, CollectionRoute::Credentials) {
+        TaskCollection::Credentials
+    } else if let CollectionRoute::Project(project_id) = route {
+        TaskCollection::Project {
+            project_id: *project_id.as_bytes(),
+        }
+    } else if let CollectionRoute::Repositories(project_id) = route {
+        TaskCollection::Repositories {
+            project_id: *project_id.as_bytes(),
+        }
     } else if matches!(route, CollectionRoute::ExternalOperations) {
         TaskCollection::ExternalOperations {
             project_id: params.remove("project_id").map(parse_id).transpose()?,
             task_id: params.remove("task_id").map(parse_id).transpose()?,
         }
+    } else if let CollectionRoute::Agent(id) = route {
+        TaskCollection::Agent {
+            agent_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::AgentSessions(id) = route {
+        TaskCollection::AgentSessions {
+            agent_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::AgentSession(agent, session) = route {
+        TaskCollection::AgentSession {
+            agent_id: *agent.as_bytes(),
+            session_id: *session.as_bytes(),
+        }
     } else if let CollectionRoute::Agents = route {
         TaskCollection::Agents {
             project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if matches!(route, CollectionRoute::Knowledge) {
+        let kind = params.remove("kind");
+        if let Some(kind) = kind
+            && aw_domain::knowledge::parse_kind(kind).is_none()
+        {
+            return Err(invalid);
+        }
+        let status = params.remove("status");
+        if !matches!(
+            status,
+            None | Some("draft" | "proposed" | "active" | "superseded" | "rejected")
+        ) {
+            return Err(invalid);
+        }
+        TaskCollection::Knowledge {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            kind: kind.map(str::to_owned),
+            status: status.map(str::to_owned),
+            oldest: match params.remove("sort") {
+                None | Some("default") => false,
+                Some("oldest") => true,
+                _ => return Err(invalid),
+            },
         }
     } else if matches!(route, CollectionRoute::Search) {
         let query = percent_decode(params.remove("q").ok_or(invalid)?)?;
@@ -1168,6 +1853,44 @@ fn page_command(
             query,
             kind,
             project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if let CollectionRoute::Checkpoints(id) = route {
+        TaskCollection::Checkpoints {
+            task_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::Checkpoint(task, checkpoint) = route {
+        TaskCollection::Checkpoint {
+            task_id: *task.as_bytes(),
+            checkpoint_id: *checkpoint.as_bytes(),
+        }
+    } else if let CollectionRoute::ArtifactUpload(id) = route {
+        TaskCollection::ArtifactUpload {
+            upload_id: *id.as_bytes(),
+        }
+    } else if matches!(route, CollectionRoute::Folders) {
+        TaskCollection::Folders {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+        }
+    } else if matches!(route, CollectionRoute::Artifacts) {
+        TaskCollection::Artifacts {
+            project_id: params.remove("project_id").map(parse_id).transpose()?,
+            task_id: params.remove("task_id").map(parse_id).transpose()?,
+        }
+    } else if let CollectionRoute::Artifact(id) = route {
+        TaskCollection::Artifact {
+            artifact_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::ArtifactVersions(id) = route {
+        TaskCollection::ArtifactVersions {
+            artifact_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::KnowledgeVersions(id) = route {
+        TaskCollection::KnowledgeVersions {
+            knowledge_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::Results(id) = route {
+        TaskCollection::Results {
+            task_id: *id.as_bytes(),
         }
     } else if let CollectionRoute::Recoveries(id) = route {
         TaskCollection::Recoveries {
@@ -1208,14 +1931,27 @@ fn page_command(
             },
         }
     };
-    let limit = page_limit(
-        params
-            .remove("limit")
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| invalid)?,
-    )?;
-    let cursor = params.remove("page_cursor").map(str::to_owned);
+    let (limit, cursor) = if matches!(
+        route,
+        CollectionRoute::Project(_)
+            | CollectionRoute::Artifact(_)
+            | CollectionRoute::ArtifactUpload(_)
+            | CollectionRoute::Checkpoint(..)
+            | CollectionRoute::Agent(_)
+            | CollectionRoute::AgentSession(..)
+            | CollectionRoute::Message(_)
+    ) {
+        (1, None)
+    } else {
+        let limit = page_limit(
+            params
+                .remove("limit")
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| invalid)?,
+        )?;
+        (limit, params.remove("page_cursor").map(str::to_owned))
+    };
     if !params.is_empty() {
         return Err(invalid);
     }

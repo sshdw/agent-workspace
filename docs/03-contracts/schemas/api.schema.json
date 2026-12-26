@@ -2426,7 +2426,7 @@
       "properties": {
         "upload_id": {"$ref": "./common.schema.json#/$defs/Id"},
         "expires_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
-        "status": {"type": "string", "enum": ["awaiting_bytes", "staged", "published", "aborted", "expired"]},
+        "status": {"type": "string", "enum": ["awaiting_bytes", "staged", "published", "failed", "aborted", "expired"]},
         "expected_size_bytes": {
           "type": "string",
           "pattern": "^(0|[1-9][0-9]{0,18})$",
@@ -2442,7 +2442,10 @@
       "properties": {
         "artifact_id": {"$ref": "./common.schema.json#/$defs/Id"},
         "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
-        "current_version_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "current_version_id": {
+          "$ref": "./common.schema.json#/$defs/Id",
+          "description": "Omitted only when the artifact has no current version: nothing was published, or every version is tombstoned."
+        },
         "name": {"type": "string", "minLength": 1, "maxLength": 255},
         "status": {"type": "string", "enum": ["published", "archived"]},
         "owner": {
@@ -2479,7 +2482,7 @@
           "maxItems": 100
         }
       },
-      "required": ["artifact_id", "revision", "current_version_id", "name", "status", "owner"],
+      "required": ["artifact_id", "revision", "name", "status", "owner"],
       "additionalProperties": false
     },
     "ArtifactVersion": {

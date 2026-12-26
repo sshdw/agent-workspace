@@ -37,6 +37,223 @@ pub(crate) struct KnowledgeContext {
     pub missing: Vec<&'static str>,
 }
 
+pub(crate) struct KnowledgePage<'a> {
+    pub workspace: Uuid,
+    pub projects: &'a [Uuid],
+    pub include_workspace_level: bool,
+    pub kind: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub oldest: bool,
+    pub after: Option<(OffsetDateTime, Uuid)>,
+    pub limit: i64,
+}
+
+pub(crate) async fn knowledge_page_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    page: KnowledgePage<'_>,
+) -> Result<(Vec<(OffsetDateTime, Uuid, Value)>, bool), TaskFailure> {
+    let sql = if page.oldest {
+        "SELECT v.knowledge_id, v.knowledge_version_id, v.version, i.revision, i.kind, v.state,
+                v.title, v.content, v.sources, i.project_id, v.author_principal_id, v.created_at,
+                CASE WHEN v.replaced_by_knowledge_version_id IS NOT NULL AND EXISTS (
+                    SELECT 1
+                    FROM aw.knowledge_versions rv
+                    JOIN aw.knowledge_items ri
+                      ON ri.workspace_id = rv.workspace_id AND ri.knowledge_id = rv.knowledge_id
+                    WHERE rv.workspace_id = v.workspace_id
+                      AND rv.knowledge_version_id = v.replaced_by_knowledge_version_id
+                      AND ri.archived_at IS NULL
+                      AND (ri.project_id = ANY($2) OR ($3 AND ri.project_id IS NULL))
+                ) THEN v.replaced_by_knowledge_version_id ELSE NULL END,
+                v.disposition_reason, v.artifact_version_id,
+                i.archived_at IS NOT NULL
+         FROM aw.knowledge_versions v
+         JOIN aw.knowledge_items i
+           ON i.workspace_id = v.workspace_id AND i.knowledge_id = v.knowledge_id
+         WHERE v.workspace_id = $1
+           AND i.archived_at IS NULL
+           AND (i.project_id = ANY($2) OR ($3 AND i.project_id IS NULL))
+           AND ($4::text IS NULL OR i.kind = $4)
+           AND ($5::text IS NULL OR v.state = $5)
+           AND ($6::timestamptz IS NULL
+                OR v.created_at > $6
+                OR (v.created_at = $6 AND v.knowledge_version_id > $7))
+         ORDER BY v.created_at ASC, v.knowledge_version_id ASC
+         LIMIT $8"
+    } else {
+        "SELECT v.knowledge_id, v.knowledge_version_id, v.version, i.revision, i.kind, v.state,
+                v.title, v.content, v.sources, i.project_id, v.author_principal_id, v.created_at,
+                CASE WHEN v.replaced_by_knowledge_version_id IS NOT NULL AND EXISTS (
+                    SELECT 1
+                    FROM aw.knowledge_versions rv
+                    JOIN aw.knowledge_items ri
+                      ON ri.workspace_id = rv.workspace_id AND ri.knowledge_id = rv.knowledge_id
+                    WHERE rv.workspace_id = v.workspace_id
+                      AND rv.knowledge_version_id = v.replaced_by_knowledge_version_id
+                      AND ri.archived_at IS NULL
+                      AND (ri.project_id = ANY($2) OR ($3 AND ri.project_id IS NULL))
+                ) THEN v.replaced_by_knowledge_version_id ELSE NULL END,
+                v.disposition_reason, v.artifact_version_id,
+                i.archived_at IS NOT NULL
+         FROM aw.knowledge_versions v
+         JOIN aw.knowledge_items i
+           ON i.workspace_id = v.workspace_id AND i.knowledge_id = v.knowledge_id
+         WHERE v.workspace_id = $1
+           AND i.archived_at IS NULL
+           AND (i.project_id = ANY($2) OR ($3 AND i.project_id IS NULL))
+           AND ($4::text IS NULL OR i.kind = $4)
+           AND ($5::text IS NULL OR v.state = $5)
+           AND ($6::timestamptz IS NULL
+                OR v.created_at < $6
+                OR (v.created_at = $6 AND v.knowledge_version_id > $7))
+         ORDER BY v.created_at DESC, v.knowledge_version_id ASC
+         LIMIT $8"
+    };
+    let rows = sqlx::query(sql)
+        .bind(page.workspace)
+        .bind(page.projects)
+        .bind(page.include_workspace_level)
+        .bind(page.kind)
+        .bind(page.status)
+        .bind(page.after.map(|(created_at, _)| created_at))
+        .bind(page.after.map(|(_, version_id)| version_id))
+        .bind(page.limit + 1)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(task::unavailable)?;
+    let limit = page.limit as usize;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit));
+    for row in rows.into_iter().take(limit) {
+        let version = version_from(row)?;
+        let body = document(tx, page.workspace, &version).await?;
+        items.push((version.created_at, version.version_id, body));
+    }
+    Ok((items, has_more))
+}
+
+pub(crate) struct KnowledgeTarget {
+    pub knowledge_id: Uuid,
+    pub project_id: Option<Uuid>,
+}
+
+pub(crate) async fn knowledge_target(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    knowledge_id: Uuid,
+) -> Result<KnowledgeTarget, TaskFailure> {
+    let project_id: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT project_id
+         FROM aw.knowledge_items
+         WHERE workspace_id = $1 AND knowledge_id = $2 AND archived_at IS NULL",
+    )
+    .bind(workspace)
+    .bind(knowledge_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    Ok(KnowledgeTarget {
+        knowledge_id,
+        project_id,
+    })
+}
+
+pub(crate) struct KnowledgeVersionPage {
+    pub workspace: Uuid,
+    pub knowledge_id: Uuid,
+    pub after: Option<(OffsetDateTime, Uuid)>,
+    pub limit: i64,
+}
+
+pub(crate) async fn knowledge_version_page_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    access: &Access,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+    page: KnowledgeVersionPage,
+) -> Result<(Vec<(OffsetDateTime, Uuid, Value)>, bool), TaskFailure> {
+    let rows = sqlx::query(
+        "SELECT v.knowledge_id, v.knowledge_version_id, v.version, i.revision, i.kind, v.state,
+                v.title, v.content, v.sources, i.project_id, v.author_principal_id, v.created_at,
+                v.replaced_by_knowledge_version_id, v.disposition_reason, v.artifact_version_id,
+                i.archived_at IS NOT NULL,
+                rv.knowledge_id, ri.project_id, ri.archived_at IS NOT NULL
+         FROM aw.knowledge_versions v
+         JOIN aw.knowledge_items i
+           ON i.workspace_id = v.workspace_id AND i.knowledge_id = v.knowledge_id
+         LEFT JOIN aw.knowledge_versions rv
+           ON rv.workspace_id = v.workspace_id
+          AND rv.knowledge_version_id = v.replaced_by_knowledge_version_id
+         LEFT JOIN aw.knowledge_items ri
+           ON ri.workspace_id = rv.workspace_id AND ri.knowledge_id = rv.knowledge_id
+         WHERE v.workspace_id = $1
+           AND v.knowledge_id = $2
+           AND i.archived_at IS NULL
+           AND ($3::timestamptz IS NULL
+                OR v.created_at < $3
+                OR (v.created_at = $3 AND v.knowledge_version_id > $4))
+         ORDER BY v.created_at DESC, v.knowledge_version_id ASC
+         LIMIT $5",
+    )
+    .bind(page.workspace)
+    .bind(page.knowledge_id)
+    .bind(page.after.map(|(created_at, _)| created_at))
+    .bind(page.after.map(|(_, version_id)| version_id))
+    .bind(page.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let limit = page.limit as usize;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit));
+    for row in rows.into_iter().take(limit) {
+        let replaced_knowledge_id: Option<Uuid> = row.try_get(16).map_err(task::unavailable)?;
+        let replaced_project_id: Option<Uuid> = row.try_get(17).map_err(task::unavailable)?;
+        let replaced_archived: Option<bool> = row.try_get(18).map_err(task::unavailable)?;
+        let mut version = version_from(row)?;
+        if version.replaced_by.is_some() {
+            let visible = match (replaced_knowledge_id, replaced_archived) {
+                (Some(rk_id), Some(false)) if rk_id == version.knowledge_id => true,
+                (Some(_), Some(false)) => match replaced_project_id {
+                    Some(project_id) => {
+                        let decision = task::disclosure::gate_project_visibility(
+                            tx,
+                            access,
+                            page.workspace,
+                            project_id,
+                            &[Action::KnowledgeRead],
+                            at,
+                        )
+                        .await?;
+                        if decision.gate == Gate::Allowed {
+                            if let Some(expires) = decision.deadline {
+                                *deadline = (*deadline).min(expires);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => {
+                        task::disclosure::evaluate_workspace_visibility(
+                            access,
+                            &[Action::KnowledgeRead],
+                        ) == Gate::Allowed
+                    }
+                },
+                _ => false,
+            };
+            if !visible {
+                version.replaced_by = None;
+            }
+        }
+        let body = document(tx, page.workspace, &version).await?;
+        items.push((version.created_at, version.version_id, body));
+    }
+    Ok((items, has_more))
+}
+
 struct Item {
     project_id: Option<Uuid>,
     kind: String,
@@ -280,7 +497,16 @@ impl KnowledgeStore for KnowledgeAdapter {
         }
         let gate = require_write(&mut tx, &access, workspace_id, project_id, at).await?;
         if let Some(artifact_id) = artifact_id {
-            confirm_artifact(&mut tx, &access, workspace_id, artifact_id, project_id, at).await?;
+            confirm_artifact(
+                &mut tx,
+                &access,
+                workspace_id,
+                artifact_id,
+                project_id,
+                true,
+                at,
+            )
+            .await?;
         }
         for item in &command.related {
             confirm_related(
@@ -443,6 +669,7 @@ impl KnowledgeStore for KnowledgeAdapter {
                     workspace_id,
                     artifact_id,
                     item.project_id,
+                    command.artifact_version_id.is_some(),
                     at,
                 )
                 .await?;
@@ -1571,26 +1798,22 @@ async fn see_action(
     action: Action,
     at: OffsetDateTime,
 ) -> Result<Gate, TaskFailure> {
-    let Some(project_id) = project_id else {
-        return Ok(if access.allows(action) {
-            Gate::Allowed
-        } else {
-            Gate::Hidden
-        });
-    };
-    task::gate_project(tx, access, workspace_id, project_id, action, at).await
+    task::disclosure::gate_scope(tx, access, workspace_id, project_id, action, at).await
 }
 
+/// `requested` marks a link named by the request. A link kept from the previous version
+/// outlives the archiving of its artifact, or the knowledge could not be revised again.
 async fn confirm_artifact(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
     workspace_id: Uuid,
     artifact_version_id: Uuid,
     knowledge_project: Option<Uuid>,
+    requested: bool,
     at: OffsetDateTime,
 ) -> Result<(), TaskFailure> {
-    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT a.project_id, v.withdrawn_at IS NOT NULL
+    let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
+        "SELECT a.project_id, v.withdrawn_at IS NOT NULL, a.archived_at IS NOT NULL
          FROM aw.artifact_versions v
          JOIN aw.artifacts a ON a.workspace_id = v.workspace_id AND a.artifact_id = v.artifact_id
          WHERE v.workspace_id = $1 AND v.artifact_version_id = $2",
@@ -1600,10 +1823,10 @@ async fn confirm_artifact(
     .fetch_optional(&mut **tx)
     .await
     .map_err(task::unavailable)?;
-    let Some((project_id, withdrawn)) = row else {
+    let Some((project_id, withdrawn, archived)) = row else {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     };
-    if withdrawn || project_id != knowledge_project {
+    if withdrawn || (archived && requested) || project_id != knowledge_project {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     }
     if see_action(
@@ -1643,10 +1866,22 @@ async fn confirm_related(
     .fetch_optional(&mut **tx)
     .await
     .map_err(task::unavailable)?;
+    let read_action = match kind {
+        "knowledge" => Action::KnowledgeRead,
+        "artifact" => Action::ArtifactsRead,
+        "task" => Action::TasksRead,
+        "project" => Action::ProjectsRead,
+        _ => return Err(TaskFailure::Unprocessable("invalid_reference")),
+    };
     let Some(project_id) = project else {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     };
-    if see(tx, access, workspace_id, project_id, at).await? != Gate::Allowed {
+    let scope = if kind == "project" {
+        project_id.or(Some(id))
+    } else {
+        project_id
+    };
+    if see_action(tx, access, workspace_id, scope, read_action, at).await? != Gate::Allowed {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     }
     Ok(())

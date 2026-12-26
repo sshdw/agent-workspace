@@ -10,10 +10,10 @@ use aw_application::access;
 use sha2::Digest;
 
 use super::{
-    Access, Action, CredentialDigest, EventPoll, OffsetDateTime, OperationKind, PgPool, Postgres,
-    PrincipalKind, Proof, ProofClass, TaskAdapter, TaskConflict, TaskFailure, Transaction, Uuid,
-    Value, decision_time, encode_cursor, load_access, lock_clock, proof_digest, read_scopes,
-    scan_events, unavailable, uuid_of,
+    Access, Action, CredentialDigest, EventPoll, Gate, OffsetDateTime, OperationKind, PgPool,
+    Postgres, PrincipalKind, Proof, ProofClass, TaskAdapter, TaskConflict, TaskFailure,
+    Transaction, Uuid, Value, decision_time, encode_cursor, load_access, lock_clock, proof_digest,
+    read_scopes, scan_events, unavailable, uuid_of,
 };
 
 // Start the monotonic allowance before BEGIN; install the longer server-side
@@ -807,6 +807,175 @@ async fn gate_task(
     .await
 }
 
+/// Canonical project visibility state for server-side ACL evaluation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProjectVisibility {
+    Missing,
+    Workspace,
+    Restricted,
+}
+
+/// Active or candidate project grant record evaluated by the canonical
+/// project-visibility policy.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectGrantRecord {
+    pub(crate) principal_id: Uuid,
+    pub(crate) permission_scope: Value,
+    pub(crate) parent_grant_id: Option<Uuid>,
+    pub(crate) revoked: bool,
+    pub(crate) expires_at: Option<OffsetDateTime>,
+}
+
+/// Canonical visibility gate plus any tightened grant expiry bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VisibilityDecision {
+    pub(crate) gate: Gate,
+    pub(crate) deadline: Option<OffsetDateTime>,
+}
+
+/// Canonical workspace-level (`project_id = None`) visibility decision.
+/// Returns `Allowed` only when the actor's ceiling permits every required action;
+/// otherwise returns `Hidden` so workspace-level object lookups do not leak existence.
+pub(crate) fn evaluate_workspace_visibility(actor: &Access, actions: &[Action]) -> Gate {
+    if !actions.is_empty() && actions.iter().all(|action| actor.allows(*action)) {
+        Gate::Allowed
+    } else {
+        Gate::Hidden
+    }
+}
+
+fn required_subjects(actor: &Access) -> Option<([Uuid; 2], usize)> {
+    match actor.kind {
+        PrincipalKind::Human => Some(([actor.principal_id, actor.principal_id], 1)),
+        PrincipalKind::Agent => {
+            let owner = actor.owner_principal_id?;
+            Some(([actor.principal_id, owner], 2))
+        }
+        PrincipalKind::Service => None,
+    }
+}
+
+/// Canonical project-visibility evaluator shared by Knowledge, Artifact, Search,
+/// Collections, Task, Git, Review, and transport-fenced disclosure paths.
+///
+/// Rules:
+/// - Missing/archived/unknown projects are always `Gate::Hidden`.
+/// - Workspace-visible projects allow when `actor.allows(action)` holds for every
+///   required action, and return `Gate::Denied` otherwise.
+/// - Restricted projects require direct (`parent_grant_id IS NULL`), active
+///   (unrevoked, unexpired), strict `action_list_only` grants covering every
+///   required action for:
+///   - `actor.principal_id` when `actor.kind == PrincipalKind::Human`
+///   - BOTH `actor.principal_id` AND `actor.owner_principal_id` when
+///     `actor.kind == PrincipalKind::Agent`.
+///
+///   Missing required grants always conceal as `Gate::Hidden`. When grants cover
+///   all required actions, `actor.allows(action)` is still enforced (`Gate::Denied`
+///   if the actor ceiling forbids any action), and the tightest grant expiry across
+///   all required `(subject, action)` pairs is returned as `deadline`.
+pub(crate) fn evaluate_project_visibility(
+    visibility: ProjectVisibility,
+    actor: &Access,
+    actions: &[Action],
+    grants: &[ProjectGrantRecord],
+    at: OffsetDateTime,
+) -> VisibilityDecision {
+    if actions.is_empty() {
+        return VisibilityDecision {
+            gate: Gate::Hidden,
+            deadline: None,
+        };
+    }
+    let ceiling_allows = actions.iter().all(|action| actor.allows(*action));
+    match visibility {
+        ProjectVisibility::Missing => VisibilityDecision {
+            gate: Gate::Hidden,
+            deadline: None,
+        },
+        ProjectVisibility::Workspace => VisibilityDecision {
+            gate: if ceiling_allows {
+                Gate::Allowed
+            } else {
+                Gate::Denied
+            },
+            deadline: None,
+        },
+        ProjectVisibility::Restricted => {
+            let Some((subjects, count)) = required_subjects(actor) else {
+                return VisibilityDecision {
+                    gate: Gate::Hidden,
+                    deadline: None,
+                };
+            };
+            let mut tightened: Option<OffsetDateTime> = None;
+            for subject in &subjects[..count] {
+                for &action in actions {
+                    // Each required subject needs a direct, active, strict grant
+                    // covering each required action. `None` expiry means indefinite;
+                    // pick the longest-lived matching grant for this `(subject, action)`
+                    // and intersect the tightest bound across the full decision.
+                    let Some(expiry) = grants
+                        .iter()
+                        .filter(|grant| {
+                            grant.principal_id == *subject
+                                && grant.parent_grant_id.is_none()
+                                && !grant.revoked
+                                && grant.expires_at.is_none_or(|expires| expires > at)
+                                && action_list_only(&grant.permission_scope)
+                                && access::grant_covers(
+                                    &read_scopes(&grant.permission_scope),
+                                    action,
+                                )
+                        })
+                        .map(|grant| grant.expires_at)
+                        .max_by_key(|expires| (expires.is_none(), *expires))
+                    else {
+                        return VisibilityDecision {
+                            gate: Gate::Hidden,
+                            deadline: None,
+                        };
+                    };
+                    if let Some(expires) = expiry {
+                        tightened = Some(match tightened {
+                            Some(current) => current.min(expires),
+                            None => expires,
+                        });
+                    }
+                }
+            }
+            if ceiling_allows {
+                VisibilityDecision {
+                    gate: Gate::Allowed,
+                    deadline: tightened,
+                }
+            } else {
+                VisibilityDecision {
+                    gate: Gate::Denied,
+                    deadline: None,
+                }
+            }
+        }
+    }
+}
+
+/// Canonical evaluator for optional project scope (`None` = workspace-level).
+#[cfg(test)]
+pub(crate) fn evaluate_scope_visibility(
+    project: Option<ProjectVisibility>,
+    actor: &Access,
+    actions: &[Action],
+    grants: &[ProjectGrantRecord],
+    at: OffsetDateTime,
+) -> VisibilityDecision {
+    match project {
+        Some(visibility) => evaluate_project_visibility(visibility, actor, actions, grants, at),
+        None => VisibilityDecision {
+            gate: evaluate_workspace_visibility(actor, actions),
+            deadline: None,
+        },
+    }
+}
+
 pub(super) async fn gate_project(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Access,
@@ -828,74 +997,16 @@ pub(super) async fn gate_project(
     .await
 }
 
-/// Require only the actions belonging to the projected entity kind, always
-/// bounded by the actor's ceiling and its owner's direct current grants.
-pub(super) async fn gate_project_actions(
+/// Evaluate canonical project visibility and return both `Gate` and any grant
+/// expiry deadline bound.
+pub(crate) async fn gate_project_visibility(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Access,
     workspace: Uuid,
     project: Uuid,
     actions: &[Action],
     at: OffsetDateTime,
-    deadline: &mut OffsetDateTime,
-) -> Result<(), TaskFailure> {
-    if !restricted_project(tx, actor, workspace, project, actions).await? {
-        return Ok(());
-    }
-    let subject = actor.owner_principal_id.unwrap_or(actor.principal_id);
-    require_direct_project_grants(
-        tx,
-        ProjectAddress { workspace, project },
-        &[subject],
-        actions,
-        at,
-        deadline,
-        false,
-    )
-    .await
-}
-
-/// Restricted collection disclosure requires the current agent grant and its
-/// owner's current grant, in addition to the exact live token and owner role.
-/// Do not interpret delegated or structured grants without a policy evaluator.
-pub(super) async fn gate_collection_project_actions(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &Access,
-    workspace: Uuid,
-    project: Uuid,
-    actions: &[Action],
-    at: OffsetDateTime,
-    deadline: &mut OffsetDateTime,
-) -> Result<(), TaskFailure> {
-    if !restricted_project(tx, actor, workspace, project, actions).await? {
-        return Ok(());
-    }
-    let mut subjects = [actor.principal_id; 2];
-    let count = if actor.kind == PrincipalKind::Agent {
-        subjects[1] = actor.owner_principal_id.ok_or(TaskFailure::NotFound)?;
-        2
-    } else {
-        1
-    };
-    require_direct_project_grants(
-        tx,
-        ProjectAddress { workspace, project },
-        &subjects[..count],
-        actions,
-        at,
-        deadline,
-        true,
-    )
-    .await
-}
-
-async fn restricted_project(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &Access,
-    workspace: Uuid,
-    project: Uuid,
-    actions: &[Action],
-) -> Result<bool, TaskFailure> {
+) -> Result<VisibilityDecision, TaskFailure> {
     let visibility: Option<String> = sqlx::query_scalar(
         "SELECT visibility FROM aw.projects
          WHERE workspace_id = $1 AND project_id = $2 AND archived_at IS NULL",
@@ -905,18 +1016,106 @@ async fn restricted_project(
     .fetch_optional(&mut **tx)
     .await
     .map_err(unavailable)?;
-    if actions.iter().any(|action| !actor.allows(*action)) {
-        return Err(TaskFailure::PermissionDenied);
+
+    let visibility = match visibility.as_deref() {
+        Some("workspace") => ProjectVisibility::Workspace,
+        Some("restricted") => ProjectVisibility::Restricted,
+        _ => ProjectVisibility::Missing,
+    };
+
+    if visibility != ProjectVisibility::Restricted {
+        return Ok(evaluate_project_visibility(
+            visibility,
+            actor,
+            actions,
+            &[],
+            at,
+        ));
     }
-    match visibility.as_deref() {
-        Some("workspace") => Ok(false),
-        Some("restricted") => Ok(true),
-        _ => Err(TaskFailure::NotFound),
+
+    let Some((subjects, count)) = required_subjects(actor) else {
+        return Ok(VisibilityDecision {
+            gate: Gate::Hidden,
+            deadline: None,
+        });
+    };
+
+    let rows: Vec<(Uuid, Value, Option<Uuid>, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT principal_id, permission_scope, parent_grant_id, expires_at
+         FROM aw.project_grants
+         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = ANY($3)
+           AND parent_grant_id IS NULL AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > $4)",
+    )
+    .bind(workspace)
+    .bind(project)
+    .bind(&subjects[..count])
+    .bind(at)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+
+    let grants: Vec<ProjectGrantRecord> = rows
+        .into_iter()
+        .map(
+            |(principal_id, permission_scope, parent_grant_id, expires_at)| ProjectGrantRecord {
+                principal_id,
+                permission_scope,
+                parent_grant_id,
+                revoked: false,
+                expires_at,
+            },
+        )
+        .collect();
+
+    Ok(evaluate_project_visibility(
+        visibility, actor, actions, &grants, at,
+    ))
+}
+
+/// Canonical project-or-workspace-level visibility gate for Knowledge, Artifact,
+/// and mutation replay paths.
+pub(crate) async fn gate_scope(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    workspace: Uuid,
+    project: Option<Uuid>,
+    action: Action,
+    at: OffsetDateTime,
+) -> Result<Gate, TaskFailure> {
+    match project {
+        Some(project_id) => {
+            Ok(
+                gate_project_visibility(tx, actor, workspace, project_id, &[action], at)
+                    .await?
+                    .gate,
+            )
+        }
+        None => Ok(evaluate_workspace_visibility(actor, &[action])),
     }
 }
 
+/// Canonical project action gate with deadline propagation for Search,
+/// Collections, MCP, and Event disclosure paths.
+pub(crate) async fn gate_project_actions(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Access,
+    workspace: Uuid,
+    project: Uuid,
+    actions: &[Action],
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    let decision = gate_project_visibility(tx, actor, workspace, project, actions, at).await?;
+    super::apply_gate(decision.gate)?;
+    if let Some(expires) = decision.deadline {
+        *deadline = (*deadline).min(expires);
+    }
+    Ok(())
+}
+
 // Structured dimensions other than action names need their own evaluator.
-pub(super) fn action_list_only(value: &Value) -> bool {
+pub(crate) fn action_list_only(value: &Value) -> bool {
     value.as_object().is_some_and(|map| {
         map.len() == 1
             && map
@@ -926,58 +1125,56 @@ pub(super) fn action_list_only(value: &Value) -> bool {
     })
 }
 
-struct ProjectAddress {
-    workspace: Uuid,
-    project: Uuid,
-}
-
-async fn require_direct_project_grants(
-    tx: &mut Transaction<'_, Postgres>,
-    address: ProjectAddress,
-    subjects: &[Uuid],
-    actions: &[Action],
-    at: OffsetDateTime,
-    deadline: &mut OffsetDateTime,
-    strict: bool,
-) -> Result<(), TaskFailure> {
-    let grants: Vec<(Uuid, Value, Option<OffsetDateTime>)> = sqlx::query_as(
-        "SELECT principal_id, permission_scope, expires_at FROM aw.project_grants
-         WHERE workspace_id = $1 AND project_id = $2 AND principal_id = ANY($3)
-           AND parent_grant_id IS NULL AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > $4)",
-    )
-    .bind(address.workspace)
-    .bind(address.project)
-    .bind(subjects)
-    .bind(at)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    for subject in subjects {
-        for &action in actions {
-            // Each subject needs a direct grant for each action. NULL means
-            // indefinite; intersect the tightest bound for the full decision.
-            let expiry = grants
-                .iter()
-                .filter(|(principal, scope, _)| {
-                    principal == subject
-                        && (!strict || action_list_only(scope))
-                        && access::grant_covers(&read_scopes(scope), action)
-                })
-                .map(|(_, _, expires)| *expires)
-                .max_by_key(|expires| (expires.is_none(), *expires))
-                .ok_or(TaskFailure::NotFound)?;
-            if let Some(expires) = expiry {
-                *deadline = (*deadline).min(expires);
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aw_domain::workspace::Role;
+    use serde_json::json;
+    use time::Duration;
+
+    fn human(id: Uuid, role: Role) -> Access {
+        Access {
+            principal_id: id,
+            kind: PrincipalKind::Human,
+            class: ProofClass::WebSession,
+            role: Some(role),
+            owner_role: Some(role),
+            owner_principal_id: None,
+            scopes: Vec::new(),
+            token_id: None,
+            user_id: Some(Uuid::from_u128(10)),
+            web_session_id: Some(Uuid::from_u128(11)),
+        }
+    }
+
+    fn agent(id: Uuid, owner: Uuid, owner_role: Role, scopes: &[&str]) -> Access {
+        Access {
+            principal_id: id,
+            kind: PrincipalKind::Agent,
+            class: ProofClass::Bearer,
+            role: None,
+            owner_role: Some(owner_role),
+            owner_principal_id: Some(owner),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            token_id: Some(Uuid::from_u128(12)),
+            user_id: None,
+            web_session_id: None,
+        }
+    }
+
+    fn direct_grant(
+        principal_id: Uuid,
+        scopes: &[&str],
+        expires_at: Option<OffsetDateTime>,
+    ) -> ProjectGrantRecord {
+        ProjectGrantRecord {
+            principal_id,
+            permission_scope: json!({ "scopes": scopes }),
+            parent_grant_id: None,
+            revoked: false,
+            expires_at,
+        }
+    }
 
     #[test]
     fn final_clock_sample_and_transaction_have_conservative_deadlines() {
@@ -1002,5 +1199,348 @@ mod tests {
             started + ACCEPT_TIMEOUT,
             MonotonicDuration::from_secs(60)
         ));
+    }
+
+    #[test]
+    fn restricted_project_agent_grant_matrix_requires_both_owner_and_agent() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(30);
+        let owner_id = Uuid::from_u128(1);
+        let agent_id = Uuid::from_u128(2);
+        let actor = agent(
+            agent_id,
+            owner_id,
+            Role::Member,
+            &[
+                "tasks.read",
+                "knowledge.read",
+                "artifacts.read",
+                "projects.read",
+            ],
+        );
+        let owner_exp = now + Duration::minutes(10);
+        let agent_exp = now + Duration::minutes(5);
+        let owner_grant = direct_grant(owner_id, &["projects.read"], Some(owner_exp));
+        let agent_grant = direct_grant(
+            agent_id,
+            &[
+                "tasks.read",
+                "knowledge.read",
+                "artifacts.read",
+                "projects.read",
+            ],
+            Some(agent_exp),
+        );
+
+        for action in [
+            Action::KnowledgeRead,
+            Action::ArtifactsRead,
+            Action::TasksRead,
+            Action::ProjectsRead,
+        ] {
+            // (a) owner-only grant -> hidden
+            assert_eq!(
+                evaluate_project_visibility(
+                    ProjectVisibility::Restricted,
+                    &actor,
+                    &[action],
+                    std::slice::from_ref(&owner_grant),
+                    now,
+                ),
+                VisibilityDecision {
+                    gate: Gate::Hidden,
+                    deadline: None,
+                },
+                "owner-only grant must not reveal restricted project for {action:?}"
+            );
+
+            // (b) agent-only grant -> hidden
+            assert_eq!(
+                evaluate_project_visibility(
+                    ProjectVisibility::Restricted,
+                    &actor,
+                    &[action],
+                    std::slice::from_ref(&agent_grant),
+                    now,
+                ),
+                VisibilityDecision {
+                    gate: Gate::Hidden,
+                    deadline: None,
+                },
+                "agent-only grant must not reveal restricted project for {action:?}"
+            );
+
+            // (c) both owner + agent grants -> allowed with tightest deadline
+            assert_eq!(
+                evaluate_project_visibility(
+                    ProjectVisibility::Restricted,
+                    &actor,
+                    &[action],
+                    &[owner_grant.clone(), agent_grant.clone()],
+                    now,
+                ),
+                VisibilityDecision {
+                    gate: Gate::Allowed,
+                    deadline: Some(agent_exp),
+                },
+                "both active direct grants must allow {action:?} with tightest deadline"
+            );
+
+            // (d) neither grant -> hidden
+            assert_eq!(
+                evaluate_project_visibility(
+                    ProjectVisibility::Restricted,
+                    &actor,
+                    &[action],
+                    &[],
+                    now,
+                ),
+                VisibilityDecision {
+                    gate: Gate::Hidden,
+                    deadline: None,
+                },
+                "neither grant must conceal restricted project for {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_project_rejects_revoked_expired_delegated_and_structured_grants() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(30);
+        let owner_id = Uuid::from_u128(1);
+        let agent_id = Uuid::from_u128(2);
+        let actor = agent(agent_id, owner_id, Role::Member, &["knowledge.read"]);
+        let owner_valid = direct_grant(owner_id, &["projects.read"], None);
+
+        let invalid_agent_grants = [
+            ProjectGrantRecord {
+                revoked: true,
+                ..direct_grant(agent_id, &["knowledge.read"], None)
+            },
+            direct_grant(agent_id, &["knowledge.read"], Some(now)),
+            direct_grant(
+                agent_id,
+                &["knowledge.read"],
+                Some(now - Duration::seconds(1)),
+            ),
+            ProjectGrantRecord {
+                parent_grant_id: Some(Uuid::from_u128(99)),
+                ..direct_grant(agent_id, &["knowledge.read"], None)
+            },
+            ProjectGrantRecord {
+                principal_id: agent_id,
+                permission_scope: json!({ "scopes": ["knowledge.read"], "task_ids": [] }),
+                parent_grant_id: None,
+                revoked: false,
+                expires_at: None,
+            },
+            ProjectGrantRecord {
+                principal_id: agent_id,
+                permission_scope: json!({ "scopes": ["knowledge.read", null] }),
+                parent_grant_id: None,
+                revoked: false,
+                expires_at: None,
+            },
+        ];
+
+        for invalid in invalid_agent_grants {
+            assert_eq!(
+                evaluate_project_visibility(
+                    ProjectVisibility::Restricted,
+                    &actor,
+                    &[Action::KnowledgeRead],
+                    &[owner_valid.clone(), invalid],
+                    now,
+                ),
+                VisibilityDecision {
+                    gate: Gate::Hidden,
+                    deadline: None,
+                }
+            );
+        }
+
+        // Cross-kind isolation: tasks.read does not cover knowledge.read or artifacts.read.
+        let tasks_only = direct_grant(agent_id, &["tasks.read"], None);
+        for action in [Action::KnowledgeRead, Action::ArtifactsRead] {
+            assert_eq!(
+                evaluate_project_visibility(
+                    ProjectVisibility::Restricted,
+                    &agent(
+                        agent_id,
+                        owner_id,
+                        Role::Member,
+                        &["tasks.read", "knowledge.read", "artifacts.read"]
+                    ),
+                    &[action],
+                    &[owner_valid.clone(), tasks_only.clone()],
+                    now,
+                ),
+                VisibilityDecision {
+                    gate: Gate::Hidden,
+                    deadline: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_visible_and_workspace_level_and_ceiling_semantics_are_consistent() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(30);
+        let owner_id = Uuid::from_u128(1);
+        let agent_id = Uuid::from_u128(2);
+        let reader_agent = agent(
+            agent_id,
+            owner_id,
+            Role::Member,
+            &["knowledge.read", "artifacts.read"],
+        );
+        let viewer = human(owner_id, Role::Viewer);
+
+        // Workspace-visible project allowed with no project grants when ceiling permits.
+        assert_eq!(
+            evaluate_project_visibility(
+                ProjectVisibility::Workspace,
+                &reader_agent,
+                &[Action::KnowledgeRead],
+                &[],
+                now,
+            ),
+            VisibilityDecision {
+                gate: Gate::Allowed,
+                deadline: None,
+            }
+        );
+
+        // Workspace-visible project denied when actor ceiling lacks action.
+        assert_eq!(
+            evaluate_project_visibility(
+                ProjectVisibility::Workspace,
+                &reader_agent,
+                &[Action::KnowledgePublish],
+                &[],
+                now,
+            ),
+            VisibilityDecision {
+                gate: Gate::Denied,
+                deadline: None,
+            }
+        );
+        assert_eq!(
+            evaluate_project_visibility(
+                ProjectVisibility::Workspace,
+                &viewer,
+                &[Action::KnowledgePublish],
+                &[],
+                now,
+            ),
+            VisibilityDecision {
+                gate: Gate::Denied,
+                deadline: None,
+            }
+        );
+
+        // Restricted project with both grants still enforces actor ceiling (Denied).
+        let grants = [
+            direct_grant(owner_id, &["projects.manage"], None),
+            direct_grant(agent_id, &["knowledge.publish"], None),
+        ];
+        assert_eq!(
+            evaluate_project_visibility(
+                ProjectVisibility::Restricted,
+                &reader_agent,
+                &[Action::KnowledgePublish],
+                &grants,
+                now,
+            ),
+            VisibilityDecision {
+                gate: Gate::Denied,
+                deadline: None,
+            }
+        );
+
+        // Workspace-level (project_id = None): allowed iff actor ceiling permits, else hidden.
+        assert_eq!(
+            evaluate_scope_visibility(None, &reader_agent, &[Action::KnowledgeRead], &[], now,),
+            VisibilityDecision {
+                gate: Gate::Allowed,
+                deadline: None,
+            }
+        );
+        assert_eq!(
+            evaluate_scope_visibility(None, &reader_agent, &[Action::KnowledgePublish], &[], now,),
+            VisibilityDecision {
+                gate: Gate::Hidden,
+                deadline: None,
+            }
+        );
+
+        // Missing/archived project is always hidden.
+        assert_eq!(
+            evaluate_project_visibility(
+                ProjectVisibility::Missing,
+                &reader_agent,
+                &[Action::KnowledgeRead],
+                &grants,
+                now,
+            ),
+            VisibilityDecision {
+                gate: Gate::Hidden,
+                deadline: None,
+            }
+        );
+    }
+
+    #[test]
+    fn deadline_propagation_picks_longest_per_subject_and_tightest_across_requirements() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(30);
+        let owner_id = Uuid::from_u128(1);
+        let agent_id = Uuid::from_u128(2);
+        let actor = agent(
+            agent_id,
+            owner_id,
+            Role::Member,
+            &["tasks.read", "knowledge.read"],
+        );
+        let t1 = now + Duration::minutes(5);
+        let t2 = now + Duration::minutes(15);
+        let t3 = now + Duration::minutes(20);
+
+        // Owner has short grant + indefinite grant -> indefinite wins for owner.
+        // Agent has t1 and t2 for tasks.read (t2 wins), and only t1 for knowledge.read (t1 wins).
+        // Combined across [TasksRead, KnowledgeRead] -> tightest is min(t2, t1) = t1.
+        let grants = [
+            direct_grant(owner_id, &["projects.read"], Some(t1)),
+            direct_grant(owner_id, &["projects.read"], None),
+            direct_grant(agent_id, &["tasks.read"], Some(t1)),
+            direct_grant(agent_id, &["tasks.read"], Some(t2)),
+            direct_grant(agent_id, &["knowledge.read"], Some(t1)),
+            direct_grant(owner_id, &["knowledge.read"], Some(t3)),
+        ];
+        assert_eq!(
+            evaluate_project_visibility(
+                ProjectVisibility::Restricted,
+                &actor,
+                &[Action::TasksRead, Action::KnowledgeRead],
+                &grants,
+                now,
+            ),
+            VisibilityDecision {
+                gate: Gate::Allowed,
+                deadline: Some(t1),
+            }
+        );
+        // For TasksRead alone, agent's t2 wins over t1, and owner's indefinite wins -> Some(t2).
+        assert_eq!(
+            evaluate_project_visibility(
+                ProjectVisibility::Restricted,
+                &actor,
+                &[Action::TasksRead],
+                &grants,
+                now,
+            ),
+            VisibilityDecision {
+                gate: Gate::Allowed,
+                deadline: Some(t2),
+            }
+        );
     }
 }

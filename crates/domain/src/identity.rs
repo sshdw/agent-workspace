@@ -36,7 +36,9 @@ pub enum Action {
     RecoveryRead,
     EventsRead,
     InboxRead,
+    InboxAck,
     MessagesRead,
+    SubscriptionsManage,
     ResourcesRead,
     ResourcesDeclare,
     ResourcesOverride,
@@ -86,7 +88,9 @@ impl Action {
             Self::RecoveryRead => "recovery.read",
             Self::EventsRead => "events.read",
             Self::InboxRead => "inbox.read",
+            Self::InboxAck => "inbox.ack",
             Self::MessagesRead => "messages.read",
+            Self::SubscriptionsManage => "subscriptions.manage",
             Self::TasksPause => "tasks.pause",
             Self::ResourcesRead => "resources.read",
             Self::ResourcesDeclare => "resources.declare",
@@ -156,6 +160,10 @@ pub fn display_name(value: &str) -> Result<&str, IdentityValidation> {
 }
 
 pub fn workspace_name(value: &str) -> Result<&str, IdentityValidation> {
+    bounded_name(value, IdentityValidation::InvalidName)
+}
+
+pub fn group_name(value: &str) -> Result<&str, IdentityValidation> {
     bounded_name(value, IdentityValidation::InvalidName)
 }
 

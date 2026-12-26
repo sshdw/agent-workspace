@@ -23,7 +23,24 @@ class RouteParityTests(unittest.TestCase):
         self.assertEqual(compare(operations, routes, bindings), (
             {"writeThing": ("PUT", path)},
             {"fixture.write": ("writeThing", ("PUT", path)), "fixture.bad": ("badId", None)},
+            {("POST", path)},
         ))
+
+    def test_undocumented_production_routes_fail_in_both_modes(self):
+        operations = {"readItem": ("GET", "/items")}
+        routes = {("GET", "/items"), ("POST", "/items"), ("GET", "/other")}
+        for strict, status in ((False, "Baseline comparison FAIL"), (True, "Strict parity FAIL")):
+            with self.subTest(strict=strict):
+                output = io.StringIO()
+                with patch("check_route_parity.KNOWN_MISSING", {}), redirect_stdout(output):
+                    self.assertEqual(report_comparison(operations, routes, {}, strict), 1)
+                lines = output.getvalue().splitlines()
+                self.assertEqual(lines[:-3], [
+                    "NEW undocumented production route: GET /other",
+                    "NEW undocumented production route: POST /items",
+                ])
+                self.assertTrue(lines[-2].endswith("Undocumented production routes: 2"))
+                self.assertEqual(lines[-1], status)
 
     def test_only_merged_builders_count(self):
         source = read_source(HUB / "main.rs")
