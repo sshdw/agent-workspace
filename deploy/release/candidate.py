@@ -22,6 +22,7 @@ MIGRATIONS = (
     "0008_git_reviews.sql",
     "0009_folders_created_at.sql",
     "0010_project_description_repository_links.sql",
+    "0011_agent_service_authority.sql",
 )
 SQL = "crates/persistence/migrations"
 LOCKS = ("Cargo.lock", "apps/web/package-lock.json")
@@ -75,7 +76,7 @@ def source_files(commit):
     manifest = {
         "format": "aw-local-draft-1", "commit": commit, "tag": None,
         "version": cargo["version"], "target": TARGET, "tools": TOOLS,
-        "postgresql": "18.7", "migration_versions": [1, 7, 8, 9, 10],
+        "postgresql": "18.7", "migration_versions": [1, 7, 8, 9, 10, 11],
         "locks_sha256": {name: digest(blob(name)) for name in LOCKS},
         "release": "BLOCKED", "OQ-007": "OPEN",
     }

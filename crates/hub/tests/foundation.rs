@@ -1071,7 +1071,7 @@ async fn postgres_foundation_lifecycle() {
     .unwrap();
     let mut ledger = ledger;
     ledger.sort_by_key(|row| row.0);
-    assert_eq!(ledger.len(), 5);
+    assert_eq!(ledger.len(), 6);
     assert_eq!(
         ledger[0],
         (
@@ -1089,6 +1089,8 @@ async fn postgres_foundation_lifecycle() {
     assert!(ledger[3].1);
     assert_eq!(ledger[4].0, 10);
     assert!(ledger[4].1);
+    assert_eq!(ledger[5].0, 11);
+    assert!(ledger[5].1);
     admin_sql(
         &admin,
         "
@@ -1264,6 +1266,7 @@ async fn postgres_foundation_lifecycle() {
     check_health(hub.live().await, "up").await;
     check_folders_created_at_migration(&mut maintenance, &base_url).await;
     check_project_links_migration(&mut maintenance, &base_url).await;
+    check_service_authority_migration(&mut maintenance, &base_url).await;
     maintenance.close().await.unwrap();
 }
 
@@ -1345,6 +1348,48 @@ async fn database_before_upgrade(
     (admin, migration_url)
 }
 
+/// Apply the pending migrations with aw-hub migrate, twice. A running Hub is not ready
+/// before and ready after. Returns the runtime URL.
+async fn upgrade_to_current(admin: &PgPool, migration_url: &Url) -> Url {
+    // This Hub build stays not ready until its own migration is applied.
+    admin_sql(
+        admin,
+        "
+        GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
+        GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
+    ",
+    )
+    .await;
+    let mut runtime_url = migration_url.clone();
+    runtime_url.set_username("aw_foundation_runtime").unwrap();
+    runtime_url
+        .set_password(Some("foundation-runtime-fixture"))
+        .unwrap();
+    let hub = Hub::launch(runtime_url.as_str()).await;
+    check_unavailable(hub.ready().await).await;
+    for _ in 0..2 {
+        assert_migrated(migration_process(migration_url.as_str()).finish().await);
+    }
+    check_health(hub.ready().await, "ready").await;
+    drop(hub);
+
+    let versions: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT version, success FROM public._sqlx_migrations ORDER BY version")
+            .fetch_all(admin)
+            .await
+            .unwrap();
+    assert_eq!(versions, CURRENT_LEDGER);
+    runtime_url
+}
+
+const CURRENT_LEDGER: [(i64, bool); 6] = [
+    (1, true),
+    (7, true),
+    (8, true),
+    (9, true),
+    (10, true),
+    (11, true),
+];
 const FOUNDATION: (i64, &str, &str) = (
     1,
     "foundation",
@@ -1364,6 +1409,11 @@ const FOLDERS_CREATED_AT: (i64, &str, &str) = (
     9,
     "folders created at",
     include_str!("../../persistence/migrations/0009_folders_created_at.sql"),
+);
+const PROJECT_LINKS: (i64, &str, &str) = (
+    10,
+    "project description repository links",
+    include_str!("../../persistence/migrations/0010_project_description_repository_links.sql"),
 );
 
 async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base_url: &Url) {
@@ -1415,7 +1465,7 @@ async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base
     .await
     .unwrap();
 
-    // Run real aw-hub migrate to apply migrations 9 and 10 onto the populated pre-0009 schema.
+    // Run real aw-hub migrate to apply migrations 9 to 11 onto the populated pre-0009 schema.
     assert_migrated(
         migration_process(test_migration_url.as_str())
             .finish()
@@ -1433,10 +1483,7 @@ async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base
             .await
             .unwrap();
     versions.sort_by_key(|row| row.0);
-    assert_eq!(
-        versions,
-        vec![(1, true), (7, true), (8, true), (9, true), (10, true)]
-    );
+    assert_eq!(versions, CURRENT_LEDGER);
 
     // Verify listFolders schema contract column metadata.
     let column_meta: (String, String, Option<String>) = sqlx::query_as(
@@ -1556,41 +1603,7 @@ async fn check_project_links_migration(maintenance: &mut PgConnection, base_url:
     .await
     .unwrap();
 
-    // This Hub build stays not ready until its own migration is applied.
-    admin_sql(
-        &test_admin,
-        "
-        GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
-        GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
-    ",
-    )
-    .await;
-    let mut runtime_url = test_migration_url.clone();
-    runtime_url.set_username("aw_foundation_runtime").unwrap();
-    runtime_url
-        .set_password(Some("foundation-runtime-fixture"))
-        .unwrap();
-    let hub = Hub::launch(runtime_url.as_str()).await;
-    check_unavailable(hub.ready().await).await;
-    for _ in 0..2 {
-        assert_migrated(
-            migration_process(test_migration_url.as_str())
-                .finish()
-                .await,
-        );
-    }
-    check_health(hub.ready().await, "ready").await;
-    drop(hub);
-
-    let versions: Vec<(i64, bool)> =
-        sqlx::query_as("SELECT version, success FROM public._sqlx_migrations ORDER BY version")
-            .fetch_all(&test_admin)
-            .await
-            .unwrap();
-    assert_eq!(
-        versions,
-        vec![(1, true), (7, true), (8, true), (9, true), (10, true)]
-    );
+    upgrade_to_current(&test_admin, &test_migration_url).await;
 
     let columns: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT column_name::text, coalesce(domain_name, data_type)::text, is_nullable::text,
@@ -1693,6 +1706,241 @@ async fn check_project_links_migration(maintenance: &mut PgConnection, base_url:
 
     test_admin.close().await;
     sqlx::query("DROP DATABASE aw_project_links_test WITH (FORCE)")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+}
+
+/// The statement fails with this SQLSTATE and changes nothing.
+async fn expect_sqlstate(pool: &PgPool, statement: &str, expected: &str) {
+    let error = sqlx::query(AssertSqlSafe(statement.to_owned()))
+        .execute(pool)
+        .await
+        .expect_err(statement);
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some(expected),
+        "{statement}"
+    );
+}
+
+async fn check_service_authority_migration(maintenance: &mut PgConnection, base_url: &Url) {
+    let (test_admin, test_migration_url) = database_before_upgrade(
+        maintenance,
+        base_url,
+        "aw_service_authority_test",
+        &[
+            FOUNDATION,
+            USAGE,
+            GIT_REVIEWS,
+            FOLDERS_CREATED_AT,
+            PROJECT_LINKS,
+        ],
+    )
+    .await;
+
+    // Two workspaces. The first has an agent with one open and one ended session, and an
+    // integration. Each has a service principal without a service record.
+    admin_sql(
+        &test_admin,
+        "
+        INSERT INTO aw.workspaces (workspace_id, name, created_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', 'first', now()),
+            ('00000000-0000-4000-8000-00000000000b', 'second', now());
+        INSERT INTO aw.principals (workspace_id, principal_id, kind, owner_principal_id, created_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000001', 'service', NULL, now()),
+            ('00000000-0000-4000-8000-00000000000b', '00000000-0000-4000-8000-000000000002', 'service', NULL, now()),
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000003', 'agent',
+             '00000000-0000-4000-8000-000000000001', now());
+        INSERT INTO aw.agents (workspace_id, agent_id, display_name, lifecycle, revision, created_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000003', 'agent', 'active', 4, now());
+        INSERT INTO aw.api_tokens (workspace_id, api_token_id, principal_id, issued_by_principal_id,
+                                   secret_hash, permission_ceiling, created_at, expires_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000004',
+             '00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000001',
+             sha256('fixture'), '{\"scopes\":[]}', now(), now() + interval '1 day');
+        INSERT INTO aw.agent_sessions (workspace_id, session_id, agent_id, api_token_id, integration_mode,
+                                       capability_manifest, created_at, ended_at, end_reason) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000005',
+             '00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000004', 'api', '{}', now(), NULL, NULL),
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000006',
+             '00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000004', 'api', '{}', now(), now(), 'closed');
+        INSERT INTO aw.integrations (workspace_id, integration_id, managed_by_principal_id, name, kind,
+                                     status, revision, created_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000007',
+             '00000000-0000-4000-8000-000000000001', 'runner', 'runner', 'active', 7, now());
+    ",
+    )
+    .await;
+
+    let runtime_url = upgrade_to_current(&test_admin, &test_migration_url).await;
+
+    let columns: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, coalesce(domain_name, data_type)::text,
+                is_nullable::text, column_default::text
+         FROM information_schema.columns
+         WHERE table_schema = 'aw' AND (table_name = 'service_principals'
+            OR (table_name, column_name) IN (('agents', 'permission_ceiling'),
+               ('agent_sessions', 'reported_work_state'), ('integrations', 'reporter_principal_id')))
+         ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&test_admin)
+    .await
+    .unwrap();
+    let expected = [
+        ("agent_sessions", "reported_work_state", "text", "YES", None),
+        ("agents", "permission_ceiling", "object_json", "YES", None),
+        ("integrations", "reporter_principal_id", "uuid", "YES", None),
+        ("service_principals", "workspace_id", "uuid", "NO", None),
+        ("service_principals", "principal_id", "uuid", "NO", None),
+        ("service_principals", "name", "text", "NO", None),
+        (
+            "service_principals",
+            "permission_ceiling",
+            "object_json",
+            "NO",
+            None,
+        ),
+        (
+            "service_principals",
+            "revision",
+            "positive_revision",
+            "NO",
+            Some("1"),
+        ),
+        (
+            "service_principals",
+            "created_at",
+            "timestamp with time zone",
+            "NO",
+            None,
+        ),
+    ];
+    assert_eq!(
+        columns,
+        expected.map(|(table, column, kind, nullable, default)| (
+            table.into(),
+            column.into(),
+            kind.into(),
+            nullable.into(),
+            default.map(str::to_owned)
+        ))
+    );
+
+    // Existing rows are unchanged, and no authority, work state, reporter or service
+    // record is invented for them.
+    let unchanged: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM aw.agents WHERE revision = 4 AND permission_ceiling IS NULL),
+                (SELECT count(*) FROM aw.agent_sessions WHERE reported_work_state IS NULL),
+                (SELECT count(*) FROM aw.integrations
+                 WHERE revision = 7 AND status = 'active' AND reporter_principal_id IS NULL),
+                (SELECT count(*) FROM aw.service_principals)",
+    )
+    .fetch_one(&test_admin)
+    .await
+    .unwrap();
+    assert_eq!(unchanged, (1, 2, 1, 0));
+
+    // The runtime role reaches the new table only once its grants are provisioned again.
+    let runtime = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(runtime_url.as_str())
+        .await
+        .unwrap();
+    expect_sqlstate(&runtime, "SELECT 1 FROM aw.service_principals", "42501").await;
+    admin_sql(
+        &test_admin,
+        "
+        GRANT USAGE ON TYPE aw.object_json, aw.positive_revision TO aw_foundation_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;
+    ",
+    )
+    .await;
+
+    let first = "00000000-0000-4000-8000-00000000000a";
+    let second = "00000000-0000-4000-8000-00000000000b";
+    let service = "00000000-0000-4000-8000-000000000001";
+    let foreign_service = "00000000-0000-4000-8000-000000000002";
+    let create_service = |workspace: &str, principal: &str, ceiling: &str| {
+        format!(
+            "INSERT INTO aw.service_principals
+                 (workspace_id, principal_id, name, permission_ceiling, created_at)
+             VALUES ('{workspace}', '{principal}', 'ci', {ceiling}, now())"
+        )
+    };
+    let scopes = r#"'{"scopes":["tasks.read"]}'"#;
+    for (statement, code) in [
+        (create_service(first, foreign_service, scopes), "23503"),
+        (create_service(first, service, "NULL"), "23502"),
+        (create_service(first, service, "'[]'"), "23514"),
+    ] {
+        expect_sqlstate(&runtime, &statement, code).await;
+    }
+    for (workspace, principal) in [(first, service), (second, foreign_service)] {
+        sqlx::query(AssertSqlSafe(create_service(workspace, principal, scopes)))
+            .execute(&runtime)
+            .await
+            .unwrap();
+    }
+    expect_sqlstate(&runtime, &create_service(first, service, scopes), "23505").await;
+    expect_sqlstate(
+        &runtime,
+        "UPDATE aw.service_principals SET revision = 0",
+        "23514",
+    )
+    .await;
+    let revisions: Vec<i64> =
+        sqlx::query_scalar("SELECT revision::bigint FROM aw.service_principals")
+            .fetch_all(&runtime)
+            .await
+            .unwrap();
+    assert_eq!(revisions, [1, 1]);
+
+    // Exactly the contract's work states are accepted.
+    let contract: Value = serde_json::from_str(include_str!(
+        "../../../docs/03-contracts/schemas/common.schema.json"
+    ))
+    .unwrap();
+    let states = contract["$defs"]["WorkState"]["enum"].as_array().unwrap();
+    assert_eq!(states.len(), 6);
+    for state in states {
+        let updated = sqlx::query("UPDATE aw.agent_sessions SET reported_work_state = $1")
+            .bind(state.as_str().unwrap())
+            .execute(&runtime)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 2);
+    }
+    for statement in [
+        "UPDATE aw.agent_sessions SET reported_work_state = 'busy'",
+        "UPDATE aw.agent_sessions SET reported_work_state = ''",
+        "UPDATE aw.agents SET permission_ceiling = '[]'",
+    ] {
+        expect_sqlstate(&runtime, statement, "23514").await;
+    }
+
+    // A reporter belongs to the integration's own workspace.
+    expect_sqlstate(
+        &runtime,
+        &format!("UPDATE aw.integrations SET reporter_principal_id = '{foreign_service}'"),
+        "23503",
+    )
+    .await;
+    for statement in [
+        format!("UPDATE aw.integrations SET reporter_principal_id = '{service}'"),
+        format!("UPDATE aw.agents SET permission_ceiling = {scopes}"),
+    ] {
+        let updated = sqlx::query(AssertSqlSafe(statement))
+            .execute(&runtime)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+    }
+
+    runtime.close().await;
+    test_admin.close().await;
+    sqlx::query("DROP DATABASE aw_service_authority_test WITH (FORCE)")
         .execute(&mut *maintenance)
         .await
         .unwrap();
