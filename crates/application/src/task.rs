@@ -560,12 +560,13 @@ pub struct EventPoll {
     pub cursor_key: [u8; 32],
 }
 
-/// Receipt and reading are independent facts about one delivery. Neither implies the
-/// other, nor that a required event was processed.
+/// Receipt, reading and processing are independent facts about one delivery. None
+/// implies another. Processing names the event that the delivery requires.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InboxMark {
     Delivered,
     Read,
+    Acknowledged { event_id: [u8; 16] },
 }
 
 pub struct MarkInbox {

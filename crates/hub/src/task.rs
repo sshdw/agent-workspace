@@ -42,6 +42,10 @@ pub fn routes() -> Router<health::HubState> {
             "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/read",
             post(mark_inbox_read),
         )
+        .route(
+            "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/ack",
+            post(ack_inbox_event),
+        )
         .route("/v1/workspaces/{workspace_id}/messages", get(list_messages))
         .route(
             "/v1/workspaces/{workspace_id}/messages/{message_id}",
@@ -1015,13 +1019,37 @@ struct InboxMarkBody {
     expected_revision: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxAckBody {
+    #[serde(deserialize_with = "artifact::revision")]
+    expected_revision: i64,
+    event_id: String,
+}
+
+fn mark_body(bytes: &[u8], mark: InboxMark) -> Result<(i64, InboxMark), TaskFailure> {
+    let body: InboxMarkBody = artifact::object_body(bytes)?;
+    Ok((body.expected_revision, mark))
+}
+
+fn ack_body(bytes: &[u8]) -> Result<(i64, InboxMark), TaskFailure> {
+    let body: InboxAckBody = artifact::object_body(bytes)?;
+    let event_id = artifact::canonical_id::<serde_json::Error>(&body.event_id)
+        .map_err(|_| TaskFailure::InvalidRequest)?;
+    let mark = InboxMark::Acknowledged {
+        event_id: *event_id.as_bytes(),
+    };
+    Ok((body.expected_revision, mark))
+}
+
 async fn mark_inbox_delivered(
     State(state): State<health::HubState>,
     Path(target): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
-    mark_inbox(state, target, headers, bytes, InboxMark::Delivered).await
+    let body = mark_body(&bytes, InboxMark::Delivered);
+    mark_inbox(state, target, headers, body).await
 }
 
 async fn mark_inbox_read(
@@ -1030,21 +1058,30 @@ async fn mark_inbox_read(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
-    mark_inbox(state, target, headers, bytes, InboxMark::Read).await
+    let body = mark_body(&bytes, InboxMark::Read);
+    mark_inbox(state, target, headers, body).await
+}
+
+async fn ack_inbox_event(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    mark_inbox(state, target, headers, ack_body(&bytes)).await
 }
 
 async fn mark_inbox(
     state: health::HubState,
     (workspace_id, inbox_item_id): (Uuid, Uuid),
     headers: HeaderMap,
-    bytes: Bytes,
-    mark: InboxMark,
+    body: Result<(i64, InboxMark), TaskFailure>,
 ) -> Response {
     let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let body: InboxMarkBody = match artifact::object_body(&bytes) {
+    let (expected_revision, mark) = match body {
         Ok(body) => body,
         Err(error) => return task_fail(&request_id, error),
     };
@@ -1057,7 +1094,7 @@ async fn mark_inbox(
                 workspace_id: *workspace_id.as_bytes(),
                 operation_id,
                 inbox_item_id: *inbox_item_id.as_bytes(),
-                expected_revision: body.expected_revision,
+                expected_revision,
                 mark,
             })
             .await,

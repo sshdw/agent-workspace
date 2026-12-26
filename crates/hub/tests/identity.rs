@@ -2526,6 +2526,350 @@ impl GrantCheck<'_> {
         trimmed.as_object_mut().unwrap().remove("event_id");
         assert_eq!(ok(keyed(&item, "delivered", "1", key)).await, trimmed);
     }
+
+    /// Acknowledging that a required event was processed. Like `inbox_marks`, without a
+    /// delivery writer.
+    async fn inbox_ack(&self) {
+        const HIDE: &str = "UPDATE aw.tasks SET archived_at = now() WHERE task_id = $1::uuid";
+        const SHOW: &str = "UPDATE aw.tasks SET archived_at = NULL WHERE task_id = $1::uuid";
+        let (owner, reader) = (&self.owner, &self.reader);
+        let task = |project: String| async move {
+            let request = self.signed(
+                owner,
+                "/tasks",
+                json!({ "project_id": project, "title": "Required", "description": "Inbox",
+                    "priority": 0, "acceptance_criteria": ["processed"] }),
+            );
+            let request = request.header("Idempotency-Key", Uuid::new_v4().to_string());
+            let created = json_ok(request.send().await.unwrap(), StatusCode::CREATED).await;
+            let task = created["task_id"].as_str().unwrap().to_owned();
+            let event: String = sqlx::query_scalar(
+                "SELECT event_id::text FROM aw.outbox_events
+                 WHERE aggregate_id = $1::uuid AND event_type = 'task.changed'",
+            )
+            .bind(&task)
+            .fetch_one(self.admin)
+            .await
+            .unwrap();
+            (task, event)
+        };
+        let open = task(self.project(owner, "workspace").await).await;
+        let other = task(self.project(owner, "workspace").await).await;
+        let closed = task(self.project(owner, "restricted").await).await;
+        let event = open.1.as_str();
+        let agent = self.agent(reader, None).await;
+        let child = self.agent(reader, Some(&agent)).await;
+        // `state` is "required", "optional" or "expired".
+        let deliver = |recipient: &str, source: &(String, String), state: &'static str| {
+            let id = Uuid::new_v4().to_string();
+            let insert = sqlx::query(
+                "INSERT INTO aw.inbox_items (workspace_id, inbox_item_id, recipient_principal_id,
+                     kind, target_type, target_id, event_id, requires_ack, processing_expired_at,
+                     dedup_key, created_at)
+                 VALUES ($1::uuid, $2::uuid, $3::uuid, 'event', 'task', $4::uuid, $5::uuid,
+                     $6 <> 'optional', CASE WHEN $6 = 'expired' THEN now() END, $2, now())",
+            )
+            .bind(self.workspace.to_owned())
+            .bind(id.clone())
+            .bind(recipient.to_owned())
+            .bind(source.0.clone())
+            .bind(source.1.clone())
+            .bind(state);
+            async move {
+                insert.execute(self.admin).await.unwrap();
+                id
+            }
+        };
+        let item = deliver(&reader.principal, &open, "required").await;
+        let optional = deliver(&reader.principal, &open, "optional").await;
+        let expired = deliver(&reader.principal, &open, "expired").await;
+        let raced = deliver(&reader.principal, &open, "required").await;
+        let late = deliver(&reader.principal, &open, "required").await;
+        let hidden = deliver(&reader.principal, &closed, "required").await;
+        let foreign = deliver(&owner.principal, &open, "required").await;
+        let agents = deliver(&agent, &open, "required").await;
+        let childs = deliver(&child, &open, "required").await;
+        let unknown = Uuid::new_v4().to_string();
+
+        let token = |principal: &str, scopes: &[&str]| {
+            let request = self.signed(
+                reader,
+                "/credentials",
+                json!({ "principal_id": principal, "authority": { "scopes": scopes },
+                    "expires_at": self.expires }),
+            );
+            async move {
+                json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["token"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        let all = ["inbox.ack", "inbox.read", "tasks.read", "events.read"];
+        let agent_token = token(&agent, &all).await;
+        let child_token = token(&child, &all).await;
+        let blind = token(
+            &reader.principal,
+            &["inbox.ack", "tasks.read", "events.read"],
+        )
+        .await;
+        let sourceless = token(&reader.principal, &all[..3]).await;
+        let looking = token(&reader.principal, &all[1..]).await;
+
+        let path = |id: &str| format!("/inbox/{id}/ack");
+        let body = |revision: &str, event: &str| json!({ "expected_revision": revision, "event_id": event });
+        let keyed = |id: &str, revision: &str, event: &str, key: Uuid| {
+            self.signed(reader, &path(id), body(revision, event))
+                .header("Idempotency-Key", key.to_string())
+        };
+        let ack =
+            |id: &str, revision: &str, event: &str| keyed(id, revision, event, Uuid::new_v4());
+        let mark = |id: &str, kind: &str, revision: &str, key: Uuid| {
+            self.signed(
+                reader,
+                &format!("/inbox/{id}/{kind}"),
+                json!({ "expected_revision": revision }),
+            )
+            .header("Idempotency-Key", key.to_string())
+        };
+        let with = |token: &str, id: &str| {
+            self.token(token, &path(id), body("1", event))
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+        };
+        let ok = |request: reqwest::RequestBuilder| async move {
+            json_ok(request.send().await.unwrap(), StatusCode::OK).await
+        };
+        let listed = |id: String| async move {
+            let request = self
+                .hub
+                .get(&format!(
+                    "/v1/workspaces/{}/inbox?limit=200",
+                    self.workspace
+                ))
+                .header("Cookie", &reader.cookie);
+            let page = json_ok(request.send().await.unwrap(), StatusCode::OK).await;
+            let items = page["items"].as_array().unwrap().clone();
+            items
+                .into_iter()
+                .find(|item| item["inbox_item_id"] == json!(id))
+        };
+        let stored = || async {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT jsonb_build_object(
+                    'items', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.inbox_item_id)
+                              FROM aw.inbox_items i),
+                    'events', (SELECT count(*) FROM aw.outbox_events),
+                    'receipts', (SELECT count(*) FROM aw.operations))",
+            )
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+
+        // Concealment comes before the event, the revision and the state.
+        let before = stored().await;
+        self.conceal(vec![
+            ("unknown", ack(&unknown, "1", event)),
+            ("another recipient", ack(&foreign, "1", event)),
+            ("own agent", ack(&agents, "1", event)),
+            ("hidden source", ack(&hidden, "1", &closed.1)),
+            ("hidden source, wrong event", ack(&hidden, "1", event)),
+            ("hidden source, stale revision", ack(&hidden, "7", event)),
+            ("agent for its owner", with(&agent_token, &item)),
+            ("child agent", with(&child_token, &childs)),
+            ("no inbox.read", with(&blind, &item)),
+            ("no events.read", with(&sourceless, &item)),
+        ])
+        .await;
+        self.refuse(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            vec![
+                ("no inbox.ack", with(&looking, &item)),
+                ("no inbox.ack, unknown item", with(&looking, &unknown)),
+            ],
+        )
+        .await;
+        let malformed = [
+            json!({}),
+            json!(["1", event]),
+            json!({ "expected_revision": "1" }),
+            json!({ "event_id": event }),
+            body("0", event),
+            body("1", "event"),
+            body("1", &event.to_uppercase()),
+            body("1", &event.replace('-', "")),
+            json!({ "expected_revision": "1", "event_id": null }),
+            json!({ "expected_revision": "1", "event_id": event, "requires_ack": true }),
+        ]
+        .map(|body| {
+            let request = self
+                .signed(reader, &path(&item), body)
+                .header("Idempotency-Key", Uuid::new_v4().to_string());
+            ("body", request)
+        });
+        self.refuse(StatusCode::BAD_REQUEST, "invalid_request", malformed.into())
+            .await;
+        self.refuse(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            vec![
+                ("ahead", ack(&item, "2", event)),
+                ("ahead, wrong event", ack(&item, "2", &other.1)),
+            ],
+        )
+        .await;
+        self.refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_reference",
+            vec![
+                ("another event", ack(&item, "1", &other.1)),
+                ("unknown event", ack(&item, "1", &unknown)),
+                ("the item itself", ack(&item, "1", &item)),
+                ("expired, another event", ack(&expired, "1", &other.1)),
+            ],
+        )
+        .await;
+        self.refuse(
+            StatusCode::CONFLICT,
+            "invalid_transition",
+            vec![
+                ("not required", ack(&optional, "1", event)),
+                ("expired", ack(&expired, "1", event)),
+            ],
+        )
+        .await;
+        assert_eq!(stored().await, before, "a refused ACK changed something");
+
+        // Processing is recorded once, and says nothing about receipt or reading.
+        let fresh = listed(item.clone()).await.unwrap();
+        assert_eq!(fresh["processing_status"], "pending");
+        let key = Uuid::new_v4();
+        let first = keyed(&item, "1", event, key).send().await.unwrap();
+        assert!(first.headers().get("idempotent-replay").is_none());
+        let done = json_ok(first, StatusCode::OK).await;
+        let mut expected = fresh.clone();
+        expected["revision"] = json!("2");
+        expected["processing_status"] = json!("acknowledged");
+        expected["acknowledged_at"] = done["acknowledged_at"].clone();
+        assert!(done["acknowledged_at"].is_string());
+        assert_eq!(done, expected);
+        assert_eq!(listed(item.clone()).await.unwrap(), done);
+        let after = stored().await;
+        let again = keyed(&item, "1", event, key).send().await.unwrap();
+        assert_eq!(again.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(again, StatusCode::OK).await, done);
+        self.refuse(
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+            vec![
+                ("another event", keyed(&item, "1", &other.1, key)),
+                ("another revision", keyed(&item, "2", event, key)),
+                ("another operation", mark(&item, "read", "1", key)),
+            ],
+        )
+        .await;
+        self.refuse(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            vec![("new key, old revision", ack(&item, "1", event))],
+        )
+        .await;
+        assert_eq!(stored().await, after);
+
+        // A repeat keeps the first time; the other marks leave processing alone.
+        assert_eq!(ok(ack(&item, "2", event)).await, done);
+        let received = ok(mark(&item, "delivered", "2", Uuid::new_v4())).await;
+        let read = ok(mark(&item, "read", "3", Uuid::new_v4())).await;
+        assert_eq!(received["read_status"], "unread");
+        assert_eq!(read["acknowledged_at"], done["acknowledged_at"]);
+        assert_eq!(ok(ack(&item, "4", event)).await, read);
+        let versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT e.aggregate_version::bigint
+             FROM aw.outbox_events e JOIN aw.operations o
+               USING (workspace_id, actor_principal_id, operation_id)
+             WHERE e.event_type = 'inbox.changed' AND e.aggregate_type = 'inbox_item'
+               AND e.aggregate_id = $1::uuid AND o.operation_kind = 'ackInboxEvent'",
+        )
+        .bind(&item)
+        .fetch_all(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(versions, [2], "one event for three acknowledgments");
+
+        // An agent acknowledges its own delivery, and so does a viewer.
+        let own = ok(with(&agent_token, &agents)).await;
+        assert_eq!(own["processing_status"], "acknowledged");
+        assert_eq!(own["delivery_status"], "pending");
+        self.sql(
+            "UPDATE aw.memberships SET role = 'viewer' WHERE principal_id = $1::uuid",
+            &reader.principal,
+        )
+        .await;
+        let viewed = deliver(&reader.principal, &open, "required").await;
+        ok(ack(&viewed, "1", event)).await;
+        self.sql(
+            "UPDATE aw.memberships SET role = 'member' WHERE principal_id = $1::uuid",
+            &reader.principal,
+        )
+        .await;
+
+        // Visibility, state and revision are those under the workspace clock.
+        let hiding = self
+            .race(ack(&raced, "1", event), Some((HIDE, &open.0)))
+            .await;
+        json_error(hiding, StatusCode::NOT_FOUND, "not_found").await;
+        self.conceal(vec![
+            ("retry", keyed(&item, "1", event, key)),
+            (
+                "other event under the key",
+                keyed(&item, "1", &unknown, key),
+            ),
+        ])
+        .await;
+        self.sql(SHOW, &open.0).await;
+        let lapsing = self
+            .race(
+                ack(&late, "1", event),
+                Some((
+                    "UPDATE aw.inbox_items SET processing_expired_at = now()
+                     WHERE inbox_item_id = $1::uuid",
+                    &late,
+                )),
+            )
+            .await;
+        json_error(lapsing, StatusCode::CONFLICT, "invalid_transition").await;
+        let (left, right) = tokio::join!(
+            ack(&raced, "1", event).send(),
+            ack(&raced, "1", event).send()
+        );
+        let mut statuses = [left.unwrap().status(), right.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        assert_eq!(listed(raced.clone()).await.unwrap()["revision"], "2");
+
+        // The obligation outlives its event in the outbox. The event ID still binds the
+        // ACK, but no answer names it any more.
+        let kept = deliver(&reader.principal, &open, "required").await;
+        self.sql(
+            "DELETE FROM aw.outbox_events WHERE event_id = $1::uuid",
+            event,
+        )
+        .await;
+        self.refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_reference",
+            vec![("another event, trimmed", ack(&kept, "1", &other.1))],
+        )
+        .await;
+        let settled = ok(ack(&kept, "1", event)).await;
+        assert_eq!(settled["processing_status"], "acknowledged");
+        assert!(settled.get("event_id").is_none());
+        assert_eq!(listed(kept.clone()).await.unwrap(), settled);
+        let mut trimmed = done.clone();
+        trimmed.as_object_mut().unwrap().remove("event_id");
+        assert_eq!(ok(keyed(&item, "1", event, key)).await, trimmed);
+    }
 }
 
 #[tokio::test]
@@ -5191,6 +5535,7 @@ async fn identity_auth_acl_and_revocation() {
     check.lineage().await;
     check.rechecks().await;
     check.inbox_marks().await;
+    check.inbox_ack().await;
     check.owners().await;
 
     let _ = member_id;

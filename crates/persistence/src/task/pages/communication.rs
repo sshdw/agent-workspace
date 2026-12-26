@@ -1,4 +1,4 @@
-//! Inbox reads and receipt marks, both through one visibility rule: a persisted
+//! Inbox reads and the recipient's own marks, both through one visibility rule: a persisted
 //! delivery is not proof of linked-object or message access.
 use super::*;
 use crate::mutate::{self, Mutation};
@@ -228,7 +228,8 @@ fn document(row: &PgRow) -> Result<(Uuid, Value), TaskFailure> {
     Ok((id, item))
 }
 
-/// Records receipt or reading of one delivery that the inbox shows its recipient now.
+/// Records receipt, reading or processing of one delivery that the inbox shows its
+/// recipient now.
 /// Every other item, unknown or hidden, is one and the same failure, also on a retry.
 pub(in crate::task) async fn mark(
     pool: &PgPool,
@@ -253,14 +254,21 @@ pub(in crate::task) async fn mark(
             "read_at",
             "read",
         ),
+        InboxMark::Acknowledged { .. } => (
+            OperationKind::AckInboxEvent,
+            "processing_status",
+            "acknowledged_at",
+            "acknowledged",
+        ),
     };
-    let digest = fingerprint(
-        kind.as_str(),
-        &json!({
-            "expected_revision": command.expected_revision,
-            "inbox_item_id": id.to_string(),
-        }),
-    )?;
+    let mut intent = json!({
+        "expected_revision": command.expected_revision,
+        "inbox_item_id": id.to_string(),
+    });
+    if let InboxMark::Acknowledged { event_id } = command.mark {
+        intent["event_id"] = json!(uuid_of(event_id));
+    }
+    let digest = fingerprint(kind.as_str(), &intent)?;
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace, true).await?;
     // Depends on the caller alone, so it says nothing about the item.
     if !access.allows(Action::InboxAck) {
@@ -285,14 +293,37 @@ pub(in crate::task) async fn mark(
     if item["revision"] != json!(command.expected_revision.to_string()) {
         return Err(TaskFailure::Conflict(TaskConflict::Revision));
     }
+    if let InboxMark::Acknowledged { event_id } = command.mark {
+        // The obligation keeps its event past outbox retention, when the item shown no
+        // longer names it. So compare with the delivery, not with the projection.
+        let origin: Option<Uuid> = sqlx::query_scalar(
+            "SELECT event_id FROM aw.inbox_items WHERE workspace_id = $1 AND inbox_item_id = $2",
+        )
+        .bind(workspace)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if origin != Some(uuid_of(event_id)) {
+            return Err(TaskFailure::Unprocessable("invalid_reference"));
+        }
+        // Nothing was required, or the obligation has already ended unprocessed.
+        if !matches!(
+            item["processing_status"].as_str(),
+            Some("pending" | "acknowledged")
+        ) {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+    }
     // A repeated mark keeps the first time and the revision, and raises no event.
     let first = item.get(stamp).is_none();
     let mut revision = command.expected_revision;
     if first {
         revision = sqlx::query_scalar(
             "UPDATE aw.inbox_items
-             SET delivered_at = CASE WHEN $5 THEN delivered_at ELSE $6 END,
-                 read_at = CASE WHEN $5 THEN $6 ELSE read_at END,
+             SET delivered_at = CASE $5 WHEN 'delivered_at' THEN $6 ELSE delivered_at END,
+                 read_at = CASE $5 WHEN 'read_at' THEN $6 ELSE read_at END,
+                 processed_at = CASE $5 WHEN 'acknowledged_at' THEN $6 ELSE processed_at END,
                  revision = revision + 1
              WHERE workspace_id = $1 AND inbox_item_id = $2 AND recipient_principal_id = $3
                AND revision = $4
@@ -302,7 +333,7 @@ pub(in crate::task) async fn mark(
         .bind(id)
         .bind(access.principal_id)
         .bind(command.expected_revision)
-        .bind(command.mark == InboxMark::Read)
+        .bind(stamp)
         .bind(at)
         .fetch_one(&mut *tx)
         .await

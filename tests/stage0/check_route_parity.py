@@ -159,7 +159,6 @@ def fixture_bindings(source):
 # is still required for the contracted route.
 KNOWN_MISSING = {
     ("abortArtifactUpload", "POST", "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/abort"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
-    ("ackInboxEvent", "POST", "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/ack"): 'TASK-05-RELIABILITY',
     ("acquireTaskLocks", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
     ("archiveGroup", "POST", "/v1/workspaces/{workspace_id}/groups/{group_id}/archive"): 'TASK-02-IDENTITY',
     ("archiveRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories/{repository_id}/archive"): 'TASK-02-IDENTITY',

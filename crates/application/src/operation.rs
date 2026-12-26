@@ -49,6 +49,7 @@ pub enum OperationKind {
     CompleteTask,
     MarkInboxDelivered,
     MarkInboxRead,
+    AckInboxEvent,
 }
 
 impl OperationKind {
@@ -101,6 +102,7 @@ impl OperationKind {
             Self::CompleteTask => "completeTask",
             Self::MarkInboxDelivered => "markInboxDelivered",
             Self::MarkInboxRead => "markInboxRead",
+            Self::AckInboxEvent => "ackInboxEvent",
         }
     }
 }
