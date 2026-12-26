@@ -2999,6 +2999,330 @@ async fn identity_auth_acl_and_revocation() {
         "cursor_invalid",
     )
     .await;
+    // Subscriptions have no write route yet, so the rows are inserted directly.
+    let subscriptions_url = format!("/v1/workspaces/{workspace_a}/subscriptions");
+    let open_project = Uuid::new_v4();
+    let closed_project = Uuid::new_v4();
+    for (id, visibility) in [(open_project, "workspace"), (closed_project, "restricted")] {
+        sqlx::query(
+            "INSERT INTO aw.projects (workspace_id,project_id,name,visibility,policy,created_at)
+             VALUES ($1::uuid,$2,'subscribed',$3,'{}',clock_timestamp())",
+        )
+        .bind(workspace_a.as_str())
+        .bind(id)
+        .bind(visibility)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    let open_task = Uuid::new_v4();
+    let closed_task = Uuid::new_v4();
+    let scoped_task = Uuid::new_v4();
+    for (id, project, scope) in [
+        (open_task, open_project, json!({})),
+        (closed_task, closed_project, json!({})),
+        (scoped_task, open_project, json!({"restricted":true})),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.tasks (workspace_id,task_id,project_id,created_by_principal_id,title,
+                                   state,task_scope,created_at,updated_at)
+             VALUES ($1::uuid,$2,$3,$4::uuid,'subscribed','todo',$5,now(),now())",
+        )
+        .bind(workspace_a.as_str())
+        .bind(id)
+        .bind(project)
+        .bind(owner_principal.as_str())
+        .bind(scope)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    let unsupported_target = Uuid::new_v4();
+    let workspace_target = Uuid::parse_str(&workspace_a).unwrap();
+    for (id, kind, project) in [
+        (workspace_target, "workspace", None),
+        (open_project, "project", Some(open_project)),
+        (closed_project, "project", Some(closed_project)),
+        (open_task, "task", Some(open_project)),
+        (closed_task, "task", Some(closed_project)),
+        (scoped_task, "task", Some(open_project)),
+        (unsupported_target, "artifact", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.workspace_objects (workspace_id,object_id,object_type,project_id)
+             VALUES ($1::uuid,$2,$3,$4)",
+        )
+        .bind(workspace_a.as_str())
+        .bind(id)
+        .bind(kind)
+        .bind(project)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    // (subscriber, ended, targets as (kind, id, stored project, path filter)).
+    // Ordinals fix the ID order, so hidden rows sit before and between visible ones.
+    type Target = (&'static str, Uuid, Option<Uuid>, bool);
+    let member = member_principal.as_str();
+    let subscriptions: [(u128, &str, bool, Vec<Target>); 13] = [
+        (
+            1,
+            member,
+            false,
+            vec![("project", closed_project, None, false)],
+        ),
+        (
+            2,
+            member,
+            false,
+            vec![("workspace", workspace_target, None, false)],
+        ),
+        (3, member, false, vec![("task", closed_task, None, false)]),
+        (
+            4,
+            member,
+            false,
+            vec![
+                ("task", open_task, None, false),
+                ("project", closed_project, None, false),
+            ],
+        ),
+        (5, member, false, vec![("task", scoped_task, None, false)]),
+        (
+            6,
+            member,
+            false,
+            vec![("artifact", unsupported_target, None, false)],
+        ),
+        (7, member, false, vec![("task", open_task, None, true)]),
+        (
+            8,
+            member,
+            false,
+            vec![("task", open_task, Some(closed_project), false)],
+        ),
+        (
+            9,
+            member,
+            true,
+            vec![("project", open_project, None, false)],
+        ),
+        (
+            10,
+            &owner_principal,
+            false,
+            vec![("project", open_project, None, false)],
+        ),
+        (
+            11,
+            member,
+            false,
+            vec![
+                ("task", open_task, Some(open_project), false),
+                ("project", open_project, None, false),
+            ],
+        ),
+        (12, member, false, vec![]),
+        (
+            13,
+            &owner_principal,
+            false,
+            vec![("task", open_task, None, false)],
+        ),
+    ];
+    for (ordinal, subscriber, ended, targets) in &subscriptions {
+        let id = Uuid::from_u128(*ordinal);
+        sqlx::query(
+            "INSERT INTO aw.subscriptions (workspace_id,subscription_id,subscriber_principal_id,
+                                           event_scope,created_at,ended_at)
+             VALUES ($1::uuid,$2,$3::uuid,'selected',now(),CASE WHEN $4 THEN now() END)",
+        )
+        .bind(workspace_a.as_str())
+        .bind(id)
+        .bind(subscriber)
+        .bind(ended)
+        .execute(&admin)
+        .await
+        .unwrap();
+        for (kind, target, project, filtered) in targets {
+            sqlx::query(
+                "INSERT INTO aw.subscription_targets (workspace_id,subscription_id,target_type,
+                                                      target_id,project_id,path_filter)
+                 VALUES ($1::uuid,$2,$3,$4,$5,CASE WHEN $6 THEN '{}'::jsonb END)",
+            )
+            .bind(workspace_a.as_str())
+            .bind(id)
+            .bind(kind)
+            .bind(target)
+            .bind(project)
+            .bind(filtered)
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+    }
+    sqlx::query(
+        "INSERT INTO aw.subscription_event_types (workspace_id,subscription_id,event_type)
+         VALUES ($1::uuid,$2,'task.changed'), ($1::uuid,$2,'message.created')",
+    )
+    .bind(workspace_a.as_str())
+    .bind(Uuid::from_u128(11))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let ids = |page: &Value| -> Vec<u128> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                Uuid::parse_str(item["subscription_id"].as_str().unwrap())
+                    .unwrap()
+                    .as_u128()
+            })
+            .collect()
+    };
+    let subscribed = |query: &str, session: &str| {
+        let request = hub
+            .get(&format!("{subscriptions_url}{query}"))
+            .header("Cookie", session);
+        async move { request.send().await.unwrap() }
+    };
+    let all = json_ok(subscribed("", &member_cookie).await, StatusCode::OK).await;
+    assert_eq!(ids(&all), [2, 11, 12]);
+    let mut targets = vec![
+        json!({"kind":"project","id":open_project}),
+        json!({"kind":"task","id":open_task,"project_id":open_project}),
+    ];
+    assert_eq!(
+        all["items"][1],
+        json!({"subscription_id":Uuid::from_u128(11),"revision":"1","event_scope":"selected",
+            "targets":targets,"event_types":["message.created","task.changed"]})
+    );
+    targets.clear();
+    assert_eq!(all["items"][2]["targets"], Value::Array(targets));
+    let owned = json_ok(subscribed("", &cookie).await, StatusCode::OK).await;
+    assert_eq!(ids(&owned), [10, 13]);
+    // Hidden rows are filtered before the limit.
+    let mut cursor = String::new();
+    let mut walked = Vec::new();
+    let mut first_cursor = String::new();
+    loop {
+        let page = json_ok(
+            subscribed(&format!("?limit=1{cursor}"), &member_cookie).await,
+            StatusCode::OK,
+        )
+        .await;
+        walked.extend(ids(&page));
+        let Some(next) = page["next_cursor"].as_str() else {
+            break;
+        };
+        if first_cursor.is_empty() {
+            first_cursor = next.to_owned();
+        }
+        cursor = format!("&page_cursor={next}");
+    }
+    assert_eq!(walked, [2, 11, 12]);
+    json_error(
+        subscribed(&format!("?limit=1&page_cursor={first_cursor}"), &cookie).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    // A grant reveals the restricted targets and retires the earlier cursor.
+    sqlx::query(
+        "INSERT INTO aw.project_grants (workspace_id,grant_id,project_id,principal_id,
+                                        granted_by_principal_id,permission_scope,created_at)
+         VALUES ($1::uuid,$2,$3,$4::uuid,$5::uuid,$6,now())",
+    )
+    .bind(workspace_a.as_str())
+    .bind(Uuid::new_v4())
+    .bind(closed_project)
+    .bind(member)
+    .bind(owner_principal.as_str())
+    .bind(json!({"scopes":["projects.read","tasks.read"]}))
+    .execute(&admin)
+    .await
+    .unwrap();
+    json_error(
+        subscribed(
+            &format!("?limit=1&page_cursor={first_cursor}"),
+            &member_cookie,
+        )
+        .await,
+        StatusCode::CONFLICT,
+        "scope_changed",
+    )
+    .await;
+    let granted = json_ok(subscribed("", &member_cookie).await, StatusCode::OK).await;
+    assert_eq!(ids(&granted), [1, 2, 3, 4, 11, 12]);
+    // A bearer ceiling narrows the targets; without events.read there is no list.
+    let narrow = json_ok(
+        hub.post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({"principal_id":owner_principal,
+                "authority":{"scopes":["events.read","tasks.read"]},"expires_at":expires}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let narrow = narrow["token"].as_str().unwrap();
+    let narrowed = json_ok(
+        hub.get(&subscriptions_url)
+            .bearer_auth(narrow)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ids(&narrowed), [13]);
+    for token in [selfread, &rotating_token] {
+        json_error(
+            hub.get(&subscriptions_url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+    }
+    json_error(
+        hub.get(&format!("/v1/workspaces/{workspace_b}/subscriptions"))
+            .bearer_auth(narrow)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
+    for query in [
+        "?limit=0",
+        "?limit=201",
+        "?limit=1&limit=1",
+        "?project_id=00000000-0000-4000-8000-000000000000",
+    ] {
+        json_error(
+            subscribed(query, &member_cookie).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    json_error(
+        subscribed("?page_cursor=not-a-real-cursor", &member_cookie).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+
     // Credential metadata: the caller's own and directly owned agents' only.
     let credentials_url = format!("/v1/workspaces/{workspace_a}/credentials");
     let member_agent = hub

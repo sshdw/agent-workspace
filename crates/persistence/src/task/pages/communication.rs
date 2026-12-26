@@ -10,7 +10,7 @@ const EVENT: usize = 3;
 /// Classify projects once for this recipient and action. A historical target or
 /// group expansion is never enough by itself. Unsupported grant dimensions or
 /// lineage cannot silently widen a project grant to this operation.
-async fn scopes(
+pub(super) async fn scopes(
     tx: &mut Transaction<'_, Postgres>,
     workspace: Uuid,
     actor: &Access,

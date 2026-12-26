@@ -6,6 +6,7 @@ mod credentials;
 mod groups;
 mod recovery;
 mod search;
+mod subscriptions;
 
 use super::{disclosure::action_list_only, *};
 use aw_application::task::{ListTaskPage, TaskCollection};
@@ -96,6 +97,7 @@ impl Page {
             TaskCollection::Inbox => json!(["inbox"]),
             TaskCollection::Projects => json!(["projects"]),
             TaskCollection::Groups => json!(["groups"]),
+            TaskCollection::Subscriptions => json!(["subscriptions"]),
             TaskCollection::Credentials => json!(["credentials"]),
             TaskCollection::Project { project_id } => json!(["project", project_id]),
             TaskCollection::Repositories { project_id } => json!(["repositories", project_id]),
@@ -205,6 +207,7 @@ impl Page {
             TaskCollection::Recoveries { .. } => &[Action::RecoveryRead],
             TaskCollection::Credentials => &[Action::CredentialsManage],
             TaskCollection::Inbox => &[Action::InboxRead],
+            TaskCollection::Subscriptions => &[Action::EventsRead],
             TaskCollection::Projects | TaskCollection::Project { .. } => &[Action::ProjectsRead],
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
@@ -253,6 +256,9 @@ impl Page {
         }
         if let TaskCollection::Groups = self.target {
             return groups::project(self, tx, at, deadline, authority).await;
+        }
+        if let TaskCollection::Subscriptions = self.target {
+            return subscriptions::project(self, tx, access, at, deadline, authority).await;
         }
         if let TaskCollection::Credentials = self.target {
             return credentials::project(self, tx, access, at, deadline, authority).await;
@@ -368,6 +374,7 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::Subscriptions
             | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
@@ -706,6 +713,7 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::Subscriptions
             | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
