@@ -463,6 +463,40 @@ pub struct StartTask {
     pub context_version: String,
 }
 
+/// `release` ends the attempt through recovery instead of keeping it blocked.
+pub struct BlockTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub reason: String,
+    pub release: bool,
+}
+
+pub struct UnblockTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub context_version: String,
+    pub reason: Option<String>,
+}
+
+pub struct FailTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub reason: String,
+    pub checkpoint_id: Option<[u8; 16]>,
+}
+
 pub struct PublishResult {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -741,6 +775,21 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn release_lease(
         &self,
         command: ReleaseLease,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn block_task(
+        &self,
+        command: BlockTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn unblock_task(
+        &self,
+        command: UnblockTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn fail_task(
+        &self,
+        command: FailTask,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn get_recovery(

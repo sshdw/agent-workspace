@@ -1,5 +1,7 @@
 //! REST task baseline. Authentication, CSRF and ceilings match the identity routes.
 
+mod lifecycle;
+
 use aw_application::{
     context::CheckContext,
     task::{
@@ -137,6 +139,18 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/start",
             post(start_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/block",
+            post(lifecycle::block_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/unblock",
+            post(lifecycle::unblock_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/fail",
+            post(lifecycle::fail_task),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/hold",
