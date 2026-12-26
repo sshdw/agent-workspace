@@ -294,7 +294,7 @@ pub(super) async fn cancel_task(
 }
 
 /// Returns a finished or cancelled task to the queue. Its attempts, results and verdicts
-/// stay as they are, and the next execution needs a claim of its own.
+/// stay stored, but the next execution needs a claim, a result and a review of its own.
 pub(super) async fn reopen_task(
     pool: &PgPool,
     command: TaskDecision,
@@ -315,15 +315,20 @@ pub(super) async fn reopen_task(
     } else {
         "todo"
     };
-    let revision = save_revision(
-        &mut open.tx,
-        request.workspace,
-        request.task,
-        open.at,
-        Some(next),
-        None,
+    // Without a current result, neither the old one nor an approval of it can complete the
+    // task again.
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE aw.tasks
+         SET state = $4, current_result_id = NULL, updated_at = $3, revision = revision + 1
+         WHERE workspace_id = $1 AND task_id = $2 RETURNING revision",
     )
-    .await?;
+    .bind(request.workspace)
+    .bind(request.task)
+    .bind(open.at)
+    .bind(next)
+    .fetch_one(&mut *open.tx)
+    .await
+    .map_err(unavailable)?;
     let mut facts = vec![("task.changed", "task", request.task, revision, "updated")];
     suspend_dependents(&request, &mut open, &mut facts).await?;
     request.succeed(open, facts).await

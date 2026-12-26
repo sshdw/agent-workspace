@@ -2033,11 +2033,16 @@ impl OwnedTransitions<'_> {
     /// revision 4.
     async fn produced(&self, title: &str) -> (Attempt, Value) {
         let task = self.task(title).await;
+        self.produce(task, 1).await
+    }
+
+    /// The same for a task that is ready at `revision`. Three revisions pass.
+    async fn produce(&self, task: String, revision: i64) -> (Attempt, Value) {
         let (status, claimed) = self
             .post(
                 None,
                 &format!("/tasks/{task}/claim"),
-                &json!({"expected_revision": "1"}),
+                &json!({"expected_revision": revision.to_string()}),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{claimed}");
@@ -2048,14 +2053,14 @@ impl OwnedTransitions<'_> {
         });
         let mut body = json!({
             "ownership": ownership,
-            "expected_revision": "2",
+            "expected_revision": (revision + 1).to_string(),
             "context_version": self.own_context(&task).await,
         });
         let (status, value) = self
             .post(None, &format!("/tasks/{task}/start"), &body)
             .await;
         assert_eq!(status, StatusCode::OK, "{value}");
-        body["expected_revision"] = json!("3");
+        body["expected_revision"] = json!((revision + 2).to_string());
         body["context_version"] = json!(self.own_context(&task).await);
         body["summary"] = json!("Finished");
         let (status, result) = self
@@ -2064,7 +2069,7 @@ impl OwnedTransitions<'_> {
         assert_eq!(status, StatusCode::CREATED, "{result}");
         let attempt = Attempt {
             task,
-            revision: 4,
+            revision: revision + 3,
             ownership,
         };
         (attempt, result["result_id"].clone())
@@ -2173,6 +2178,7 @@ impl OwnedTransitions<'_> {
         self.cancel_active(worker).await;
         self.cancel_elsewhere(worker).await;
         self.reopen(worker, peer).await;
+        self.reopen_reviewed().await;
         self.reopen_many().await;
         self.archive(worker).await;
         self.decision_access(worker).await;
@@ -2516,7 +2522,7 @@ impl OwnedTransitions<'_> {
         let (key, reopened) = self.decide(&done, "reopen", 5).await;
         assert_eq!(reopened["status"], "todo");
         assert_eq!(reopened["revision"], "6");
-        assert!(reopened["result_id"].is_string(), "results are history");
+        assert!(reopened.get("result_id").is_none(), "nothing is current");
         assert_eq!(
             self.audited(key, &done).await,
             [("tasks.approve".to_owned(), 6, Some("Decided".to_owned()))]
@@ -2617,6 +2623,166 @@ impl OwnedTransitions<'_> {
         .execute(self.admin)
         .await
         .unwrap();
+    }
+
+    /// A request about one result, for `/reviews` or `/complete`.
+    async fn about(&self, task: &str, result: &Value) -> Value {
+        json!({
+            "expected_revision": self.state(task).await.1.to_string(),
+            "result_id": result,
+            "context_version": self.own_context(task).await,
+        })
+    }
+
+    async fn review(&self, task: &str, result: &Value) -> String {
+        let body = self.about(task, result).await;
+        self.created(&format!("/tasks/{task}/reviews"), &body).await["review_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn approve(&self, reviewer: &Worker, task: &str, review: &str, result: &Value) -> Value {
+        let (status, value) = self
+            .post(
+                Some(&reviewer.token),
+                &format!("/tasks/{task}/reviews/{review}/submit"),
+                &json!({
+                    "expected_revision": "1",
+                    "expected_task_revision": self.state(task).await.1.to_string(),
+                    "result_id": result,
+                    "verdict": "approved",
+                    "findings": "Looks right",
+                    "evidence": [],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        value
+    }
+
+    /// What was approved before a reopening cannot complete the task after it.
+    async fn reopen_reviewed(&self) {
+        let scopes = [
+            "workspace.read",
+            "agents.session",
+            "tasks.read",
+            "tasks.review",
+        ];
+        let reviewer = self.worker("Reviews", &scopes, false).await;
+        self.created(
+            &format!("/projects/{}/grants", self.project),
+            &json!({
+                "principal_id": reviewer.principal,
+                "authority": {"scopes": &scopes[2..]},
+                "reason": "Authorize the review fixture",
+            }),
+        )
+        .await;
+        let created = self
+            .created(
+                "/tasks",
+                &json!({
+                    "project_id": self.project,
+                    "title": "Reviewed and reopened",
+                    "description": "Owned transition fixture.",
+                    "priority": 0,
+                    "acceptance_criteria": ["the reviewer agrees"],
+                    "review_policy": {
+                        "require_review": true,
+                        "allowed_reviewer_kinds": ["human", "agent"],
+                        "required_check_ids": [],
+                        "critical": false,
+                    },
+                }),
+            )
+            .await;
+        let task = created["task_id"].as_str().unwrap();
+        let complete = format!("/tasks/{task}/complete");
+        let reviews = format!("/tasks/{task}/reviews");
+        let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+        let conflict = StatusCode::CONFLICT;
+
+        let (_, old) = self.produce(task.to_owned(), 1).await;
+        let approved = self.review(task, &old).await;
+        let open = self.review(task, &old).await;
+        self.approve(&reviewer, task, &approved, &old).await;
+        let body = self.about(task, &old).await;
+        let (status, value) = self.post(None, &complete, &body).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(self.state(task).await, ("done".to_owned(), 6));
+
+        let (_, reopened) = self.decide(task, "reopen", 6).await;
+        assert!(reopened.get("result_id").is_none());
+        let body = self.about(task, &old).await;
+        self.refused(None, &complete, &body, unprocessable, "invalid_reference")
+            .await;
+
+        // Neither before nor after the new attempt has a result of its own.
+        let (status, claimed) = self
+            .post(
+                None,
+                &format!("/tasks/{task}/claim"),
+                &json!({"expected_revision": "7"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{claimed}");
+        let mut body = json!({
+            "ownership": {
+                "attempt_id": claimed["lease"]["attempt_id"],
+                "lease_id": claimed["lease"]["lease_id"],
+                "generation": claimed["lease"]["generation"],
+            },
+            "expected_revision": "8",
+            "context_version": self.own_context(task).await,
+        });
+        let (status, value) = self
+            .post(None, &format!("/tasks/{task}/start"), &body)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let stale = self.about(task, &old).await;
+        for path in [&complete, &reviews] {
+            self.refused(None, path, &stale, unprocessable, "invalid_reference")
+                .await;
+        }
+        body["expected_revision"] = json!("9");
+        body["context_version"] = json!(self.own_context(task).await);
+        body["summary"] = json!("Finished again");
+        let new = self.created(&format!("/tasks/{task}/results"), &body).await["result_id"].clone();
+        assert_ne!(new, old);
+        let stale = self.about(task, &old).await;
+        for path in [&complete, &reviews] {
+            self.refused(None, path, &stale, unprocessable, "invalid_reference")
+                .await;
+        }
+        let fresh = self.about(task, &new).await;
+        self.refused(None, &complete, &fresh, conflict, "review_required")
+            .await;
+
+        // The request left open by the first attempt is about the old result only, also
+        // once the task is in review again.
+        let requested = self.review(task, &new).await;
+        let late = self.approve(&reviewer, task, &open, &old).await;
+        assert_eq!(late["validity"], "obsolete");
+        let fresh = self.about(task, &new).await;
+        self.refused(None, &complete, &fresh, conflict, "review_required")
+            .await;
+
+        self.approve(&reviewer, task, &requested, &new).await;
+        let fresh = self.about(task, &new).await;
+        let (status, value) = self.post(None, &complete, &fresh).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["result_id"], new);
+        assert_eq!(self.state(task).await, ("done".to_owned(), 12));
+        let stored: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM aw.task_results r WHERE r.task_id = $1),
+                 (SELECT count(*) FROM aw.reviews v WHERE v.task_id = $1 AND v.verdict = 'approved')",
+        )
+        .bind(Uuid::parse_str(task).unwrap())
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(stored, (2, 3), "history is kept");
     }
 
     async fn reopen_many(&self) {
