@@ -46,6 +46,7 @@ impl Role {
             | Action::RecoveryRead
             | Action::EventsRead
             | Action::InboxRead
+            | Action::InboxAck
             | Action::MessagesRead
             | Action::KnowledgeRead
             | Action::ArtifactsRead

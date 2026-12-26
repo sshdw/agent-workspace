@@ -152,7 +152,7 @@ fn present_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Str
     String::deserialize(deserializer).map(Some)
 }
 
-fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+pub(crate) fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let text = String::deserialize(deserializer)?;
     parse_revision(&text)
         .ok()
