@@ -162,7 +162,6 @@ KNOWN_MISSING = {
     ("ackInboxEvent", "POST", "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/ack"): 'TASK-05-RELIABILITY',
     ("acquireTaskLocks", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
     ("archiveArtifact", "POST", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/archive"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
-    ("archiveFolder", "POST", "/v1/workspaces/{workspace_id}/folders/{folder_id}/archive"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("archiveGroup", "POST", "/v1/workspaces/{workspace_id}/groups/{group_id}/archive"): 'TASK-02-IDENTITY',
     ("archiveRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories/{repository_id}/archive"): 'TASK-02-IDENTITY',
     ("archiveTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/archive"): 'TASK-04-COORDINATION',

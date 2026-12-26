@@ -1094,6 +1094,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     verify_create_folder(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_update_folder(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_upload_readback(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_archive_folder(&hub, &admin, &workspace, &cookie, &csrf).await;
 }
 
 #[tokio::test]
@@ -5993,6 +5994,637 @@ async fn verify_upload_readback(
     .await
     .unwrap();
     get(upload, creator, StatusCode::NOT_FOUND).await;
+}
+
+async fn verify_archive_folder(
+    hub: &Hub,
+    admin: &PgPool,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let uuid = |id: &str| Uuid::parse_str(id).unwrap();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let human = |path: String, body: Value| async move {
+        mutate(hub, cookie, csrf, &path, body, StatusCode::CREATED).await
+    };
+    let mut projects = Vec::new();
+    for (name, visibility) in [
+        ("AF Open", "workspace"),
+        ("AF Restricted", "restricted"),
+        ("AF Archived", "workspace"),
+    ] {
+        let created = human(
+            format!("{prefix}/projects"),
+            json!({ "name": name, "visibility": visibility, "review_policy": {} }),
+        )
+        .await;
+        projects.push(text(&created["project_id"]));
+    }
+    let [open, restricted, gone] = [&projects[0], &projects[1], &projects[2]];
+    let owner_id: String = sqlx::query_scalar(
+        "SELECT principal_id::text FROM aw.principals p
+         JOIN aw.human_users u USING (user_id)
+         WHERE p.workspace_id = $1 AND u.login_key = 'owner@example.test'",
+    )
+    .bind(ws_uuid)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let agent = human(
+        format!("{prefix}/agents"),
+        json!({ "display_name": "af-agent" }),
+    )
+    .await;
+    let agent_id = text(&agent["agent_id"]);
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let mut tokens = Vec::new();
+    for (principal, scopes) in [
+        (&owner_id, json!(["artifacts.delete", "artifacts.read"])),
+        (&owner_id, json!(["artifacts.delete"])),
+        (&owner_id, json!(["artifacts.write", "artifacts.read"])),
+        (&agent_id, json!(["artifacts.write", "artifacts.read"])),
+    ] {
+        let token = human(
+            format!("{prefix}/credentials"),
+            json!({
+                "principal_id": principal,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }),
+        )
+        .await;
+        tokens.push(text(&token["token"]));
+    }
+    let [full, blind, editor, writer] = [&tokens[0], &tokens[1], &tokens[2], &tokens[3]];
+
+    let folder = |name: &'static str, project: Option<&String>, parent: Option<&String>| {
+        let mut body = json!({ "name": name });
+        if let Some(project) = project {
+            body["project_id"] = json!(project);
+        }
+        if let Some(parent) = parent {
+            body["parent_folder_id"] = json!(parent);
+        }
+        let created = human(format!("{prefix}/folders"), body);
+        async move { text(&created.await["folder_id"]) }
+    };
+    let call = |method: reqwest::Method, token: &str, path: String, key: Uuid, body: String| {
+        hub.client
+            .request(method, format!("{}{prefix}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", key.to_string())
+            .body(body)
+            .send()
+    };
+    let send = |token: &str, id: &str, key: Uuid, body: String| {
+        let path = format!("/folders/{id}/archive");
+        call(reqwest::Method::POST, token, path, key, body)
+    };
+    let at = |revision: &str| json!({ "expected_revision": revision, "reason": "af-reason" });
+    let archive = |token: &str, id: &str, revision: &str, status: StatusCode| {
+        let request = send(token, id, Uuid::new_v4(), at(revision).to_string());
+        async move { json_at(request.await.unwrap(), status).await }
+    };
+    let sha = hex(&Sha256::digest(b"body"));
+    let intent = |folder: &str| {
+        json!({
+            "project_id": open,
+            "folder_id": folder,
+            "name": "af-file.txt",
+            "media_type": "text/plain",
+            "size_bytes": "4",
+            "sha256": sha
+        })
+        .to_string()
+    };
+    let upload = |folder: &str| {
+        let request = call(
+            reqwest::Method::POST,
+            writer,
+            "/artifact-uploads".to_owned(),
+            Uuid::new_v4(),
+            intent(folder),
+        );
+        async move {
+            let made = json_at(request.await.unwrap(), StatusCode::CREATED).await;
+            text(&made["upload_id"])
+        }
+    };
+    let stage = |upload: String| {
+        let request = hub
+            .client
+            .put(format!(
+                "{}{prefix}/artifact-uploads/{upload}/content",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/octet-stream")
+            .header("Authorization", format!("Bearer {writer}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .body("body")
+            .send();
+        async move { json_at(request.await.unwrap(), StatusCode::OK).await }
+    };
+    let publish = |upload: &str| {
+        call(
+            reqwest::Method::POST,
+            writer,
+            format!("/artifact-uploads/{upload}/publish"),
+            Uuid::new_v4(),
+            "{}".to_owned(),
+        )
+    };
+    let listed = || async {
+        let response = hub
+            .client
+            .get(format!("{}{prefix}/folders?limit=200", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {full}"))
+            .send()
+            .await
+            .unwrap();
+        json_at(response, StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    // Everything a refused request could have touched.
+    let state = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT concat(
+                (SELECT string_agg(f::text, ';' ORDER BY f.folder_id)
+                 FROM aw.folders f WHERE f.workspace_id = $1),
+                (SELECT string_agg(a::text, ';' ORDER BY a.artifact_id)
+                 FROM aw.artifacts a WHERE a.workspace_id = $1),
+                (SELECT string_agg(o::text, ';' ORDER BY o.object_id)
+                 FROM aw.workspace_objects o WHERE o.workspace_id = $1),
+                (SELECT count(*) FROM aw.artifact_versions WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.artifact_uploads WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.audit_records WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.outbox_events WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.operations WHERE workspace_id = $1))",
+        )
+        .bind(ws_uuid)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    let run = |sql: &'static str, id: String| async move {
+        sqlx::query(sql)
+            .bind(uuid(&id))
+            .execute(admin)
+            .await
+            .unwrap();
+    };
+    let close_folder = "UPDATE aw.folders SET archived_at = clock_timestamp() WHERE folder_id = $1";
+    let open_folder = "UPDATE aw.folders SET archived_at = NULL WHERE folder_id = $1";
+    let close_artifacts =
+        "UPDATE aw.artifacts SET archived_at = clock_timestamp() WHERE folder_id = $1";
+    let open_artifacts = "UPDATE aw.artifacts SET archived_at = NULL WHERE folder_id = $1";
+    let bare = |mut failed: Value| {
+        failed["error"]
+            .as_object_mut()
+            .unwrap()
+            .remove("request_id")
+            .unwrap();
+        failed
+    };
+
+    // An empty folder is archived in both scopes. The child goes first, and once it is
+    // archived it no longer holds the parent.
+    for project in [Some(open), None] {
+        let top = folder("af-top", project, None).await;
+        let child = folder("af-child", project, Some(&top)).await;
+        let before = state().await;
+        let refused = archive(full, &top, "1", StatusCode::CONFLICT).await;
+        assert_eq!(refused["error"]["code"], "invalid_transition");
+        assert_eq!(state().await, before);
+        for id in [&child, &top] {
+            let mut expected = listed()
+                .await
+                .into_iter()
+                .find(|item| item["folder_id"] == json!(id))
+                .unwrap();
+            let archived = archive(full, id, "1", StatusCode::OK).await;
+            expected["revision"] = json!("2");
+            expected["archived_at"] = archived["archived_at"].clone();
+            assert!(archived["archived_at"].is_string());
+            assert_eq!(archived, expected);
+            assert!(
+                listed()
+                    .await
+                    .iter()
+                    .all(|item| item["folder_id"] != json!(id))
+            );
+            let recorded: (i64, i64, i64) = sqlx::query_as(
+                "SELECT
+                   (SELECT count(*) FROM aw.outbox_events
+                    WHERE workspace_id = $1 AND aggregate_type = 'folder' AND aggregate_id = $2
+                      AND event_type = 'folder.changed' AND aggregate_version = 2
+                      AND payload = '{\"change\": \"updated\"}'::jsonb
+                      AND project_id IS NOT DISTINCT FROM $3),
+                   (SELECT count(*) FROM aw.audit_records
+                    WHERE workspace_id = $1 AND target_type = 'folder' AND target_id = $2
+                      AND target_version = 2 AND action = 'artifacts.delete'
+                      AND result = 'succeeded' AND reason = 'af-reason'
+                      AND project_id IS NOT DISTINCT FROM $3),
+                   (SELECT count(*) FROM aw.folders f
+                    JOIN aw.workspace_objects o
+                      ON o.workspace_id = f.workspace_id AND o.object_id = f.folder_id
+                     AND o.object_type = 'folder' AND o.archived_at = f.archived_at
+                    WHERE f.workspace_id = $1 AND f.folder_id = $2 AND f.revision = 2)",
+            )
+            .bind(ws_uuid)
+            .bind(uuid(id))
+            .bind(project.map(|id| uuid(id)))
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            assert_eq!(recorded, (1, 1, 1));
+        }
+    }
+
+    // Whatever is inside, the refusal is the same and names nothing.
+    let with_child = folder("af-with-child", Some(open), None).await;
+    folder("af-inner", Some(open), Some(&with_child)).await;
+    let with_intent = folder("af-with-intent", Some(open), None).await;
+    upload(&with_intent).await;
+    let with_file = folder("af-with-file", Some(open), None).await;
+    let published = upload(&with_file).await;
+    stage(published.clone()).await;
+    json_at(publish(&published).await.unwrap(), StatusCode::CREATED).await;
+    // Rows the caller has no way to see: they belong to a project hidden from it.
+    let with_hidden_child = folder("af-with-hidden-child", Some(open), None).await;
+    let with_hidden_file = folder("af-with-hidden-file", Some(open), None).await;
+    let hidden = folder("af-hidden", Some(restricted), None).await;
+    let hidden_empty = folder("af-hidden-empty", Some(restricted), None).await;
+    let hidden_done = folder("af-hidden-done", Some(restricted), None).await;
+    let in_gone = folder("af-in-gone", Some(gone), None).await;
+    sqlx::query("UPDATE aw.folders SET parent_folder_id = $2 WHERE folder_id = $1")
+        .bind(uuid(&hidden))
+        .bind(uuid(&with_hidden_child))
+        .execute(admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.artifacts (workspace_id, artifact_id, project_id, folder_id,
+            created_by_principal_id, name, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'af-hidden.txt', clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::new_v4())
+    .bind(uuid(restricted))
+    .bind(uuid(&with_hidden_file))
+    .bind(uuid(&agent_id))
+    .execute(admin)
+    .await
+    .unwrap();
+    let hidden_key = Uuid::new_v4();
+    let done = send(full, &hidden_done, hidden_key, at("1").to_string()).await;
+    json_at(done.unwrap(), StatusCode::OK).await;
+    for sql in [
+        "UPDATE aw.project_grants SET revoked_at = clock_timestamp() WHERE project_id = $1",
+        "UPDATE aw.projects SET archived_at = clock_timestamp() WHERE project_id = $1",
+    ] {
+        let project = if sql.contains("grants") {
+            restricted
+        } else {
+            gone
+        };
+        run(sql, project.clone()).await;
+    }
+    // Once the project is hidden, so is the first result.
+    let lost = send(full, &hidden_done, hidden_key, at("1").to_string()).await;
+    json_at(lost.unwrap(), StatusCode::NOT_FOUND).await;
+    let before = state().await;
+    let mut failures = Vec::new();
+    for id in [
+        &with_child,
+        &with_intent,
+        &with_file,
+        &with_hidden_child,
+        &with_hidden_file,
+    ] {
+        for token in [full, blind] {
+            failures.push(bare(archive(token, id, "1", StatusCode::CONFLICT).await));
+        }
+        // A stale revision is refused before the folder is looked into.
+        for revision in ["2", "9"] {
+            let stale = archive(full, id, revision, StatusCode::CONFLICT).await;
+            assert_eq!(stale["error"]["code"], "revision_conflict");
+        }
+    }
+    failures.dedup();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["error"]["code"], "invalid_transition");
+    assert_eq!(failures[0]["error"]["details"], Value::Null);
+
+    // Folders that do not resolve are one failure, whatever they hold.
+    let empty = folder("af-empty", Some(open), None).await;
+    let closed = folder("af-closed", Some(open), None).await;
+    let after_setup = state().await;
+    assert_ne!(after_setup, before);
+    archive(full, &closed, "1", StatusCode::OK).await;
+    let before = state().await;
+    let unknown = Uuid::new_v4().to_string();
+    let mut failures = Vec::new();
+    for id in [&unknown, &closed, &hidden, &hidden_empty, &in_gone] {
+        for revision in ["1", "2", "9"] {
+            failures.push(bare(
+                archive(full, id, revision, StatusCode::NOT_FOUND).await,
+            ));
+        }
+        // A missing permission is refused before the folder is looked at.
+        for token in [editor, writer] {
+            let denied = archive(token, id, "1", StatusCode::FORBIDDEN).await;
+            assert_eq!(denied["error"]["code"], "permission_denied");
+        }
+    }
+    failures.dedup();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["error"]["code"], "not_found");
+    let stale = archive(full, &empty, "2", StatusCode::CONFLICT).await;
+    assert_eq!(stale["error"]["code"], "revision_conflict");
+
+    for bad in [
+        String::new(),
+        "null".to_owned(),
+        r#"["1","af"]"#.to_owned(),
+        r#"{"expected_revision":"1","reason":"af","reason":"af"}"#.to_owned(),
+        json!({ "expected_revision": "1" }).to_string(),
+        json!({ "reason": "af" }).to_string(),
+        json!({ "expected_revision": 1, "reason": "af" }).to_string(),
+        json!({ "expected_revision": "0", "reason": "af" }).to_string(),
+        json!({ "expected_revision": "01", "reason": "af" }).to_string(),
+        json!({ "expected_revision": "1", "reason": null }).to_string(),
+        json!({ "expected_revision": "1", "reason": "" }).to_string(),
+        json!({ "expected_revision": "1", "reason": "x".repeat(1001) }).to_string(),
+        json!({ "expected_revision": "1", "reason": "af", "force": true }).to_string(),
+    ] {
+        let response = send(full, &empty, Uuid::new_v4(), bad.clone()).await;
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let failed = json_at(response, StatusCode::BAD_REQUEST).await;
+        assert_eq!(failed["error"]["code"], "invalid_request", "{bad}");
+    }
+
+    // The browser path needs the CSRF proof.
+    let browser = |proof: String| {
+        hub.client
+            .post(format!("{}{prefix}/folders/{empty}/archive", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", proof)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&at("1"))
+            .send()
+    };
+    let failed = browser("0".repeat(64)).await.unwrap();
+    let failed = json_at(failed, StatusCode::FORBIDDEN).await;
+    assert_eq!(failed["error"]["code"], "csrf_failed");
+    assert_eq!(state().await, before);
+    let archived = json_at(browser(csrf.to_owned()).await.unwrap(), StatusCode::OK).await;
+    assert_eq!(archived["folder_id"], json!(empty));
+
+    // An archived child folder and an archived artifact do not hold the folder. The
+    // refusal left the key free, and a retry returns the first result.
+    let outer = folder("af-outer", Some(open), None).await;
+    let nested = folder("af-nested", Some(open), Some(&outer)).await;
+    let inner = folder("af-nested-inner", Some(open), Some(&nested)).await;
+    let staged = upload(&nested).await;
+    stage(staged.clone()).await;
+    let key = Uuid::new_v4();
+    let wanted = at("1").to_string();
+    for step in 0..2 {
+        let refused = send(full, &nested, key, wanted.clone()).await.unwrap();
+        let refused = json_at(refused, StatusCode::CONFLICT).await;
+        assert_eq!(refused["error"]["code"], "invalid_transition");
+        if step == 0 {
+            archive(full, &inner, "1", StatusCode::OK).await;
+        }
+    }
+    run(close_artifacts, nested.clone()).await;
+    let first = send(full, &nested, key, wanted.clone()).await.unwrap();
+    assert!(first.headers().get("idempotent-replay").is_none());
+    let first = json_at(first, StatusCode::OK).await;
+    assert_eq!(first["parent_folder_id"], json!(outer));
+    let before = state().await;
+    let again = send(full, &nested, key, wanted.clone()).await.unwrap();
+    assert_eq!(again.headers()["idempotent-replay"], "true");
+    assert_eq!(json_at(again, StatusCode::OK).await, first);
+    // Without the read scope the parent is reported as absent, also on a retry.
+    let unseen = send(blind, &nested, key, wanted.clone()).await.unwrap();
+    let mut expected = first.clone();
+    expected["parent_folder_id"] = Value::Null;
+    assert_eq!(json_at(unseen, StatusCode::OK).await, expected);
+    let refused = send(editor, &nested, key, wanted.clone()).await.unwrap();
+    let refused = json_at(refused, StatusCode::FORBIDDEN).await;
+    assert_eq!(refused["error"]["code"], "permission_denied");
+    let other_reason = json!({ "expected_revision": "1", "reason": "af-other" });
+    for (id, body) in [(&outer, wanted), (&nested, other_reason.to_string())] {
+        let reused = send(full, id, key, body).await.unwrap();
+        let reused = json_at(reused, StatusCode::CONFLICT).await;
+        assert_eq!(reused["error"]["code"], "idempotency_conflict");
+    }
+
+    // Nothing is put into an archived folder, also not by bytes staged before.
+    let refused = [
+        call(
+            reqwest::Method::POST,
+            writer,
+            "/folders".to_owned(),
+            Uuid::new_v4(),
+            json!({ "name": "af-late", "project_id": open, "parent_folder_id": nested })
+                .to_string(),
+        ),
+        call(
+            reqwest::Method::PATCH,
+            writer,
+            format!("/folders/{outer}"),
+            Uuid::new_v4(),
+            json!({ "expected_revision": "1", "parent_folder_id": nested }).to_string(),
+        ),
+        call(
+            reqwest::Method::POST,
+            writer,
+            "/artifact-uploads".to_owned(),
+            Uuid::new_v4(),
+            intent(&nested),
+        ),
+    ];
+    for request in refused {
+        let failed = json_at(request.await.unwrap(), StatusCode::UNPROCESSABLE_ENTITY).await;
+        assert_eq!(failed["error"]["code"], "invalid_reference");
+    }
+    let artifact: Uuid = sqlx::query_scalar(
+        "SELECT artifact_id FROM aw.artifacts WHERE workspace_id = $1 AND folder_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(uuid(&nested))
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let mut next = json!({
+        "artifact_id": artifact,
+        "expected_artifact_revision": "1",
+        "name": "af-next.txt",
+        "media_type": "text/plain",
+        "size_bytes": "4",
+        "sha256": sha
+    });
+    next["project_id"] = json!(open);
+    // The artifact and its folder are archived, then only the folder, then only the artifact.
+    for (index, sql) in [None, Some(open_artifacts), Some(open_folder)]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(sql) = sql {
+            run(sql, nested.clone()).await;
+        }
+        if index == 2 {
+            run(close_artifacts, nested.clone()).await;
+        }
+        let before = state().await;
+        let late = publish(&staged).await.unwrap();
+        let late = json_at(late, StatusCode::CONFLICT).await;
+        assert_eq!(late["error"]["code"], "upload_state_conflict");
+        let version = call(
+            reqwest::Method::POST,
+            writer,
+            "/artifact-uploads".to_owned(),
+            Uuid::new_v4(),
+            next.to_string(),
+        );
+        let version = json_at(version.await.unwrap(), StatusCode::CONFLICT).await;
+        assert_eq!(version["error"]["code"], "revision_conflict");
+        assert_eq!(state().await, before);
+    }
+    assert_ne!(state().await, before);
+    run(open_artifacts, nested.clone()).await;
+    json_at(publish(&staged).await.unwrap(), StatusCode::CREATED).await;
+    run(close_artifacts, nested.clone()).await;
+    run(close_folder, nested.clone()).await;
+
+    // Requests that wait for the workspace clock together are decided in turn. Either the
+    // folder is archived empty, or it keeps what was put into it.
+    let queued = |wanted: i64| async move {
+        let waiting = async {
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND query LIKE '%aw.workspace_clocks%'",
+                )
+                .fetch_one(admin)
+                .await
+                .unwrap();
+                if blocked >= wanted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), waiting).await.unwrap();
+    };
+    for writer_kind in ["create", "move", "upload", "publish"] {
+        for archive_first in [true, false] {
+            let raced = folder("af-raced", Some(open), None).await;
+            let mover = folder("af-mover", Some(open), None).await;
+            let (path, body) = match writer_kind {
+                "create" => (
+                    "/folders".to_owned(),
+                    json!({ "name": "af-in", "project_id": open, "parent_folder_id": raced })
+                        .to_string(),
+                ),
+                "move" => (
+                    format!("/folders/{mover}"),
+                    json!({ "expected_revision": "1", "parent_folder_id": raced }).to_string(),
+                ),
+                "upload" => ("/artifact-uploads".to_owned(), intent(&raced)),
+                _ => {
+                    let ready = upload(&raced).await;
+                    stage(ready.clone()).await;
+                    (
+                        format!("/artifact-uploads/{ready}/publish"),
+                        "{}".to_owned(),
+                    )
+                }
+            };
+            let method = if writer_kind == "move" {
+                reqwest::Method::PATCH
+            } else {
+                reqwest::Method::POST
+            };
+            let mut held = admin.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE")
+                .bind(ws_uuid)
+                .execute(&mut *held)
+                .await
+                .unwrap();
+            let answer = |response: reqwest::Response| async move {
+                let status = response.status();
+                (status, json_at(response, status).await)
+            };
+            // The second request is sent only once the first one waits.
+            let closing = async {
+                if !archive_first {
+                    queued(1).await;
+                }
+                let response = send(full, &raced, Uuid::new_v4(), at("1").to_string());
+                answer(response.await.unwrap()).await
+            };
+            let filling = async {
+                if archive_first {
+                    queued(1).await;
+                }
+                let response = call(method, writer, path, Uuid::new_v4(), body);
+                answer(response.await.unwrap()).await
+            };
+            let release = async {
+                queued(2).await;
+                held.commit().await.unwrap();
+            };
+            let (closed, filled, ()) = tokio::join!(closing, filling, release);
+            let what = format!("{writer_kind} {archive_first}: {} {}", closed.1, filled.1);
+            // An upload that waits for its publication already holds the folder.
+            if archive_first && writer_kind != "publish" {
+                assert_eq!(closed.0, StatusCode::OK, "{what}");
+                assert_eq!(filled.0, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+                assert_eq!(filled.1["error"]["code"], "invalid_reference");
+            } else {
+                assert!(filled.0.is_success(), "{what}");
+                assert_eq!(closed.0, StatusCode::CONFLICT, "{what}");
+                assert_eq!(closed.1["error"]["code"], "invalid_transition");
+            }
+            let consistent: bool = sqlx::query_scalar(
+                "SELECT (f.archived_at IS NULL) = (
+                    EXISTS (SELECT FROM aw.folders c
+                            WHERE c.workspace_id = f.workspace_id
+                              AND c.parent_folder_id = f.folder_id AND c.archived_at IS NULL)
+                    OR EXISTS (SELECT FROM aw.artifacts a
+                               WHERE a.workspace_id = f.workspace_id
+                                 AND a.folder_id = f.folder_id AND a.archived_at IS NULL))
+                 FROM aw.folders f WHERE f.workspace_id = $1 AND f.folder_id = $2",
+            )
+            .bind(ws_uuid)
+            .bind(uuid(&raced))
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            assert!(consistent, "{what}");
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

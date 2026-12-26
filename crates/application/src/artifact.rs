@@ -30,6 +30,15 @@ pub struct UpdateFolder {
     pub parent_folder_id: Option<Option<[u8; 16]>>,
 }
 
+pub struct ArchiveFolder {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub folder_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 pub struct CreateUpload {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -95,6 +104,11 @@ pub trait ArtifactStore: Clone + Send + Sync + 'static {
     fn update_folder(
         &self,
         command: UpdateFolder,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn archive_folder(
+        &self,
+        command: ArchiveFolder,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn create_upload(
