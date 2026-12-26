@@ -1096,6 +1096,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     verify_upload_readback(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_archive_folder(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_artifact_lifecycle(&hub, &admin, &root.0, &workspace, &cookie, &csrf).await;
+    verify_abort_upload(&hub, &admin, &root.0, &workspace, &cookie, &csrf).await;
 }
 
 #[tokio::test]
@@ -7743,6 +7744,501 @@ async fn verify_artifact_lifecycle(
             .await;
         }
     }
+}
+
+async fn verify_abort_upload(
+    hub: &Hub,
+    admin: &PgPool,
+    root: &std::path::Path,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let uuid = |id: &str| Uuid::parse_str(id).unwrap();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let human = |path: String, body: Value| async move {
+        mutate(hub, cookie, csrf, &path, body, StatusCode::CREATED).await
+    };
+    // Uploads left open by the earlier scenarios would use up the workspace quota.
+    sqlx::query(
+        "UPDATE aw.artifact_uploads
+         SET state = 'failed', failure_code = 'test', finished_at = clock_timestamp()
+         WHERE workspace_id = $1 AND state IN ('pending', 'staged')",
+    )
+    .bind(ws_uuid)
+    .execute(admin)
+    .await
+    .unwrap();
+    let project = human(
+        format!("{prefix}/projects"),
+        json!({ "name": "AU Restricted", "visibility": "restricted", "review_policy": {} }),
+    )
+    .await;
+    let project = text(&project["project_id"]);
+    let owner_id: String = sqlx::query_scalar(
+        "SELECT principal_id::text FROM aw.principals p
+         JOIN aw.human_users u USING (user_id)
+         WHERE p.workspace_id = $1 AND u.login_key = 'owner@example.test'",
+    )
+    .bind(ws_uuid)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let made = human(
+        format!("{prefix}/agents"),
+        json!({ "display_name": "au-agent" }),
+    )
+    .await;
+    let agent_id = text(&made["agent_id"]);
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    for principal in [&owner_id, &agent_id] {
+        human(
+            format!("{prefix}/projects/{project}/grants"),
+            json!({
+                "principal_id": principal,
+                "authority": { "scopes": ["artifacts.write", "artifacts.read", "artifacts.delete"] }
+            }),
+        )
+        .await;
+    }
+    let mut tokens = Vec::new();
+    for (principal, scopes) in [
+        (&agent_id, json!(["artifacts.write"])),
+        (&agent_id, json!(["artifacts.write"])),
+        (&agent_id, json!(["artifacts.read", "artifacts.delete"])),
+        (&owner_id, json!(["artifacts.write", "artifacts.delete"])),
+    ] {
+        let token = human(
+            format!("{prefix}/credentials"),
+            json!({
+                "principal_id": principal,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }),
+        )
+        .await;
+        tokens.push(text(&token["token"]));
+    }
+    let [agent, sibling, reader, owner] = [&tokens[0], &tokens[1], &tokens[2], &tokens[3]];
+
+    let post = |token: &str, path: String, key: Uuid, body: String| {
+        hub.client
+            .post(format!("{}{prefix}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", key.to_string())
+            .body(body)
+            .send()
+    };
+    let sha = hex(&Sha256::digest(b"body"));
+    let intent = || {
+        json!({
+            "project_id": project,
+            "name": "au-file.txt",
+            "media_type": "text/plain",
+            "size_bytes": "4",
+            "sha256": sha
+        })
+    };
+    let start = |token: &str| {
+        let path = "/artifact-uploads".to_owned();
+        post(token, path, Uuid::new_v4(), intent().to_string())
+    };
+    let upload = |token: &str| {
+        let request = start(token);
+        async move {
+            let made = json_at(request.await.unwrap(), StatusCode::CREATED).await;
+            text(&made["upload_id"])
+        }
+    };
+    let stage = |token: &str, upload: &str, bytes: &'static str| {
+        hub.client
+            .put(format!(
+                "{}{prefix}/artifact-uploads/{upload}/content",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/octet-stream")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .body(bytes)
+            .send()
+    };
+    let publish = |token: &str, upload: &str| {
+        let path = format!("/artifact-uploads/{upload}/publish");
+        post(token, path, Uuid::new_v4(), "{}".to_owned())
+    };
+    let abort_as = |token: &str, upload: &str, key: Uuid, reason: &str| {
+        let path = format!("/artifact-uploads/{upload}/abort");
+        post(token, path, key, json!({ "reason": reason }).to_string())
+    };
+    let abort = |token: &str, upload: &str| abort_as(token, upload, Uuid::new_v4(), "au-reason");
+    // A successful abort has no body, and says whether it is a replay.
+    let gone = |response: reqwest::Response, replay: bool| async move {
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(response.headers().contains_key("x-request-id"));
+        assert_eq!(
+            response.headers().get("idempotent-replay").is_some(),
+            replay
+        );
+        assert!(response.bytes().await.unwrap().is_empty());
+    };
+    let refused = |response: reqwest::Response, status: StatusCode, code: &'static str| async move {
+        let mut failed = json_at(response, status).await;
+        assert_eq!(failed["error"]["code"], code);
+        failed["error"]
+            .as_object_mut()
+            .unwrap()
+            .remove("request_id")
+            .unwrap();
+        failed
+    };
+    let conflict = StatusCode::CONFLICT;
+    let status_of = |token: &str, upload: &str| {
+        let request = hub
+            .client
+            .get(format!("{}{prefix}/artifact-uploads/{upload}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {token}"))
+            .send();
+        async move {
+            let read = json_at(request.await.unwrap(), StatusCode::OK).await;
+            assert_eq!(read.as_object().unwrap().len(), 5);
+            text(&read["status"])
+        }
+    };
+    // Everything a refused request could have touched.
+    let state = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT concat(
+                (SELECT string_agg(a::text, ';' ORDER BY a.artifact_id)
+                 FROM aw.artifacts a WHERE a.workspace_id = $1),
+                (SELECT string_agg(u::text, ';' ORDER BY u.upload_id)
+                 FROM aw.artifact_uploads u WHERE u.workspace_id = $1),
+                (SELECT string_agg(v::text, ';' ORDER BY v.artifact_version_id)
+                 FROM aw.artifact_versions v WHERE v.workspace_id = $1),
+                (SELECT count(*) FROM aw.audit_records WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.outbox_events WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.operations WHERE workspace_id = $1))",
+        )
+        .bind(ws_uuid)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    let events = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM aw.outbox_events WHERE workspace_id = $1",
+        )
+        .bind(ws_uuid)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    let staged_file = |upload: &str| root.join(format!("staging/{workspace}/{upload}.part"));
+
+    // Four open uploads use up the personal quota. One of them holds bytes.
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(upload(agent).await);
+    }
+    let [target, staged, rotated, overdue] = [&open[0], &open[1], &open[2], &open[3]];
+    json_at(stage(agent, staged, "body").await.unwrap(), StatusCode::OK).await;
+    refused(start(agent).await.unwrap(), conflict, "quota_blocked").await;
+
+    // Refusals change nothing and leave the key free.
+    let key = Uuid::new_v4();
+    let before = state().await;
+    let long = "r".repeat(1001);
+    for body in [
+        "{}".to_owned(),
+        "[\"au-reason\"]".to_owned(),
+        json!({ "reason": null }).to_string(),
+        json!({ "reason": "" }).to_string(),
+        json!({ "reason": "au\nreason" }).to_string(),
+        json!({ "reason": long }).to_string(),
+        json!({ "reason": "au-reason", "expected_revision": "1" }).to_string(),
+    ] {
+        let path = format!("/artifact-uploads/{target}/abort");
+        let failed = post(agent, path, key, body).await.unwrap();
+        refused(failed, StatusCode::BAD_REQUEST, "invalid_request").await;
+    }
+    let unknown = Uuid::new_v4().to_string();
+    let forbidden = StatusCode::FORBIDDEN;
+    for id in [target, &unknown] {
+        let denied = abort_as(reader, id, key, "au-reason").await.unwrap();
+        refused(denied, forbidden, "permission_denied").await;
+    }
+    // The workspace owner may write to the project, but did not start this upload.
+    let foreign = abort_as(owner, target, key, "au-reason").await.unwrap();
+    let foreign = refused(foreign, StatusCode::NOT_FOUND, "not_found").await;
+    let absent = abort_as(agent, &unknown, key, "au-reason").await.unwrap();
+    let absent = refused(absent, StatusCode::NOT_FOUND, "not_found").await;
+    assert_eq!(foreign, absent);
+    assert_eq!(state().await, before);
+
+    // An abort gives the slot back, says why in the audit and announces nothing.
+    let quiet = events().await;
+    gone(
+        abort_as(agent, target, key, "au-reason").await.unwrap(),
+        false,
+    )
+    .await;
+    assert_eq!(status_of(agent, target).await, "aborted");
+    let recorded: (String, Option<String>, bool, i64, i64) = sqlx::query_as(
+        "SELECT u.state, u.failure_code, u.finished_at IS NOT NULL, a.revision::bigint,
+                (SELECT count(*) FROM aw.audit_records r
+                 WHERE r.workspace_id = u.workspace_id AND r.operation_id = $2
+                   AND r.target_type = 'artifact' AND r.target_id = a.artifact_id
+                   AND r.project_id = a.project_id AND r.action = 'artifacts.write'
+                   AND r.result = 'succeeded' AND r.reason = 'au-reason')
+         FROM aw.artifact_uploads u
+         JOIN aw.artifacts a USING (workspace_id, artifact_id)
+         WHERE u.upload_id = $1",
+    )
+    .bind(uuid(target))
+    .bind(key)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let aborted = Some("aborted".to_owned());
+    assert_eq!(recorded, ("failed".to_owned(), aborted, true, 1, 1));
+    assert_eq!(events().await, quiet);
+    let reused_slot = json_at(start(agent).await.unwrap(), StatusCode::CREATED).await;
+    let reused_slot = text(&reused_slot["upload_id"]);
+    refused(start(agent).await.unwrap(), conflict, "quota_blocked").await;
+
+    // The same key repeats the answer, for the creator only. A new key finds it finished.
+    let before = state().await;
+    let again = abort_as(agent, target, key, "au-reason").await.unwrap();
+    gone(again, true).await;
+    let denied = abort_as(reader, target, key, "au-reason").await.unwrap();
+    refused(denied, forbidden, "permission_denied").await;
+    let foreign = abort_as(owner, target, key, "au-reason").await.unwrap();
+    refused(foreign, StatusCode::NOT_FOUND, "not_found").await;
+    for (id, reason) in [(target, "au-other"), (staged, "au-reason")] {
+        let reused = abort_as(agent, id, key, reason).await.unwrap();
+        refused(reused, conflict, "idempotency_conflict").await;
+    }
+    for late in [
+        abort(agent, target).await,
+        stage(agent, target, "body").await,
+        publish(agent, target).await,
+    ] {
+        refused(late.unwrap(), conflict, "upload_state_conflict").await;
+    }
+    assert_eq!(state().await, before);
+    assert!(!staged_file(target).exists());
+
+    // Staged bytes cannot be published any more, and wait for the storage cleanup.
+    gone(abort(agent, staged).await.unwrap(), false).await;
+    assert_eq!(status_of(agent, staged).await, "aborted");
+    let before = state().await;
+    for late in [
+        stage(agent, staged, "body").await,
+        publish(agent, staged).await,
+    ] {
+        refused(late.unwrap(), conflict, "upload_state_conflict").await;
+    }
+    assert_eq!(state().await, before);
+    assert!(staged_file(staged).exists());
+
+    // Like staging and publishing, this follows the creator and not one credential.
+    gone(abort(sibling, rotated).await.unwrap(), false).await;
+    assert_eq!(status_of(agent, rotated).await, "aborted");
+    // An overdue upload still holds its slot, so it can be given up as well.
+    sqlx::query(
+        "UPDATE aw.artifact_uploads
+         SET created_at = clock_timestamp() - interval '2 days',
+             expires_at = clock_timestamp() - interval '1 day'
+         WHERE upload_id = $1",
+    )
+    .bind(uuid(overdue))
+    .execute(admin)
+    .await
+    .unwrap();
+    assert_eq!(status_of(agent, overdue).await, "expired");
+    gone(abort(agent, overdue).await.unwrap(), false).await;
+    assert_eq!(status_of(agent, overdue).await, "aborted");
+
+    // A finished upload keeps its own outcome: a failure is not turned into an abort.
+    let broken = upload(agent).await;
+    let mismatch = stage(agent, &broken, "nope").await.unwrap();
+    refused(
+        mismatch,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "integrity_mismatch",
+    )
+    .await;
+    let done = upload(agent).await;
+    json_at(stage(agent, &done, "body").await.unwrap(), StatusCode::OK).await;
+    json_at(publish(agent, &done).await.unwrap(), StatusCode::CREATED).await;
+    let closed = upload(owner).await;
+    let closed_artifact: String = sqlx::query_scalar(
+        "SELECT artifact_id::text FROM aw.artifact_uploads WHERE upload_id = $1",
+    )
+    .bind(uuid(&closed))
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let path = format!("/artifacts/{closed_artifact}/archive");
+    let body = json!({ "expected_revision": "1", "reason": "au-reason" }).to_string();
+    let archived = post(owner, path, Uuid::new_v4(), body).await.unwrap();
+    json_at(archived, StatusCode::OK).await;
+    let before = state().await;
+    for (token, id) in [(agent, &broken), (agent, &done), (owner, &closed)] {
+        let late = abort(token, id).await.unwrap();
+        refused(late, conflict, "upload_state_conflict").await;
+    }
+    assert_eq!(state().await, before);
+    assert_eq!(status_of(agent, &broken).await, "failed");
+    assert_eq!(status_of(agent, &done).await, "published");
+
+    // A browser session gives up its own upload.
+    let own = human(format!("{prefix}/artifact-uploads"), intent()).await;
+    let own = text(&own["upload_id"]);
+    let response = hub
+        .client
+        .post(format!("{}{prefix}/artifact-uploads/{own}/abort", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Origin", ORIGIN)
+        .header("Cookie", cookie)
+        .header("X-AW-CSRF", csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "reason": "au-reason" }))
+        .send()
+        .await
+        .unwrap();
+    gone(response, false).await;
+
+    // Requests that wait for the workspace clock together are decided in turn.
+    let queued = |wanted: i64| async move {
+        let waiting = async {
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND query LIKE '%aw.workspace_clocks%'",
+                )
+                .fetch_one(admin)
+                .await
+                .unwrap();
+                if blocked >= wanted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), waiting).await.unwrap();
+    };
+    let created = StatusCode::CREATED;
+    for (rival, abort_first, aborting, acting, left) in [
+        ("stage", true, StatusCode::NO_CONTENT, conflict, "aborted"),
+        (
+            "stage",
+            false,
+            StatusCode::NO_CONTENT,
+            StatusCode::OK,
+            "aborted",
+        ),
+        ("publish", true, StatusCode::NO_CONTENT, conflict, "aborted"),
+        ("publish", false, conflict, created, "published"),
+        ("abort", true, StatusCode::NO_CONTENT, conflict, "aborted"),
+    ] {
+        let raced = upload(agent).await;
+        if rival == "publish" {
+            json_at(stage(agent, &raced, "body").await.unwrap(), StatusCode::OK).await;
+        }
+        let mut held = admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE")
+            .bind(ws_uuid)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        // The second request is sent only once the first one waits.
+        let giving_up = async {
+            if !abort_first {
+                queued(1).await;
+            }
+            abort(agent, &raced).await.unwrap()
+        };
+        let other = async {
+            if abort_first {
+                queued(1).await;
+            }
+            match rival {
+                "stage" => stage(agent, &raced, "body").await,
+                "publish" => publish(agent, &raced).await,
+                _ => abort(sibling, &raced).await,
+            }
+            .unwrap()
+        };
+        let release = async {
+            queued(2).await;
+            held.commit().await.unwrap();
+        };
+        let (gave_up, acted, ()) = tokio::join!(giving_up, other, release);
+        let what = format!("{rival} {abort_first}");
+        assert_eq!(gave_up.status(), aborting, "{what}");
+        assert_eq!(acted.status(), acting, "{what}");
+        for lost in [gave_up, acted] {
+            if lost.status() == conflict {
+                refused(lost, conflict, "upload_state_conflict").await;
+            }
+        }
+        assert_eq!(status_of(agent, &raced).await, left, "{what}");
+        let versions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM aw.artifact_versions WHERE upload_id = $1")
+                .bind(uuid(&raced))
+                .fetch_one(admin)
+                .await
+                .unwrap();
+        assert_eq!(versions, i64::from(left == "published"), "{what}");
+    }
+
+    // Losing the grant hides the upload from its creator, a replay included. So does an
+    // abort that was already waiting when the grant went.
+    let mut held = admin.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE")
+        .bind(ws_uuid)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let revoke = async {
+        queued(1).await;
+        sqlx::query(
+            "UPDATE aw.project_grants SET revoked_at = clock_timestamp()
+             WHERE project_id = $1 AND principal_id = $2",
+        )
+        .bind(uuid(&project))
+        .bind(uuid(&agent_id))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+        held.commit().await.unwrap();
+    };
+    let (late, ()) = tokio::join!(abort(agent, &reused_slot), revoke);
+    refused(late.unwrap(), StatusCode::NOT_FOUND, "not_found").await;
+    let before = state().await;
+    let again = abort_as(agent, target, key, "au-reason").await.unwrap();
+    refused(again, StatusCode::NOT_FOUND, "not_found").await;
+    assert_eq!(state().await, before);
+    let left: String =
+        sqlx::query_scalar("SELECT state FROM aw.artifact_uploads WHERE upload_id = $1")
+            .bind(uuid(&reused_slot))
+            .fetch_one(admin)
+            .await
+            .unwrap();
+    assert_eq!(left, "pending");
 }
 
 fn hex(bytes: &[u8]) -> String {

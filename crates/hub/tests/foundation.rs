@@ -1071,7 +1071,7 @@ async fn postgres_foundation_lifecycle() {
     .unwrap();
     let mut ledger = ledger;
     ledger.sort_by_key(|row| row.0);
-    assert_eq!(ledger.len(), 4);
+    assert_eq!(ledger.len(), 5);
     assert_eq!(
         ledger[0],
         (
@@ -1087,6 +1087,8 @@ async fn postgres_foundation_lifecycle() {
     assert!(ledger[2].1);
     assert_eq!(ledger[3].0, 9);
     assert!(ledger[3].1);
+    assert_eq!(ledger[4].0, 10);
+    assert!(ledger[4].1);
     admin_sql(
         &admin,
         "
@@ -1261,48 +1263,56 @@ async fn postgres_foundation_lifecycle() {
     check_unavailable(hub.ready().await).await;
     check_health(hub.live().await, "up").await;
     check_folders_created_at_migration(&mut maintenance, &base_url).await;
+    check_project_links_migration(&mut maintenance, &base_url).await;
     maintenance.close().await.unwrap();
 }
 
-async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base_url: &Url) {
+/// Create a database holding only the migrations in `prior`, applied with the same
+/// catalog settings as aw-hub migrate. Returns its admin pool and migration URL.
+async fn database_before_upgrade(
+    maintenance: &mut PgConnection,
+    base_url: &Url,
+    name: &str,
+    prior: &[(i64, &'static str, &str)],
+) -> (PgPool, Url) {
     use sqlx::Connection;
 
-    sqlx::query("DROP DATABASE IF EXISTS aw_folders_created_at_test WITH (FORCE)")
-        .execute(&mut *maintenance)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE aw_folders_created_at_test")
-        .execute(&mut *maintenance)
-        .await
-        .unwrap();
+    for statement in [
+        format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+        format!("CREATE DATABASE {name}"),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *maintenance)
+            .await
+            .unwrap();
+    }
 
-    let mut test_admin_url = base_url.clone();
-    test_admin_url.set_path("/aw_folders_created_at_test");
-    let test_admin = PgPoolOptions::new()
+    let mut admin_url = base_url.clone();
+    admin_url.set_path(&format!("/{name}"));
+    let admin = PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(test_admin_url.as_str())
+        .connect(admin_url.as_str())
         .await
         .unwrap();
-    admin_sql(
-        &test_admin,
-        "
-        GRANT CREATE ON DATABASE aw_folders_created_at_test TO aw_foundation_migration;
-        GRANT CREATE ON SCHEMA public TO aw_foundation_migration;
-    ",
-    )
-    .await;
+    for statement in [
+        format!("GRANT CREATE ON DATABASE {name} TO aw_foundation_migration"),
+        "GRANT CREATE ON SCHEMA public TO aw_foundation_migration".into(),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
 
-    let mut test_migration_url = test_admin_url.clone();
-    test_migration_url
+    let mut migration_url = admin_url;
+    migration_url
         .set_username("aw_foundation_migration")
         .unwrap();
-    test_migration_url
+    migration_url
         .set_password(Some("foundation-migration-fixture"))
         .unwrap();
-
-    // Apply only pre-0009 migrations (1, 7, 8) using the same catalog settings as aw-hub migrate.
-    let prior_options = PgConnectOptions::from_url(&test_migration_url)
+    let mut connection = PgConnectOptions::from_url(&migration_url)
         .unwrap()
         .ssl_mode(PgSslMode::Disable)
         .options([
@@ -1311,44 +1321,59 @@ async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base
             ("standard_conforming_strings", "on"),
             ("DateStyle", "ISO,YMD"),
             ("IntervalStyle", "postgres"),
-        ]);
-    let mut prior_conn = prior_options.connect().await.unwrap();
-    let mut prior_migrator = Migrator::with_migrations(vec![
-        Migration::new(
-            1,
-            "foundation".into(),
-            MigrationType::Simple,
-            AssertSqlSafe(
-                include_str!("../../persistence/migrations/0001_foundation.sql")
-                    .replace("\r\n", "\n"),
-            )
-            .into_sql_str(),
-            false,
-        ),
-        Migration::new(
-            7,
-            "usage".into(),
-            MigrationType::Simple,
-            AssertSqlSafe(
-                include_str!("../../persistence/migrations/0007_usage.sql").replace("\r\n", "\n"),
-            )
-            .into_sql_str(),
-            false,
-        ),
-        Migration::new(
-            8,
-            "git reviews".into(),
-            MigrationType::Simple,
-            AssertSqlSafe(
-                include_str!("../../persistence/migrations/0008_git_reviews.sql")
-                    .replace("\r\n", "\n"),
-            )
-            .into_sql_str(),
-            false,
-        ),
-    ]);
-    prior_migrator.dangerous_set_table_name("public._sqlx_migrations");
-    prior_migrator.run(&mut prior_conn).await.unwrap();
+        ])
+        .connect()
+        .await
+        .unwrap();
+    let mut migrator = Migrator::with_migrations(
+        prior
+            .iter()
+            .map(|(version, description, ddl)| {
+                Migration::new(
+                    *version,
+                    (*description).into(),
+                    MigrationType::Simple,
+                    AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
+                    false,
+                )
+            })
+            .collect(),
+    );
+    migrator.dangerous_set_table_name("public._sqlx_migrations");
+    migrator.run(&mut connection).await.unwrap();
+    connection.close().await.unwrap();
+    (admin, migration_url)
+}
+
+const FOUNDATION: (i64, &str, &str) = (
+    1,
+    "foundation",
+    include_str!("../../persistence/migrations/0001_foundation.sql"),
+);
+const USAGE: (i64, &str, &str) = (
+    7,
+    "usage",
+    include_str!("../../persistence/migrations/0007_usage.sql"),
+);
+const GIT_REVIEWS: (i64, &str, &str) = (
+    8,
+    "git reviews",
+    include_str!("../../persistence/migrations/0008_git_reviews.sql"),
+);
+const FOLDERS_CREATED_AT: (i64, &str, &str) = (
+    9,
+    "folders created at",
+    include_str!("../../persistence/migrations/0009_folders_created_at.sql"),
+);
+
+async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base_url: &Url) {
+    let (test_admin, test_migration_url) = database_before_upgrade(
+        maintenance,
+        base_url,
+        "aw_folders_created_at_test",
+        &[FOUNDATION, USAGE, GIT_REVIEWS],
+    )
+    .await;
 
     let column_exists_before: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -1389,9 +1414,8 @@ async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base
     .execute(&test_admin)
     .await
     .unwrap();
-    prior_conn.close().await.unwrap();
 
-    // Run real aw-hub migrate to apply migration 9 onto the populated pre-0009 schema.
+    // Run real aw-hub migrate to apply migrations 9 and 10 onto the populated pre-0009 schema.
     assert_migrated(
         migration_process(test_migration_url.as_str())
             .finish()
@@ -1409,7 +1433,10 @@ async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base
             .await
             .unwrap();
     versions.sort_by_key(|row| row.0);
-    assert_eq!(versions, vec![(1, true), (7, true), (8, true), (9, true)]);
+    assert_eq!(
+        versions,
+        vec![(1, true), (7, true), (8, true), (9, true), (10, true)]
+    );
 
     // Verify listFolders schema contract column metadata.
     let column_meta: (String, String, Option<String>) = sqlx::query_as(
@@ -1472,6 +1499,200 @@ async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base
 
     test_admin.close().await;
     sqlx::query("DROP DATABASE aw_folders_created_at_test WITH (FORCE)")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+}
+
+async fn check_project_links_migration(maintenance: &mut PgConnection, base_url: &Url) {
+    let (test_admin, test_migration_url) = database_before_upgrade(
+        maintenance,
+        base_url,
+        "aw_project_links_test",
+        &[FOUNDATION, USAGE, GIT_REVIEWS, FOLDERS_CREATED_AT],
+    )
+    .await;
+
+    let workspace_id = Uuid::new_v4();
+    let active_project = Uuid::new_v4();
+    let archived_project = Uuid::new_v4();
+    let repository_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.workspaces (workspace_id, name, created_at) VALUES ($1, $2, now())",
+    )
+    .bind(workspace_id)
+    .bind("project links migration test")
+    .execute(&test_admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.projects (workspace_id, project_id, name, revision, created_at, archived_at)
+         VALUES ($1, $2, 'active', 4, now(), NULL), ($1, $3, 'archived', 5, now(), now())",
+    )
+    .bind(workspace_id)
+    .bind(active_project)
+    .bind(archived_project)
+    .execute(&test_admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.repositories (workspace_id, repository_id, name, external_identity, revision)
+         VALUES ($1, $2, 'shared', 'https://example.invalid/shared.git', 7)",
+    )
+    .bind(workspace_id)
+    .bind(repository_id)
+    .execute(&test_admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.project_repositories (workspace_id, project_id, repository_id)
+         VALUES ($1, $2, $4), ($1, $3, $4)",
+    )
+    .bind(workspace_id)
+    .bind(active_project)
+    .bind(archived_project)
+    .bind(repository_id)
+    .execute(&test_admin)
+    .await
+    .unwrap();
+
+    // This Hub build stays not ready until its own migration is applied.
+    admin_sql(
+        &test_admin,
+        "
+        GRANT USAGE ON SCHEMA aw TO aw_foundation_runtime;
+        GRANT SELECT ON public._sqlx_migrations TO aw_foundation_runtime;
+    ",
+    )
+    .await;
+    let mut runtime_url = test_migration_url.clone();
+    runtime_url.set_username("aw_foundation_runtime").unwrap();
+    runtime_url
+        .set_password(Some("foundation-runtime-fixture"))
+        .unwrap();
+    let hub = Hub::launch(runtime_url.as_str()).await;
+    check_unavailable(hub.ready().await).await;
+    for _ in 0..2 {
+        assert_migrated(
+            migration_process(test_migration_url.as_str())
+                .finish()
+                .await,
+        );
+    }
+    check_health(hub.ready().await, "ready").await;
+    drop(hub);
+
+    let versions: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT version, success FROM public._sqlx_migrations ORDER BY version")
+            .fetch_all(&test_admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        versions,
+        vec![(1, true), (7, true), (8, true), (9, true), (10, true)]
+    );
+
+    let columns: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT column_name::text, coalesce(domain_name, data_type)::text, is_nullable::text,
+                column_default::text
+         FROM information_schema.columns
+         WHERE table_schema = 'aw'
+           AND (table_name, column_name) IN (('projects', 'description'),
+               ('project_repositories', 'archived_at'), ('project_repositories', 'revision'))
+         ORDER BY column_name",
+    )
+    .fetch_all(&test_admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        columns,
+        vec![
+            (
+                "archived_at".into(),
+                "timestamp with time zone".into(),
+                "YES".into(),
+                None
+            ),
+            ("description".into(), "text".into(), "YES".into(), None),
+            (
+                "revision".into(),
+                "positive_revision".into(),
+                "NO".into(),
+                Some("1".into())
+            ),
+        ]
+    );
+
+    // Existing projects keep their rows and gain no invented description.
+    let projects: Vec<(String, i64, bool, Option<String>)> = sqlx::query_as(
+        "SELECT name, revision::bigint, archived_at IS NOT NULL, description
+         FROM aw.projects WHERE workspace_id = $1 ORDER BY name",
+    )
+    .bind(workspace_id)
+    .fetch_all(&test_admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        projects,
+        vec![
+            ("active".into(), 4, false, None),
+            ("archived".into(), 5, true, None)
+        ]
+    );
+
+    // Existing links start active at revision 1. Archiving one leaves the other
+    // project's link and the shared repository unchanged.
+    let links = "SELECT p.name, l.revision::bigint, l.archived_at IS NOT NULL,
+                        r.revision::bigint, r.archived_at IS NOT NULL
+                 FROM aw.project_repositories l
+                 JOIN aw.projects p USING (workspace_id, project_id)
+                 JOIN aw.repositories r USING (workspace_id, repository_id)
+                 WHERE l.workspace_id = $1 ORDER BY p.name";
+    let before: Vec<(String, i64, bool, i64, bool)> = sqlx::query_as(links)
+        .bind(workspace_id)
+        .fetch_all(&test_admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        before,
+        vec![
+            ("active".into(), 1, false, 7, false),
+            ("archived".into(), 1, false, 7, false)
+        ]
+    );
+    sqlx::query(
+        "UPDATE aw.project_repositories SET archived_at = now(), revision = revision + 1
+         WHERE workspace_id = $1 AND project_id = $2 AND repository_id = $3",
+    )
+    .bind(workspace_id)
+    .bind(active_project)
+    .bind(repository_id)
+    .execute(&test_admin)
+    .await
+    .unwrap();
+    let after: Vec<(String, i64, bool, i64, bool)> = sqlx::query_as(links)
+        .bind(workspace_id)
+        .fetch_all(&test_admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        vec![
+            ("active".into(), 2, true, 7, false),
+            ("archived".into(), 1, false, 7, false)
+        ]
+    );
+    let zero = sqlx::query("UPDATE aw.project_repositories SET revision = 0")
+        .execute(&test_admin)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        zero.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+
+    test_admin.close().await;
+    sqlx::query("DROP DATABASE aw_project_links_test WITH (FORCE)")
         .execute(&mut *maintenance)
         .await
         .unwrap();

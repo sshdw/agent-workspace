@@ -158,7 +158,6 @@ def fixture_bindings(source):
 # the release execution plan (P3.1 is WS3-P1). None indicates an owner assignment
 # is still required for the contracted route.
 KNOWN_MISSING = {
-    ("abortArtifactUpload", "POST", "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/abort"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("acquireTaskLocks", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
     ("archiveRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories/{repository_id}/archive"): 'TASK-02-IDENTITY',
     ("archiveTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/archive"): 'TASK-04-COORDINATION',
