@@ -1,6 +1,7 @@
 //! Task, lease and result adapter. Global session authority precedes the workspace clock.
 
 pub mod disclosure;
+mod lifecycle;
 mod pages;
 
 use aw_application::{
@@ -8,12 +9,12 @@ use aw_application::{
     context::CheckContext,
     operation::OperationKind,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
-        EventSnapshot, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate, OverrideConflict,
-        Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult,
-        ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask,
-        ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskFailure, TaskOutcome,
-        TaskStore, Unsubscribe, check_versions,
+        AssignTask, BlockTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
+        EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate,
+        OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
+        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
+        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskFailure,
+        TaskOutcome, TaskStore, UnblockTask, Unsubscribe, check_versions,
     },
 };
 use aw_domain::{
@@ -887,11 +888,24 @@ struct Effect<'a> {
 }
 
 async fn commit_effect(
+    tx: Transaction<'_, Postgres>,
+    access: &Access,
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    effect: Effect<'_>,
+    at: OffsetDateTime,
+) -> Result<TaskOutcome, TaskFailure> {
+    commit_reasoned(tx, access, workspace_id, operation_id, effect, None, at).await
+}
+
+/// `commit_effect` with the caller's stated reason in the audit record.
+async fn commit_reasoned(
     mut tx: Transaction<'_, Postgres>,
     access: &Access,
     workspace_id: Uuid,
     operation_id: Uuid,
     effect: Effect<'_>,
+    reason: Option<&str>,
     at: OffsetDateTime,
 ) -> Result<TaskOutcome, TaskFailure> {
     outbox::insert_receipt(
@@ -929,7 +943,7 @@ async fn commit_effect(
             } else {
                 "denied"
             },
-            reason: None,
+            reason,
             at,
         },
     )
@@ -2403,6 +2417,18 @@ impl TaskStore for TaskAdapter {
 
     async fn release_lease(&self, command: ReleaseLease) -> Result<TaskOutcome, TaskFailure> {
         release_lease(&self.pool, command).await
+    }
+
+    async fn block_task(&self, command: BlockTask) -> Result<TaskOutcome, TaskFailure> {
+        lifecycle::block_task(&self.pool, command).await
+    }
+
+    async fn unblock_task(&self, command: UnblockTask) -> Result<TaskOutcome, TaskFailure> {
+        lifecycle::unblock_task(&self.pool, command).await
+    }
+
+    async fn fail_task(&self, command: FailTask) -> Result<TaskOutcome, TaskFailure> {
+        lifecycle::fail_task(&self.pool, command).await
     }
 
     async fn get_recovery(&self, command: ReadRecovery) -> Result<TaskOutcome, TaskFailure> {
