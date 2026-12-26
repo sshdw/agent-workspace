@@ -121,10 +121,10 @@ struct ArtifactEditBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ArchiveBody {
+pub(crate) struct ArchiveBody {
     #[serde(deserialize_with = "revision")]
-    expected_revision: i64,
-    reason: String,
+    pub(crate) expected_revision: i64,
+    pub(crate) reason: String,
 }
 
 pub(crate) fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
@@ -148,11 +148,13 @@ fn present_folder<'de, D: Deserializer<'de>>(
         .map(Some)
 }
 
-fn present_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn present_name<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
 }
 
-fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+pub(crate) fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let text = String::deserialize(deserializer)?;
     parse_revision(&text)
         .ok()

@@ -22,6 +22,26 @@ pub struct CreateGroup {
     pub member_principal_ids: Vec<[u8; 16]>,
 }
 
+pub struct UpdateGroup {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub group_id: [u8; 16],
+    pub expected_revision: i64,
+    pub name: Option<String>,
+    /// `None` keeps the members. `Some` is the whole new set, in any order.
+    pub member_principal_ids: Option<Vec<[u8; 16]>>,
+}
+
+pub struct ArchiveGroup {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub group_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct InvitationIssued {
     pub invitation_id: [u8; 16],
@@ -103,6 +123,20 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
     fn create_group(
         &self,
         command: CreateGroup,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Same authority as `create_group`, whose member rule applies to the members that
+    /// the new set adds. A current member that is named again stays without that check.
+    fn update_group(
+        &self,
+        command: UpdateGroup,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Same authority as `create_group`. The group keeps its members and its messages,
+    /// but no longer routes one to the other.
+    fn archive_group(
+        &self,
+        command: ArchiveGroup,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn issue_credential(
