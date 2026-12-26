@@ -434,16 +434,22 @@ impl ArtifactStore for ArtifactAdapter {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        let (mut artifact, version_id) = lock_published(
+        let mut artifact = lock_live(
             &mut tx,
             &access,
             workspace_id,
             artifact_id,
-            command.expected_revision,
             Action::ArtifactsWrite,
             at,
         )
         .await?;
+        // getArtifact does not show an artifact without a current version. Nor is it edited.
+        let version_id = current_version(&mut tx, workspace_id, artifact_id)
+            .await?
+            .ok_or(TaskFailure::NotFound)?;
+        if artifact.revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
         let project_id = artifact.project_id;
         if let Some(Some(folder_id)) = target {
             require_parent(&mut tx, &access, workspace_id, project_id, folder_id, at).await?;
@@ -468,8 +474,15 @@ impl ArtifactStore for ArtifactAdapter {
         .await
         .map_err(task::unavailable)?;
         let revision = artifact.revision;
-        let body =
-            written_artifact(&mut tx, &access, workspace_id, artifact, version_id, at).await?;
+        let body = written_artifact(
+            &mut tx,
+            &access,
+            workspace_id,
+            artifact,
+            Some(version_id),
+            at,
+        )
+        .await?;
         mutate::commit(
             tx,
             &access,
@@ -531,16 +544,21 @@ impl ArtifactStore for ArtifactAdapter {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        let (mut artifact, version_id) = lock_published(
+        let mut artifact = lock_live(
             &mut tx,
             &access,
             workspace_id,
             artifact_id,
-            command.expected_revision,
             Action::ArtifactsDelete,
             at,
         )
         .await?;
+        if artifact.revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        // None if nothing was ever published or every version is withdrawn. Such an
+        // artifact still occupies its folder, so it can be archived like any other.
+        let version_id = current_version(&mut tx, workspace_id, artifact_id).await?;
         let project_id = artifact.project_id;
         // A pin keeps a version in use until it is released, as for a tombstone.
         let pinned: bool = sqlx::query_scalar(
@@ -1521,26 +1539,20 @@ async fn bump_artifact(
     .map_err(task::unavailable)
 }
 
-/// Locks a live artifact the caller may act on, at the revision the caller saw, with its
-/// current version. An unknown, archived or hidden artifact is one and the same failure.
-/// So is one without a current version: the contract has no way to show it.
-async fn lock_published(
+/// Locks a live artifact the caller may act on. An unknown, archived or hidden artifact
+/// is one and the same failure.
+async fn lock_live(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     access: &task::Access,
     workspace_id: Uuid,
     artifact_id: Uuid,
-    expected_revision: i64,
     action: Action,
     at: time::OffsetDateTime,
-) -> Result<(ArtifactTarget, Uuid), TaskFailure> {
+) -> Result<ArtifactTarget, TaskFailure> {
     lock_artifact(tx, workspace_id, artifact_id).await?;
     let artifact = artifact_target(tx, workspace_id, artifact_id).await?;
     require_artifact(tx, access, workspace_id, artifact.project_id, action, at).await?;
-    let version_id = current_version(tx, workspace_id, artifact_id).await?;
-    if artifact.revision != expected_revision {
-        return Err(TaskFailure::Conflict(TaskConflict::Revision));
-    }
-    Ok((artifact, version_id))
+    Ok(artifact)
 }
 
 /// The artifact as its reader sees it, without a folder that this caller cannot read.
@@ -1549,7 +1561,7 @@ async fn written_artifact(
     access: &task::Access,
     workspace_id: Uuid,
     mut artifact: ArtifactTarget,
-    version_id: Uuid,
+    version_id: Option<Uuid>,
     at: time::OffsetDateTime,
 ) -> Result<Value, TaskFailure> {
     if let Some(folder_id) = artifact.folder_id
@@ -1968,11 +1980,12 @@ pub(crate) async fn artifact_target(
     })
 }
 
+/// The latest version that is not withdrawn, if there is one.
 async fn current_version(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: Uuid,
     artifact_id: Uuid,
-) -> Result<Uuid, TaskFailure> {
+) -> Result<Option<Uuid>, TaskFailure> {
     sqlx::query_scalar(
         "SELECT artifact_version_id
          FROM aw.artifact_versions
@@ -1984,8 +1997,7 @@ async fn current_version(
     .bind(artifact_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(task::unavailable)?
-    .ok_or(TaskFailure::NotFound)
+    .map_err(task::unavailable)
 }
 
 pub(crate) async fn artifact_detail(
@@ -1996,13 +2008,15 @@ pub(crate) async fn artifact_detail(
     at: time::OffsetDateTime,
     deadline: &mut time::OffsetDateTime,
 ) -> Result<String, TaskFailure> {
-    let current_version_id = current_version(tx, workspace_id, artifact.id).await?;
+    let current_version_id = current_version(tx, workspace_id, artifact.id)
+        .await?
+        .ok_or(TaskFailure::NotFound)?;
     let body = render_artifact(
         tx,
         access,
         workspace_id,
         artifact,
-        current_version_id,
+        Some(current_version_id),
         at,
         deadline,
     )
@@ -2261,7 +2275,7 @@ pub(crate) async fn artifact_page_rows(
             access,
             page.workspace,
             &artifact,
-            current_version_id,
+            Some(current_version_id),
             at,
             deadline,
         )
@@ -2276,7 +2290,7 @@ async fn render_artifact(
     access: &task::Access,
     workspace_id: Uuid,
     artifact: &ArtifactTarget,
-    current_version_id: Uuid,
+    current_version_id: Option<Uuid>,
     at: time::OffsetDateTime,
     deadline: &mut time::OffsetDateTime,
 ) -> Result<Value, TaskFailure> {
@@ -2358,12 +2372,14 @@ async fn render_artifact(
     let mut body = json!({
         "artifact_id": artifact.id.to_string(),
         "revision": artifact.revision.to_string(),
-        "current_version_id": current_version_id.to_string(),
         "name": artifact.name,
         "status": "published",
         "owner": owner,
         "folder_id": visible_folder_id.map(|id| id.to_string()),
     });
+    if let Some(version_id) = current_version_id {
+        body["current_version_id"] = json!(version_id.to_string());
+    }
     if let Some(project_id) = artifact.project_id {
         body["project_id"] = json!(project_id.to_string());
     }
