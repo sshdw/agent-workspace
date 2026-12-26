@@ -19,6 +19,17 @@ pub struct CreateFolder {
     pub parent_folder_id: Option<[u8; 16]>,
 }
 
+pub struct UpdateFolder {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub folder_id: [u8; 16],
+    pub expected_revision: i64,
+    pub name: Option<String>,
+    /// `None` keeps the parent. `Some(None)` moves the folder to the root of its scope.
+    pub parent_folder_id: Option<Option<[u8; 16]>>,
+}
+
 pub struct CreateUpload {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -79,6 +90,11 @@ pub trait ArtifactStore: Clone + Send + Sync + 'static {
     fn create_folder(
         &self,
         command: CreateFolder,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn update_folder(
+        &self,
+        command: UpdateFolder,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn create_upload(
