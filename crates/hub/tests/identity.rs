@@ -859,6 +859,526 @@ impl GrantCheck<'_> {
         works().await;
     }
 
+    fn group(&self, who: &Person, key: Uuid, body: &Value) -> reqwest::RequestBuilder {
+        self.signed(who, "/groups", body.clone())
+            .header("Idempotency-Key", key.to_string())
+    }
+
+    /// Who may create a group, whom it may name, and what a retry returns.
+    async fn groups(&self) {
+        const OWNER: &str =
+            "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
+        const ADMIN: &str =
+            "UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid";
+        const REMOVE: &str = "UPDATE aw.memberships SET removed_at = clock_timestamp()
+            WHERE principal_id = $1::uuid";
+        const REJOIN: &str =
+            "UPDATE aw.memberships SET removed_at = NULL WHERE principal_id = $1::uuid";
+        const DISABLE: &str = "UPDATE aw.principals SET disabled_at = clock_timestamp()
+            WHERE principal_id = $1::uuid";
+        const ENABLE: &str =
+            "UPDATE aw.principals SET disabled_at = NULL WHERE principal_id = $1::uuid";
+        const REVOKE: &str = "UPDATE aw.api_tokens SET revoked_at = clock_timestamp()
+            WHERE api_token_id = $1::uuid";
+        const LOCK_OUT: &str = "UPDATE aw.human_users SET disabled_at = clock_timestamp()
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const LET_IN: &str = "UPDATE aw.human_users SET disabled_at = NULL
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const STOP: &str = "UPDATE aw.agents SET lifecycle = 'stopped' WHERE agent_id = $1::uuid";
+        const START: &str = "UPDATE aw.agents SET lifecycle = 'active' WHERE agent_id = $1::uuid";
+        const EXPIRE: &str = "UPDATE aw.agents
+            SET lifetime_ends_at = created_at + interval '1 microsecond' WHERE agent_id = $1::uuid";
+        const ENDLESS: &str =
+            "UPDATE aw.agents SET lifetime_ends_at = NULL WHERE agent_id = $1::uuid";
+
+        let (owner, steward, peer, reader) = (&self.owner, &self.steward, &self.peer, &self.reader);
+        let workspace = Uuid::parse_str(self.workspace).unwrap();
+        let new = Uuid::new_v4;
+        // Every table a group is written to.
+        let written = || async {
+            sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+                "SELECT (SELECT count(*) FROM aw.workspace_groups),
+                        (SELECT count(*) FROM aw.workspace_group_members),
+                        (SELECT count(*) FROM aw.workspace_objects WHERE object_type = 'group'),
+                        (SELECT count(*) FROM aw.operations WHERE operation_kind = 'createGroup'),
+                        (SELECT count(*) FROM aw.audit_records WHERE target_type = 'group'),
+                        (SELECT count(*) FROM aw.outbox_events WHERE aggregate_type = 'group')",
+            )
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+        // Refusals of one kind share one body.
+        let refuse = async |status: StatusCode,
+                            code: &str,
+                            requests: Vec<(&str, reqwest::RequestBuilder)>| {
+            let mut bodies = std::collections::BTreeSet::new();
+            for (label, request) in requests {
+                let response = request.send().await.unwrap();
+                let actual = response.status();
+                let mut body = response.json::<Value>().await.unwrap();
+                assert_eq!(actual, status, "{label}: {body}");
+                assert_eq!(body["error"]["code"], code, "{label}");
+                body["error"]["request_id"] = Value::Null;
+                bodies.insert(body.to_string());
+            }
+            assert_eq!(bodies.len(), 1, "distinguishable refusals: {bodies:#?}");
+        };
+
+        // The members come back as a sorted set. The list shows the group without them.
+        let mut sorted = [&owner.principal, &steward.principal, &reader.principal];
+        sorted.sort();
+        let [first, second, third] = sorted;
+        for (name, asked, stored) in [
+            (
+                "readers",
+                Some(json!([third, first, second])),
+                json!(sorted),
+            ),
+            ("empty", Some(json!([])), json!([])),
+            ("absent", None, json!([])),
+        ] {
+            let mut body = json!({ "name": name });
+            if let Some(asked) = asked {
+                body["member_principal_ids"] = asked;
+            }
+            let response = self.group(owner, new(), &body).send().await.unwrap();
+            assert!(response.headers().get("idempotent-replay").is_none());
+            let group = json_ok(response, StatusCode::CREATED).await;
+            let id = group["group_id"].as_str().unwrap();
+            assert_eq!(
+                group,
+                json!({ "group_id": id, "name": name, "revision": "1",
+                    "member_principal_ids": stored })
+            );
+            let listed = self
+                .hub
+                .get(&format!(
+                    "/v1/workspaces/{}/groups?limit=200",
+                    self.workspace
+                ))
+                .header("Cookie", &reader.cookie);
+            let listed = json_ok(listed.send().await.unwrap(), StatusCode::OK).await;
+            assert!(
+                listed["items"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({ "group_id": id, "name": name, "revision": "1" }))
+            );
+            let recorded: (Value, i64, i64, i64) = sqlx::query_as(
+                "SELECT
+                   (SELECT COALESCE(jsonb_agg(principal_id ORDER BY principal_id), '[]')
+                    FROM aw.workspace_group_members WHERE workspace_id = $1 AND group_id = $2),
+                   (SELECT count(*) FROM aw.outbox_events
+                    WHERE workspace_id = $1 AND aggregate_type = 'group' AND aggregate_id = $2
+                      AND event_type = 'group.changed' AND aggregate_version = 1
+                      AND payload = '{\"change\": \"created\"}'::jsonb AND project_id IS NULL
+                      AND actor_principal_id = $3::uuid),
+                   (SELECT count(*) FROM aw.audit_records
+                    WHERE workspace_id = $1 AND target_type = 'group' AND target_id = $2
+                      AND action = 'members.manage' AND result = 'succeeded'
+                      AND project_id IS NULL AND actor_principal_id = $3::uuid),
+                   (SELECT count(*) FROM aw.workspace_objects
+                    WHERE workspace_id = $1 AND object_type = 'group' AND object_id = $2
+                      AND project_id IS NULL AND archived_at IS NULL)",
+            )
+            .bind(workspace)
+            .bind(Uuid::parse_str(id).unwrap())
+            .bind(&owner.principal)
+            .fetch_one(self.admin)
+            .await
+            .unwrap();
+            assert_eq!(recorded, (stored, 1, 1, 1));
+        }
+
+        // A retry names the same set in any order. The key is bound to the rest.
+        let key = new();
+        let wanted = json!({ "name": "retry", "member_principal_ids": [first, second] });
+        self.sql(OWNER, &steward.principal).await;
+        let made = self.group(steward, key, &wanted).send().await.unwrap();
+        let made = json_ok(made, StatusCode::CREATED).await;
+        let before = written().await;
+        let turned = json!({ "name": "retry", "member_principal_ids": [second, first] });
+        let replayed = async || {
+            for body in [&wanted, &turned] {
+                let again = self.group(steward, key, body).send().await.unwrap();
+                assert_eq!(again.headers()["idempotent-replay"], "true");
+                assert_eq!(json_ok(again, StatusCode::CREATED).await, made);
+            }
+        };
+        replayed().await;
+        refuse(
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+            vec![
+                (
+                    "other name",
+                    self.group(
+                        steward,
+                        key,
+                        &json!({ "name": "other", "member_principal_ids": [first, second] }),
+                    ),
+                ),
+                (
+                    "other members",
+                    self.group(
+                        steward,
+                        key,
+                        &json!({ "name": "retry", "member_principal_ids": [first] }),
+                    ),
+                ),
+            ],
+        )
+        .await;
+
+        // Only an owner manages members, on a retry as well. A token adds its ceiling,
+        // and no agent or service qualifies.
+        let scope = "members.manage";
+        let manager = self.bearer(steward, &steward.principal, scope).await;
+        let narrow = self
+            .bearer(steward, &steward.principal, "workspace.read")
+            .await;
+        let agent_id = self.agent(steward, None).await;
+        let agent = self.bearer(steward, &agent_id, scope).await;
+        let service = self.bearer(steward, &steward.principal, scope).await;
+        let id = |issued: &Value| {
+            issued["credential"]["credential_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        sqlx::query(
+            "WITH made AS (
+                INSERT INTO aw.principals (workspace_id, principal_id, kind, created_at)
+                VALUES ($1, $2, 'service', clock_timestamp())
+             ) SELECT 1",
+        )
+        .bind(workspace)
+        .bind(key)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE aw.api_tokens SET principal_id = $2 WHERE api_token_id = $1::uuid")
+            .bind(id(&service))
+            .bind(key)
+            .execute(self.admin)
+            .await
+            .unwrap();
+        let by_token = |issued: &Value, key: Uuid| {
+            self.token(issued["token"].as_str().unwrap(), "/groups", wanted.clone())
+                .header("Idempotency-Key", key.to_string())
+        };
+        // The key belongs to the principal, so its token replays the browser's request.
+        let again = by_token(&manager, key).send().await.unwrap();
+        assert_eq!(again.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(again, StatusCode::CREATED).await, made);
+        assert_eq!(written().await, before);
+        json_ok(
+            by_token(&manager, new()).send().await.unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let before = written().await;
+        let forbidden = StatusCode::FORBIDDEN;
+        refuse(
+            forbidden,
+            "permission_denied",
+            vec![
+                ("token without the scope", by_token(&narrow, new())),
+                ("retry without the scope", by_token(&narrow, key)),
+                ("agent of an owner", by_token(&agent, new())),
+                ("service", by_token(&service, new())),
+                ("admin", self.group(peer, new(), &wanted)),
+                ("member", self.group(reader, new(), &wanted)),
+            ],
+        )
+        .await;
+        self.sql(ADMIN, &steward.principal).await;
+        refuse(
+            forbidden,
+            "permission_denied",
+            vec![
+                ("retry by a former owner", self.group(steward, key, &wanted)),
+                ("retry by their token", by_token(&manager, key)),
+            ],
+        )
+        .await;
+        self.sql(OWNER, &steward.principal).await;
+        self.sql(REMOVE, &steward.principal).await;
+        refuse(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            vec![(
+                "retry by a removed owner",
+                self.group(steward, key, &wanted),
+            )],
+        )
+        .await;
+        self.sql(REJOIN, &steward.principal).await;
+        replayed().await;
+
+        // The token is bound to its workspace. An unknown workspace reads the same.
+        let foreign: (String, String) = sqlx::query_as(
+            "SELECT p.workspace_id::text, p.principal_id::text FROM aw.principals p
+             WHERE p.workspace_id <> $1 AND p.user_id =
+                (SELECT user_id FROM aw.principals WHERE principal_id = $2::uuid) LIMIT 1",
+        )
+        .bind(workspace)
+        .bind(&owner.principal)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        let elsewhere = |workspace: &str| {
+            self.hub
+                .post(&format!("/v1/workspaces/{workspace}/groups"))
+                .bearer_auth(manager["token"].as_str().unwrap())
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "name": "elsewhere" }))
+        };
+        refuse(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            vec![
+                ("another workspace", elsewhere(&foreign.0)),
+                ("unknown workspace", elsewhere(&new().to_string())),
+            ],
+        )
+        .await;
+
+        // Every kind of principal can be a member. An agent takes a caller who can read
+        // it: its own owner, with the read scope when a token asks.
+        assert_eq!(written().await, before);
+        let naming_as = |who: &Person, members: Value| {
+            self.group(
+                who,
+                new(),
+                &json!({ "name": "named", "member_principal_ids": members }),
+            )
+        };
+        let naming = |members: Value| naming_as(owner, members);
+        let service = key.to_string();
+        let accepted = async |who: &Person, member: &str| {
+            let response = naming_as(who, json!([member])).send().await.unwrap();
+            let group = json_ok(response, StatusCode::CREATED).await;
+            assert_eq!(group["member_principal_ids"], json!([member]));
+        };
+        accepted(steward, &agent_id).await;
+        accepted(owner, &service).await;
+        let mut mixed = [first, &agent_id, &service];
+        mixed.sort();
+        let group = naming_as(steward, json!(mixed)).send().await.unwrap();
+        let group = json_ok(group, StatusCode::CREATED).await;
+        assert_eq!(group["member_principal_ids"], json!(mixed));
+        let child = self.agent(steward, Some(&agent_id)).await;
+        let readers = self.agent(reader, None).await;
+        let before = written().await;
+
+        // Everyone else is refused the same way.
+        let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+        let unknown = new().to_string();
+        let strangers: Vec<String> = (0..100).map(|_| new().to_string()).collect();
+        let reference = "invalid_reference";
+        refuse(
+            unprocessable,
+            reference,
+            vec![
+                ("unknown", naming(json!([unknown]))),
+                ("one unknown", naming(json!([first, unknown, second]))),
+                ("another workspace", naming(json!([foreign.1]))),
+                ("another owner's agent", naming(json!([agent_id]))),
+                ("child agent", naming_as(steward, json!([child]))),
+                (
+                    "agent by a token that cannot read it",
+                    self.token(
+                        manager["token"].as_str().unwrap(),
+                        "/groups",
+                        json!({ "name": "named", "member_principal_ids": [agent_id] }),
+                    )
+                    .header("Idempotency-Key", new().to_string()),
+                ),
+                ("most members", naming(json!(strangers))),
+            ],
+        )
+        .await;
+        for (label, who, member, lose, restore, id) in [
+            (
+                "removed member",
+                owner,
+                &peer.principal,
+                REMOVE,
+                REJOIN,
+                &peer.principal,
+            ),
+            (
+                "disabled member",
+                owner,
+                &peer.principal,
+                DISABLE,
+                ENABLE,
+                &peer.principal,
+            ),
+            (
+                "disabled account",
+                owner,
+                &peer.principal,
+                LOCK_OUT,
+                LET_IN,
+                &peer.principal,
+            ),
+            (
+                "disabled service",
+                owner,
+                &service,
+                DISABLE,
+                ENABLE,
+                &service,
+            ),
+            (
+                "disabled agent",
+                steward,
+                &agent_id,
+                DISABLE,
+                ENABLE,
+                &agent_id,
+            ),
+            ("stopped agent", steward, &agent_id, STOP, START, &agent_id),
+            (
+                "expired agent",
+                steward,
+                &agent_id,
+                EXPIRE,
+                ENDLESS,
+                &agent_id,
+            ),
+            (
+                "agent of a removed owner",
+                steward,
+                &readers,
+                REMOVE,
+                REJOIN,
+                &reader.principal,
+            ),
+        ] {
+            self.sql(lose, id).await;
+            refuse(
+                unprocessable,
+                reference,
+                vec![
+                    ("unknown", naming(json!([unknown]))),
+                    (label, naming_as(who, json!([member]))),
+                    (label, naming_as(who, json!([owner.principal, member]))),
+                ],
+            )
+            .await;
+            self.sql(restore, id).await;
+        }
+        // What was refused for its state alone is accepted once that is restored.
+        assert_eq!(written().await, before);
+        accepted(owner, &peer.principal).await;
+        accepted(owner, &service).await;
+        accepted(steward, &agent_id).await;
+        let before = written().await;
+
+        // A write that waited for the workspace clock decides on what was committed
+        // meanwhile.
+        let member = json!([peer.principal]);
+        let raced = self
+            .race(naming(member.clone()), Some((REMOVE, &peer.principal)))
+            .await;
+        json_error(raced, unprocessable, reference).await;
+        self.sql(REJOIN, &peer.principal).await;
+        let raced = self
+            .race(
+                naming_as(steward, json!([agent_id])),
+                Some((STOP, &agent_id)),
+            )
+            .await;
+        json_error(raced, unprocessable, reference).await;
+        self.sql(START, &agent_id).await;
+        let raced = self
+            .race(
+                self.group(steward, new(), &wanted),
+                Some((ADMIN, &steward.principal)),
+            )
+            .await;
+        json_error(raced, forbidden, "permission_denied").await;
+        self.sql(OWNER, &steward.principal).await;
+        let raced = self
+            .race(by_token(&manager, new()), Some((REVOKE, &id(&manager))))
+            .await;
+        json_error(raced, StatusCode::UNAUTHORIZED, "invalid_credential").await;
+
+        let raw = |body: String| self.group(owner, new(), &Value::Null).body(body);
+        for bad in [
+            String::new(),
+            "{".to_owned(),
+            "null".to_owned(),
+            r#"["bad"]"#.to_owned(),
+            r#"{"name":"bad","name":"bad"}"#.to_owned(),
+            json!({}).to_string(),
+            json!({ "name": "" }).to_string(),
+            json!({ "name": 1 }).to_string(),
+            json!({ "name": null }).to_string(),
+            json!({ "name": "x".repeat(201) }).to_string(),
+            json!({ "name": "b\u{0}d" }).to_string(),
+            json!({ "name": "bad", "revision": "1" }).to_string(),
+            json!({ "name": "bad", "member_principal_ids": null }).to_string(),
+            json!({ "name": "bad", "member_principal_ids": first }).to_string(),
+            json!({ "name": "bad", "member_principal_ids": [null] }).to_string(),
+            json!({ "name": "bad", "member_principal_ids": ["nope"] }).to_string(),
+            json!({ "name": "bad", "member_principal_ids": [first.replace('-', "")] }).to_string(),
+            json!({ "name": "bad", "member_principal_ids": [first, first] }).to_string(),
+            json!({ "name": "bad", "member_principal_ids":
+                (0..101).map(|_| new().to_string()).collect::<Vec<_>>() })
+            .to_string(),
+        ] {
+            let response = raw(bad.clone()).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+            json_error(response, StatusCode::BAD_REQUEST, "invalid_request").await;
+        }
+
+        // A browser needs the exact origin and the CSRF proof, and every caller needs
+        // a credential, a key and a JSON body.
+        let path = format!("/v1/workspaces/{}/groups", self.workspace);
+        let bare = || self.hub.post(&path).json(&wanted);
+        let keyed = || bare().header("Idempotency-Key", new().to_string());
+        let cookie = || keyed().header("Cookie", &owner.cookie);
+        for (request, status, code) in [
+            (keyed(), StatusCode::UNAUTHORIZED, "authentication_required"),
+            (cookie().header("Origin", ORIGIN), forbidden, "csrf_failed"),
+            (
+                cookie()
+                    .header("X-AW-CSRF", &owner.csrf)
+                    .header("Origin", "https://elsewhere.example.test"),
+                forbidden,
+                "origin_rejected",
+            ),
+            (
+                self.signed(owner, "/groups", wanted.clone()),
+                StatusCode::PRECONDITION_FAILED,
+                "precondition_required",
+            ),
+            (
+                self.signed(owner, "/groups", wanted.clone())
+                    .header("Idempotency-Key", key.simple().to_string()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+        ] {
+            json_error(request.send().await.unwrap(), status, code).await;
+        }
+        assert_eq!(written().await, before);
+
+        // The longest name counts characters, not bytes.
+        let longest = json!({ "name": "\u{1f600}".repeat(200) });
+        json_ok(
+            self.group(owner, new(), &longest).send().await.unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        self.sql(ADMIN, &steward.principal).await;
+    }
+
     async fn agent(&self, who: &Person, parent: Option<&str>) -> String {
         let request = self.register(who, parent);
         json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["agent_id"]
@@ -3200,7 +3720,7 @@ async fn identity_auth_acl_and_revocation() {
     assert_eq!(ended["lifecycle"], "stopped");
     assert!(ended["ended_at"].is_string());
     assert!(!ended.to_string().contains("private-reason"));
-    // Groups have no write route yet, so the rows are inserted directly.
+    // Inserted directly: the archived group and the fixed IDs have no write route.
     let groups_url = format!("/v1/workspaces/{workspace_a}/groups");
     let other_groups_url = format!("/v1/workspaces/{workspace_b}/groups");
     let mut group_ids = [Uuid::new_v4(), Uuid::new_v4()];
@@ -4667,6 +5187,7 @@ async fn identity_auth_acl_and_revocation() {
         expires: &expires,
     };
     check.run().await;
+    check.groups().await;
     check.lineage().await;
     check.rechecks().await;
     check.inbox_marks().await;

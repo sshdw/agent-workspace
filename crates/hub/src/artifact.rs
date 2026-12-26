@@ -127,7 +127,7 @@ struct ArchiveBody {
     reason: String,
 }
 
-fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
+pub(crate) fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
     Uuid::parse_str(text)
         .ok()
         .filter(|id| id.to_string() == text)
