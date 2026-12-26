@@ -244,23 +244,11 @@ async fn begin_as(
     kind: PrincipalKind,
     action: Action,
 ) -> Result<(Transaction<'static, Postgres>, task::Access, OffsetDateTime), IdentityError> {
-    let (mut tx, access, at, _) = task::begin(pool, proof, workspace_id, true)
+    let (tx, access, at, _) = task::begin(pool, proof, workspace_id, true)
         .await
         .map_err(err_access)?;
     if access.kind != kind || !access.allows(action) {
         return Err(IdentityError::PermissionDenied);
-    }
-    // Loading a bearer token does not check whether its account is disabled.
-    let disabled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM aw.human_users
-             WHERE user_id = $1 AND disabled_at IS NOT NULL)",
-    )
-    .bind(access.user_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(err_sql)?;
-    if disabled {
-        return Err(IdentityError::InvalidCredential);
     }
     Ok((tx, access, at))
 }
@@ -847,6 +835,8 @@ impl IdentityStore for IdentityAdapter {
             Option<Uuid>,
             Option<Uuid>,
         );
+        // The human behind the token, for an agent its owner, must be an enabled account
+        // and an active member. A service principal has neither.
         let row: Option<BearerRow> = sqlx::query_as(
             "SELECT t.workspace_id, t.api_token_id, t.principal_id, t.permission_ceiling, p.kind, p.user_id,
                     p.owner_principal_id
@@ -855,7 +845,13 @@ impl IdentityStore for IdentityAdapter {
              WHERE t.secret_hash = $1
                AND t.revoked_at IS NULL
                AND t.expires_at > pg_catalog.now()
-               AND p.disabled_at IS NULL",
+               AND p.disabled_at IS NULL
+               AND (p.kind = 'service' OR EXISTS (
+                    SELECT 1 FROM aw.memberships m
+                    JOIN aw.human_users u ON u.user_id = m.user_id
+                    WHERE m.workspace_id = p.workspace_id
+                      AND m.principal_id = COALESCE(p.owner_principal_id, p.principal_id)
+                      AND m.removed_at IS NULL AND u.disabled_at IS NULL))",
         )
         .bind(digest.as_storage_bytes().as_slice())
         .fetch_optional(&self.pool)
@@ -1118,9 +1114,13 @@ impl WorkspaceStore for IdentityAdapter {
         .execute(&mut *tx)
         .await
         .map_err(err_sql)?;
+        // Agents of the member, children included, hold no authority without their owner.
         sqlx::query(
-            "UPDATE aw.api_tokens SET revoked_at = $3
-             WHERE workspace_id = $1 AND principal_id = $2 AND revoked_at IS NULL",
+            "UPDATE aw.api_tokens t SET revoked_at = $3
+             FROM aw.principals p
+             WHERE t.workspace_id = $1 AND t.revoked_at IS NULL
+               AND p.workspace_id = t.workspace_id AND p.principal_id = t.principal_id
+               AND (p.principal_id = $2 OR p.owner_principal_id = $2)",
         )
         .bind(uuid_of(workspace_id))
         .bind(principal_id)

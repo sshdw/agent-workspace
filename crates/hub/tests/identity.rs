@@ -1512,6 +1512,201 @@ impl GrantCheck<'_> {
             );
         }
     }
+
+    /// What an agent may do depends on its owner: an enabled account with an active
+    /// membership. A session also needs a contract version the Hub speaks.
+    /// Mismatches are collected, so one run shows every open path.
+    async fn owners(&self) {
+        const DISABLE: &str = "UPDATE aw.human_users SET disabled_at = clock_timestamp()
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const ENABLE: &str = "UPDATE aw.human_users SET disabled_at = NULL
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const REVIVE: &str =
+            "UPDATE aw.api_tokens SET revoked_at = NULL WHERE api_token_id = $1::uuid";
+        const REVOKED: &str =
+            "SELECT revoked_at IS NOT NULL FROM aw.api_tokens WHERE api_token_id = $1::uuid";
+
+        let (owner, member) = (&self.owner, &self.reader);
+        let agent = self.agent(member, None).await;
+        let child = self.agent(member, Some(&agent)).await;
+        let unrelated = self.agent(owner, None).await;
+        let project = self.project(owner, "restricted").await;
+        for principal in [&agent, &child, &member.principal] {
+            let scopes = &["projects.read", "tasks.create"];
+            self.granted(self.grant(owner, &project, principal, scopes))
+                .await;
+        }
+        let writer = self.bearer(member, &agent, "tasks.create").await;
+        let descendant = self.bearer(member, &child, "tasks.create").await;
+        let human = self.bearer(member, &member.principal, "tasks.create").await;
+        let reading = self
+            .bearer(member, &member.principal, "workspace.read")
+            .await;
+        let session = self.bearer(member, &agent, "agents.session").await;
+        let negotiator = self.bearer(member, &agent, "workspace.read").await;
+        let kept = self.bearer(owner, &unrelated, "agents.session").await;
+        let token = |issued: &Value| issued["token"].as_str().unwrap().to_owned();
+        let id = |issued: &Value| {
+            issued["credential"]["credential_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let write = |issued: &Value| {
+            self.token(
+                &token(issued),
+                "/tasks",
+                json!({ "project_id": project, "title": "Owned work", "description": "Owner",
+                    "priority": 0, "acceptance_criteria": ["recorded"] }),
+            )
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+        };
+        let open = |versions: Option<Value>| {
+            let mut negotiation =
+                json!({ "client_kind": "cli", "client_version": "owned", "capabilities": [] });
+            if let Some(versions) = versions {
+                negotiation["versions"] = versions;
+            }
+            self.token(
+                &token(&session),
+                &format!("/agents/{agent}/sessions"),
+                json!({ "negotiation": negotiation }),
+            )
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+        };
+        let current = || open(Some(json!(["1.0"])));
+        let read = || {
+            self.hub
+                .get(&format!("/v1/workspaces/{}", self.workspace))
+                .bearer_auth(token(&reading))
+        };
+        let requests = || {
+            vec![
+                ("agent write", write(&writer), StatusCode::CREATED),
+                ("child write", write(&descendant), StatusCode::CREATED),
+                ("agent session", current(), StatusCode::CREATED),
+                ("human write", write(&human), StatusCode::CREATED),
+                ("human read", read(), StatusCode::OK),
+            ]
+        };
+        let mut wrong = Vec::new();
+        let mut check = async |label: String,
+                               request: reqwest::RequestBuilder,
+                               status: StatusCode,
+                               code: &str| {
+            let response = request.send().await.unwrap();
+            let actual = response.status();
+            let body = response.json::<Value>().await.unwrap();
+            if actual != status || (!code.is_empty() && body["error"]["code"] != code) {
+                wrong.push(format!("{label}: {actual} {}", body["error"]["code"]));
+            }
+        };
+        let unauthorized = StatusCode::UNAUTHORIZED;
+
+        // `openAgentSession` judges the offered versions like `negotiateClient`.
+        for (versions, status, code) in [
+            (json!(["1.1", "1.0"]), StatusCode::CREATED, ""),
+            (
+                json!(["1.1"]),
+                StatusCode::NOT_ACCEPTABLE,
+                "version_unsupported",
+            ),
+            (json!(["2.0"]), StatusCode::BAD_REQUEST, "invalid_request"),
+            (json!([]), StatusCode::BAD_REQUEST, "invalid_request"),
+        ] {
+            let label = format!("session offering {versions}");
+            check(label, open(Some(versions.clone())), status, code).await;
+            let status = if status.is_success() {
+                StatusCode::OK
+            } else {
+                status
+            };
+            let offer = json!({ "client_kind": "cli", "client_version": "owned",
+                "capabilities": [], "versions": versions });
+            let label = format!("negotiation offering {versions}");
+            let negotiate = self.token(&token(&negotiator), "/negotiate", offer);
+            check(label, negotiate, status, code).await;
+        }
+        for (label, versions) in [
+            ("no versions", None),
+            ("one version", Some(json!("1.0"))),
+            ("a number", Some(json!(["1.0", 1]))),
+        ] {
+            let label = format!("session offering {label}");
+            let refused = StatusCode::BAD_REQUEST;
+            check(label, open(versions), refused, "invalid_request").await;
+        }
+
+        for (label, request, status) in requests() {
+            check(format!("{label}, enabled"), request, status, "").await;
+        }
+        // Authenticated while enabled, refused by what the write finds under its locks.
+        let who = member.principal.as_str();
+        let mut late = Vec::new();
+        for (label, request) in [
+            ("agent write", write(&writer)),
+            ("agent session", current()),
+        ] {
+            let raced = self.race_account(request, Some((DISABLE, who)), Some(who));
+            let status = raced.await.status();
+            self.sql(ENABLE, who).await;
+            if status != unauthorized {
+                late.push(format!("{label}: {status}"));
+            }
+        }
+        self.sql(DISABLE, &member.principal).await;
+        for (label, request, _) in requests() {
+            let label = format!("{label}, account disabled");
+            check(label, request, unauthorized, "invalid_credential").await;
+        }
+        self.sql(ENABLE, &member.principal).await;
+        for (label, request, status) in requests() {
+            check(format!("{label}, enabled again"), request, status, "").await;
+        }
+
+        // Removal ends the tokens of the member and of every agent they own.
+        let removal = self.signed(
+            owner,
+            &format!("/members/{}/revoke", member.principal),
+            json!({ "expected_revision": "1", "reason": "removed" }),
+        );
+        json_ok(removal.send().await.unwrap(), StatusCode::OK).await;
+        let mut live = Vec::new();
+        for (label, issued) in [
+            ("agent", &writer),
+            ("child", &descendant),
+            ("session", &session),
+            ("human", &human),
+        ] {
+            if !self.holds(REVOKED, &id(issued)).await {
+                live.push(label);
+            }
+        }
+        assert!(!self.holds(REVOKED, &id(&kept)).await);
+        for (label, request, _) in requests() {
+            let label = format!("{label}, member removed");
+            check(label, request, unauthorized, "invalid_credential").await;
+        }
+        // A token that outlived an earlier removal does not authenticate either.
+        for issued in [&writer, &session] {
+            sqlx::query(REVIVE)
+                .bind(id(issued))
+                .execute(self.admin)
+                .await
+                .unwrap();
+        }
+        for (label, request) in [
+            ("agent write", write(&writer)),
+            ("agent session", current()),
+        ] {
+            let label = format!("{label}, surviving token of a removed member");
+            check(label, request, unauthorized, "invalid_credential").await;
+        }
+        assert!(
+            wrong.is_empty() && live.is_empty() && late.is_empty(),
+            "owner authority: {wrong:#?}, live tokens: {live:?}, disabled while waiting: {late:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3492,6 +3687,7 @@ async fn identity_auth_acl_and_revocation() {
     check.run().await;
     check.lineage().await;
     check.rechecks().await;
+    check.owners().await;
 
     let _ = member_id;
     let _ = proof_from_cookie(&cookie);

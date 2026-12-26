@@ -1663,6 +1663,15 @@ async fn open_session(
     if bound != workspace_id.as_bytes() || principal_id != agent_id.as_bytes() {
         return fail(&prepared.request_id, IdentityError::NotFound);
     }
+    // Undeclared or malformed versions read as an empty offer, which is refused.
+    let versions: Vec<String> = body
+        .negotiation
+        .get("versions")
+        .and_then(|versions| serde_json::from_value(versions.clone()).ok())
+        .unwrap_or_default();
+    if let Err(error) = aw_application::task::check_versions(&versions) {
+        return crate::task::task_fail(&prepared.request_id, error);
+    }
     let proof = match crate::task::proof_of(&caller, &headers) {
         Ok(value) => value,
         Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
