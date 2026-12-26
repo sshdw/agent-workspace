@@ -330,6 +330,7 @@ async fn task_claim_fence_receipt_and_two_clients() {
         .header("Origin", ORIGIN)
         .header("Cookie", &cookie)
         .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
         .json(&json!({ "name": "Other" }))
         .send()
         .await

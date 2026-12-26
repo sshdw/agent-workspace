@@ -2706,7 +2706,11 @@ impl GrantCheck<'_> {
         }
 
         // Creating a workspace has no clock to wait for, only the account.
-        let create = || sign(self.hub.post("/v1/workspaces")).json(&json!({ "name": "Raced" }));
+        let create = || {
+            sign(self.hub.post("/v1/workspaces"))
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({ "name": "Raced" }))
+        };
         for (label, lose, restore) in [
             ("logged out", LOG_OUT, LOG_IN),
             ("disabled", DISABLE, ENABLE),
@@ -4100,6 +4104,7 @@ impl GrantCheck<'_> {
             .header("Origin", ORIGIN)
             .header("Cookie", &owner.cookie)
             .header("X-AW-CSRF", &owner.csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
             .json(&json!({ "name": "Followed" }));
         let fresh = json_ok(fresh.send().await.unwrap(), StatusCode::CREATED).await;
         let fresh = fresh["workspace_id"].as_str().unwrap();
@@ -4119,6 +4124,290 @@ impl GrantCheck<'_> {
         made.sort_by_key(|item| id_of(item));
         let shown = list(self.hub.get(&path).header("Cookie", &owner.cookie)).await;
         assert_eq!(shown, made);
+    }
+
+    /// Requests sent in turn, each waiting for a database lock, while `lock` is held.
+    /// `change` then commits first.
+    async fn stalled(
+        &self,
+        lock: &'static str,
+        change: Option<&'static str>,
+        id: &str,
+        requests: Vec<reqwest::RequestBuilder>,
+    ) -> Vec<Response> {
+        let mut holding = self.admin.begin().await.unwrap();
+        if lock.contains("$1") {
+            sqlx::query(lock).bind(id).execute(&mut *holding).await
+        } else {
+            sqlx::query(lock).execute(&mut *holding).await
+        }
+        .unwrap();
+        let mut sent = Vec::new();
+        for request in requests {
+            sent.push(tokio::spawn(request.send()));
+            timeout(Duration::from_secs(20), async {
+                while sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM pg_stat_activity
+                        WHERE usename = $1 AND wait_event_type = 'Lock'",
+                )
+                .bind(self.runtime_role)
+                .fetch_one(self.admin)
+                .await
+                .unwrap()
+                    < sent.len() as i64
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("every request waits for a lock");
+        }
+        if let Some(change) = change {
+            let done = sqlx::query(change).bind(id).execute(&mut *holding).await;
+            assert_eq!(done.unwrap().rows_affected(), 1);
+        }
+        holding.commit().await.unwrap();
+        let mut answers = Vec::new();
+        for request in sent {
+            answers.push(request.await.unwrap().unwrap());
+        }
+        answers
+    }
+
+    /// One workspace per account and key, and a receipt that only this account reads.
+    async fn workspace_receipts(&self, password: &str) {
+        const ACCOUNT: &str = "SELECT 1 FROM aw.human_users WHERE user_id = (SELECT user_id
+            FROM aw.principals WHERE principal_id = $1::uuid) FOR UPDATE";
+        const CLOCK: &str =
+            "SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1::uuid FOR UPDATE";
+        const REMOVE: &str = "UPDATE aw.memberships SET removed_at = clock_timestamp()
+            WHERE workspace_id = $1::uuid";
+        const REJOIN: &str =
+            "UPDATE aw.memberships SET removed_at = NULL WHERE workspace_id = $1::uuid";
+        const EXPIRE: &str = "UPDATE aw.workspace_creation_operations
+            SET completed_at = completed_at - interval '30 days',
+                result_expires_at = clock_timestamp() WHERE workspace_id = $1::uuid";
+        const COMPACT: &str = "UPDATE aw.workspace_creation_operations
+            SET response_status = NULL, response_body = NULL, compacted_at = clock_timestamp()
+            WHERE workspace_id = $1::uuid";
+        let (owner, reader) = (&self.owner, &self.reader);
+        let new = || Uuid::new_v4().to_string();
+        let sign = |who: &Person, body: Value| {
+            self.hub
+                .post("/v1/workspaces")
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .json(&body)
+        };
+        let create = |who: &Person, key: &str, name: &str| {
+            sign(who, json!({ "name": name })).header("Idempotency-Key", key)
+        };
+        let receipt = |who: &Person, key: &str| {
+            self.hub
+                .get(&format!("/v1/workspace-creation-operations/{key}"))
+                .header("Cookie", &who.cookie)
+        };
+        let count = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM aw.workspaces),
+                        (SELECT count(*) FROM aw.workspace_creation_operations)",
+            )
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+        let refused = |request: reqwest::RequestBuilder, status: u16, code: &'static str| async move {
+            let response = request.send().await.unwrap();
+            let status = StatusCode::from_u16(status).unwrap();
+            let mut body = json_error(response, status, code).await;
+            body["error"]["request_id"] = Value::Null;
+            body
+        };
+        // The workspace, and whether the answer was a replay.
+        let made = |response: Response| async move {
+            let replay = response.headers().get("idempotent-replay").cloned();
+            assert!(replay.as_ref().is_none_or(|value| value == "true"));
+            (
+                json_ok(response, StatusCode::CREATED).await,
+                replay.is_some(),
+            )
+        };
+
+        // Nothing is created without a canonical key, a well-formed body and a browser.
+        let before = count().await;
+        let key = new();
+        let named = json!({ "name": "Kept" });
+        refused(sign(owner, named.clone()), 412, "precondition_required").await;
+        refused(
+            create(owner, &key.to_uppercase(), "Kept"),
+            400,
+            "invalid_request",
+        )
+        .await;
+        for body in [
+            json!({ "name": "" }),
+            json!({}),
+            json!({ "name": "Kept", "role": "owner" }),
+        ] {
+            let request = sign(owner, body).header("Idempotency-Key", &key);
+            refused(request, 400, "invalid_request").await;
+        }
+        let bearer = self
+            .bearer(owner, &owner.principal, "workspace.manage")
+            .await;
+        let bearer = bearer["token"].as_str().unwrap();
+        let request = self.hub.post("/v1/workspaces").bearer_auth(bearer);
+        let request = request.header("Idempotency-Key", &key).json(&named);
+        refused(request, 403, "permission_denied").await;
+        let path = format!("/v1/workspace-creation-operations/{key}");
+        let request = self.hub.get(&path).bearer_auth(bearer);
+        refused(request, 403, "permission_denied").await;
+        refused(self.hub.get(&path), 401, "authentication_required").await;
+        let request = receipt(owner, &key.to_uppercase());
+        refused(request, 400, "invalid_request").await;
+        let unknown = refused(receipt(owner, &key), 404, "not_found").await;
+        assert_eq!(count().await, before);
+
+        // The receipt names what was created. A retry returns the first answer.
+        let first = create(owner, &key, "Kept").send().await.unwrap();
+        let (workspace, replay) = made(first).await;
+        assert!(!replay);
+        let id = workspace["workspace_id"].as_str().unwrap();
+        let committed = json!({
+            "operation_id": key,
+            "operation_type": "createWorkspace",
+            "status": "committed",
+            "created_at": workspace["created_at"],
+            "target": { "kind": "workspace", "id": id, "revision": "1" },
+        });
+        let read = |request: reqwest::RequestBuilder| async move {
+            json_ok(request.send().await.unwrap(), StatusCode::OK).await
+        };
+        assert_eq!(read(receipt(owner, &key)).await, committed);
+        let again = create(owner, &key, "Kept").send().await.unwrap();
+        assert_eq!(made(again).await, (workspace.clone(), true));
+        refused(create(owner, &key, "Other"), 409, "idempotency_conflict").await;
+        let one = (before.0 + 1, before.1 + 1);
+        assert_eq!(count().await, one);
+
+        // Another account learns nothing, and the key is free for its own workspace.
+        let foreign = refused(receipt(reader, &key), 404, "not_found").await;
+        assert_eq!(foreign, unknown);
+        let theirs = create(reader, &key, "Theirs").send().await.unwrap();
+        let (theirs, replay) = made(theirs).await;
+        assert!(!replay && theirs["workspace_id"] != workspace["workspace_id"]);
+        assert_eq!(
+            read(receipt(reader, &key)).await["target"]["id"],
+            theirs["workspace_id"]
+        );
+        assert_eq!(read(receipt(owner, &key)).await, committed);
+
+        // After a lost response, a new session of the account finds the outcome.
+        let login = self
+            .hub
+            .post("/v1/auth/login")
+            .header("Origin", ORIGIN)
+            .json(&json!({ "email": "owner@example.test", "password": password }))
+            .send()
+            .await
+            .unwrap();
+        let cookie = cookie_from(&login);
+        let identity = json_ok(login, StatusCode::OK).await;
+        let later = Person {
+            cookie,
+            csrf: identity["csrf_token"].as_str().unwrap().to_owned(),
+            principal: owner.principal.clone(),
+        };
+        assert_eq!(read(receipt(&later, &key)).await, committed);
+        let again = create(&later, &key, "Kept").send().await.unwrap();
+        assert_eq!(made(again).await, (workspace.clone(), true));
+
+        // Two sessions race with one key: one creates and the other replays.
+        let (before, raced) = (count().await, new());
+        let both = vec![
+            create(owner, &raced, "Raced key"),
+            create(&later, &raced, "Raced key"),
+        ];
+        let mut answers = Vec::new();
+        for response in self.stalled(ACCOUNT, None, &owner.principal, both).await {
+            answers.push(made(response).await);
+        }
+        assert_eq!(answers[0].0, answers[1].0);
+        assert_ne!(answers[0].1, answers[1].1);
+        assert_eq!(count().await, (before.0 + 1, before.1 + 1));
+
+        // A read during the creation waits for its outcome instead of missing it.
+        let slow = new();
+        let both = vec![create(owner, &slow, "Slow"), receipt(&later, &slow)];
+        let mut answers = self
+            .stalled(
+                "LOCK TABLE aw.workspace_creation_operations IN SHARE MODE",
+                None,
+                "",
+                both,
+            )
+            .await;
+        let found = json_ok(answers.pop().unwrap(), StatusCode::OK).await;
+        let (created, _) = made(answers.pop().unwrap()).await;
+        assert_eq!(found["status"], "committed");
+        assert_eq!(found["target"]["id"], created["workspace_id"]);
+
+        // Who lost the workspace is refused before the key, the body or the age counts.
+        let both = vec![receipt(owner, &key)];
+        let mut answers = self.stalled(CLOCK, Some(REMOVE), id, both).await;
+        json_error(answers.pop().unwrap(), StatusCode::NOT_FOUND, "not_found").await;
+        assert_eq!(
+            refused(receipt(owner, &key), 404, "not_found").await,
+            unknown
+        );
+        let before = count().await;
+        for name in ["Kept", "Other"] {
+            refused(create(owner, &key, name), 403, "permission_denied").await;
+        }
+        self.sql(REJOIN, id).await;
+        self.sql(
+            "UPDATE aw.workspaces SET archived_at = clock_timestamp() WHERE workspace_id = $1::uuid",
+            id,
+        )
+        .await;
+        assert_eq!(
+            refused(receipt(owner, &key), 404, "not_found").await,
+            unknown
+        );
+        refused(create(owner, &key, "Kept"), 403, "permission_denied").await;
+        self.sql(
+            "UPDATE aw.workspaces SET archived_at = NULL WHERE workspace_id = $1::uuid",
+            id,
+        )
+        .await;
+        assert_eq!(read(receipt(owner, &key)).await, committed);
+
+        // An expired or compacted receipt still holds its key and never runs again.
+        for age in [EXPIRE, COMPACT] {
+            self.sql(age, id).await;
+            refused(receipt(owner, &key), 410, "idempotency_expired").await;
+            refused(create(owner, &key, "Kept"), 410, "idempotency_expired").await;
+            refused(create(owner, &key, "Other"), 409, "idempotency_conflict").await;
+        }
+        assert_eq!(count().await, before);
+
+        // A replay needs a session that is still open.
+        let out = self
+            .hub
+            .post("/v1/auth/logout")
+            .header("Origin", ORIGIN)
+            .header("Cookie", &later.cookie)
+            .header("X-AW-CSRF", &later.csrf);
+        assert!(out.send().await.unwrap().status().is_success());
+        refused(receipt(&later, &raced), 401, "invalid_credential").await;
+        refused(
+            create(&later, &raced, "Raced key"),
+            401,
+            "invalid_credential",
+        )
+        .await;
+        read(receipt(owner, &raced)).await;
     }
 }
 
@@ -4305,6 +4594,7 @@ async fn identity_auth_acl_and_revocation() {
         .header("Origin", ORIGIN)
         .header("Cookie", &cookie)
         .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
         .json(&json!({ "name": "Secondary" }))
         .send()
         .await
@@ -6788,6 +7078,7 @@ async fn identity_auth_acl_and_revocation() {
     check.inbox_marks().await;
     check.inbox_ack().await;
     check.subscriptions().await;
+    check.workspace_receipts(&owner_password).await;
     check.owners().await;
 
     let _ = member_id;

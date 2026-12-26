@@ -79,7 +79,7 @@ pub(crate) fn fingerprint(kind: &str, body: &Value) -> Result<[u8; 32], TaskFail
     Ok(sha.finalize().into())
 }
 
-fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
@@ -1327,21 +1327,60 @@ pub(crate) async fn begin(
 }
 
 /// Lock and check the browser session behind a command that belongs to no workspace.
+/// A write holds the account alone, so what one account creates is decided in turn,
+/// whichever of its sessions asks.
 pub(crate) async fn begin_account(
     pool: &PgPool,
     proof: &Proof,
+    write: bool,
 ) -> Result<(Transaction<'static, Postgres>, Uuid, OffsetDateTime), TaskFailure> {
     if proof.class != ProofClass::WebSession {
         return Err(TaskFailure::PermissionDenied);
     }
     let digest = proof_digest(proof)?;
     let mut tx = pool.begin().await.map_err(unavailable)?;
-    let (account, deadline) = lock_browser_authority(&mut tx, &digest, true).await?;
+    if write {
+        // Before the shared lock below, which two sessions could not both upgrade.
+        sqlx::query(
+            "SELECT user_id FROM aw.human_users WHERE user_id =
+                (SELECT user_id FROM aw.web_sessions WHERE secret_hash = $1)
+             FOR NO KEY UPDATE",
+        )
+        .bind(digest.as_storage_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+    }
+    let (account, deadline) = lock_browser_authority(&mut tx, &digest, write).await?;
     let at = decision_time(&mut tx).await?;
     if deadline <= at {
         return Err(TaskFailure::InvalidCredential);
     }
     Ok((tx, account, at))
+}
+
+/// Check, under its clock, that the session behind `begin_account` may still read a
+/// workspace. Returns the time of the decision and the current workspace revision.
+pub(crate) async fn authorize_workspace(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &Proof,
+    workspace_id: Uuid,
+) -> Result<(OffsetDateTime, i64), TaskFailure> {
+    let digest = proof_digest(proof)?;
+    lock_clock(tx, workspace_id, false).await?;
+    let at = decision_time(tx).await?;
+    let access = load_access(tx, proof.class, &digest, workspace_id, at, false).await?;
+    if !access.allows(Action::WorkspaceRead) {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    let revision: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM aw.workspaces WHERE workspace_id = $1 AND archived_at IS NULL",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok((at, revision.ok_or(TaskFailure::NotFound)?))
 }
 
 impl TaskStore for TaskAdapter {

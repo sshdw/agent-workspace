@@ -5,7 +5,7 @@ use aw_application::{
     },
     registry::RegistryStore,
     task::Proof,
-    workspace::{ArchiveGroup, CreateGroup, UpdateGroup, WorkspaceStore},
+    workspace::{ArchiveGroup, CreateGroup, CreateWorkspace, UpdateGroup, WorkspaceStore},
 };
 use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
 use aw_domain::workspace::Role;
@@ -39,6 +39,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces",
             get(list_workspaces).post(create_workspace),
+        )
+        .route(
+            "/v1/workspace-creation-operations/{operation_id}",
+            get(get_workspace_creation),
         )
         .route(
             "/v1/workspaces/{workspace_id}",
@@ -473,6 +477,7 @@ struct AcceptBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NameBody {
     name: String,
 }
@@ -863,40 +868,60 @@ async fn list_workspaces(State(state): State<health::HubState>, headers: HeaderM
 async fn create_workspace(
     State(state): State<health::HubState>,
     headers: HeaderMap,
-    Json(body): Json<NameBody>,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: NameBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .create_workspace(CreateWorkspace {
+                proof,
+                operation_id,
+                name: body.name,
+            })
+            .await,
+    )
+}
+
+async fn get_workspace_creation(
+    State(state): State<health::HubState>,
+    Path(operation_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     let prepared = match prepare(&state, &headers) {
         Ok(value) => value,
         Err(response) => return response,
     };
-    if let Err(error) = require_json(&headers) {
-        return fail(&prepared.request_id, error);
-    }
-    match authenticate(&state, &headers, true).await {
-        Ok(caller @ Caller::Human { .. }) => {
-            let proof = match crate::task::proof_of(&caller, &headers) {
-                Ok(value) => value,
-                Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
-            };
-            match state
-                .store
-                .create_workspace(aw_application::workspace::CreateWorkspace {
-                    proof,
-                    name: body.name,
-                })
-                .await
-            {
-                Ok(row) => ok_json(
-                    &prepared.request_id,
-                    StatusCode::CREATED,
-                    workspace_json(&row),
-                ),
-                Err(error) => fail(&prepared.request_id, error),
-            }
-        }
-        Ok(_) => fail(&prepared.request_id, IdentityError::PermissionDenied),
-        Err(error) => fail(&prepared.request_id, error),
-    }
+    let caller = match authenticate(&state, &headers, false).await {
+        Ok(caller) => caller,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    let proof = match crate::task::proof_of(&caller, &headers) {
+        Ok(proof) => proof,
+        Err(error) => return crate::task::task_fail(&prepared.request_id, error),
+    };
+    let Some(operation_id) = Uuid::parse_str(&operation_id)
+        .ok()
+        .filter(|id| id.to_string() == operation_id)
+    else {
+        return fail(&prepared.request_id, IdentityError::InvalidRequest);
+    };
+    crate::task::into_response(
+        &prepared.request_id,
+        state
+            .store
+            .workspace_creation(proof, *operation_id.as_bytes())
+            .await,
+    )
 }
 
 async fn get_workspace(
