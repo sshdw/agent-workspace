@@ -2,7 +2,10 @@
 
 use std::future::Future;
 
-use crate::identity::{IdentityError, WorkspaceRow};
+use crate::{
+    identity::{IdentityError, WorkspaceRow},
+    task::Proof,
+};
 
 #[derive(Clone, Debug)]
 pub struct CreateWorkspace {
@@ -117,17 +120,23 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
         review_policy: String,
     ) -> impl Future<Output = Result<ProjectRow, IdentityError>> + Send;
 
+    /// Requires a current workspace owner, or a current admin holding their own
+    /// live, direct `projects.manage` grant on this project. The proof is checked
+    /// again under the workspace clock. Callers without that authority get
+    /// `NotFound`, as for an unknown project.
     fn grant_project(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         project_id: [u8; 16],
         principal_id: [u8; 16],
-        granted_by: [u8; 16],
         scopes: Vec<String>,
     ) -> impl Future<Output = Result<GrantRow, IdentityError>> + Send;
 
+    /// Same authority as `grant_project`.
     fn revoke_project_grant(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         project_id: [u8; 16],
         grant_id: [u8; 16],

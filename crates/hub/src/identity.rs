@@ -1379,11 +1379,15 @@ async fn grant_project(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let granted_by =
-        match human_in_workspace(&state, &caller, workspace_id, Action::ProjectsManage).await {
-            Ok((_, _, principal_id)) => principal_id,
-            Err(error) => return fail(&prepared.request_id, error),
-        };
+    if let Err(error) =
+        human_in_workspace(&state, &caller, workspace_id, Action::ProjectsManage).await
+    {
+        return fail(&prepared.request_id, error);
+    }
+    let proof = match crate::task::proof_of(&caller, &headers) {
+        Ok(value) => value,
+        Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
+    };
     let principal = match parse_uuid(&body.principal_id) {
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
@@ -1395,10 +1399,10 @@ async fn grant_project(
     match state
         .store
         .grant_project(
+            proof,
             *workspace_id.as_bytes(),
             *project_id.as_bytes(),
             *principal.as_bytes(),
-            granted_by,
             scopes,
         )
         .await
@@ -1438,6 +1442,10 @@ async fn revoke_grant(
     {
         return fail(&prepared.request_id, error);
     }
+    let proof = match crate::task::proof_of(&caller, &headers) {
+        Ok(value) => value,
+        Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
+    };
     let revision = match parse_revision(&body.expected_revision) {
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
@@ -1445,6 +1453,7 @@ async fn revoke_grant(
     match state
         .store
         .revoke_project_grant(
+            proof,
             *workspace_id.as_bytes(),
             *project_id.as_bytes(),
             *grant_id.as_bytes(),
