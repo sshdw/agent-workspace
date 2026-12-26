@@ -94,6 +94,14 @@ pub struct PublishUpload {
     pub expected_task_revision: Option<i64>,
 }
 
+pub struct AbortUpload {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub upload_id: [u8; 16],
+    pub reason: String,
+}
+
 pub struct ReadArtifact {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -154,6 +162,11 @@ pub trait ArtifactStore: Clone + Send + Sync + 'static {
     fn publish(
         &self,
         command: PublishUpload,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn abort_upload(
+        &self,
+        command: AbortUpload,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn read_version(
