@@ -170,7 +170,6 @@ KNOWN_MISSING = {
     ("cancelTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/cancel"): 'TASK-04-COORDINATION',
     ("closeAgentSession", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/close"): 'TASK-02-IDENTITY',
     ("connectRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories"): 'TASK-02-IDENTITY',
-    ("createFolder", "POST", "/v1/workspaces/{workspace_id}/folders"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("createGroup", "POST", "/v1/workspaces/{workspace_id}/groups"): 'TASK-02-IDENTITY',
     ("createServicePrincipal", "POST", "/v1/workspaces/{workspace_id}/service-principals"): 'TASK-02-IDENTITY',
     ("decideSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage/{salvage_id}/decide"): 'TASK-05-RELIABILITY',

@@ -10,6 +10,15 @@ pub struct ArtifactOwnership {
     pub generation: i64,
 }
 
+pub struct CreateFolder {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub name: String,
+    pub project_id: Option<[u8; 16]>,
+    pub parent_folder_id: Option<[u8; 16]>,
+}
+
 pub struct CreateUpload {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -67,6 +76,11 @@ pub struct Download {
 }
 
 pub trait ArtifactStore: Clone + Send + Sync + 'static {
+    fn create_folder(
+        &self,
+        command: CreateFolder,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
     fn create_upload(
         &self,
         command: CreateUpload,

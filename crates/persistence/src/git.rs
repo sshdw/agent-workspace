@@ -1507,7 +1507,7 @@ async fn finish_external(
         &mut tx,
         outbox::OutboxWrite {
             workspace_id,
-            project_id,
+            project_id: Some(project_id),
             actor_id: access.principal_id,
             session_id: None,
             operation_id,
