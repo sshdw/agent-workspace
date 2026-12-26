@@ -28,6 +28,8 @@ const DDL: &str = include_str!("../migrations/0001_foundation.sql");
 const USAGE_DDL: &str = include_str!("../migrations/0007_usage.sql");
 const GIT_REVIEWS_DDL: &str = include_str!("../migrations/0008_git_reviews.sql");
 const FOLDERS_CREATED_AT_DDL: &str = include_str!("../migrations/0009_folders_created_at.sql");
+const PROJECT_LINKS_DDL: &str =
+    include_str!("../migrations/0010_project_description_repository_links.sql");
 const LEDGER: &str = "public._sqlx_migrations";
 const POSTGRES_VERSION: &str = "180007";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -36,7 +38,7 @@ const MIGRATION_TIMEOUT: Duration = Duration::from_secs(60);
 // Digest of the catalog projection below after applying the canonical migration to a
 // disposable PostgreSQL 18.7 database with these same deparser settings.
 const FOUNDATION_CATALOG_SHA256: &str =
-    "6f37e484b30e7305092c3e7cbe9f31c03f833591bc1954d9310a5ee80e5f8938";
+    "4e324286c364e5f198cde0c33bc441a6276e37bcbb4b76d7afc86e19e9c69ee1";
 const CATALOG_SETTINGS: [(&str, &str); 5] = [
     ("search_path", "pg_catalog,pg_temp"),
     ("quote_all_identifiers", "off"),
@@ -137,6 +139,7 @@ fn migrator() -> &'static Migrator {
             usage_migration(USAGE_DDL),
             git_reviews_migration(GIT_REVIEWS_DDL),
             folders_created_at_migration(FOLDERS_CREATED_AT_DDL),
+            project_links_migration(PROJECT_LINKS_DDL),
         ]);
         migrator.dangerous_set_table_name(LEDGER);
         migrator
@@ -177,6 +180,16 @@ fn folders_created_at_migration(ddl: &str) -> Migration {
     Migration::new(
         9,
         "folders created at".into(),
+        MigrationType::Simple,
+        AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
+        false,
+    )
+}
+
+fn project_links_migration(ddl: &str) -> Migration {
+    Migration::new(
+        10,
+        "project description repository links".into(),
         MigrationType::Simple,
         AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
         false,
@@ -412,11 +425,12 @@ SELECT current_setting('server_version_num') = $1
     AND current_setting('transaction_read_only') = 'off'
     AND has_schema_privilege('aw', 'USAGE')
     AND CASE WHEN EXISTS (SELECT FROM valid_ledger) THEN (
-        SELECT count(*) = 4
+        SELECT count(*) = 5
             AND count(*) FILTER (WHERE version = $2 AND success AND checksum = $3) = 1
             AND count(*) FILTER (WHERE version = $6 AND success AND checksum = $7) = 1
             AND count(*) FILTER (WHERE version = $8 AND success AND checksum = $9) = 1
             AND count(*) FILTER (WHERE version = $10 AND success AND checksum = $11) = 1
+            AND count(*) FILTER (WHERE version = $12 AND success AND checksum = $13) = 1
         FROM public._sqlx_migrations
     ) ELSE false END
     AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
@@ -467,6 +481,7 @@ async fn schema_is_current<'c>(
     let folders_created_at = embedded
         .next()
         .expect("embedded folders created_at migration");
+    let project_links = embedded.next().expect("embedded project links migration");
     sqlx::query_scalar(SCHEMA_QUERY)
         .bind(POSTGRES_VERSION)
         .bind(foundation.version)
@@ -479,6 +494,8 @@ async fn schema_is_current<'c>(
         .bind(git_reviews.checksum.as_ref())
         .bind(folders_created_at.version)
         .bind(folders_created_at.checksum.as_ref())
+        .bind(project_links.version)
+        .bind(project_links.checksum.as_ref())
         .fetch_one(connection)
         .await
 }
@@ -513,7 +530,7 @@ mod tests {
             .iter()
             .map(|migration| migration.version)
             .collect();
-        assert_eq!(versions, vec![1, 7, 8, 9]);
+        assert_eq!(versions, vec![1, 7, 8, 9, 10]);
         for (label, sql) in [
             (
                 "usage",
@@ -559,6 +576,23 @@ mod tests {
                 "{verb} must stay out of the additive folders created_at migration"
             );
         }
+        let project_links = PROJECT_LINKS_DDL.replace("\r\n", "\n");
+        assert_eq!(
+            project_links_migration(&project_links).checksum,
+            project_links_migration(&project_links.replace('\n', "\r\n")).checksum
+        );
+        let statements: Vec<&str> = project_links
+            .lines()
+            .filter(|line| !line.starts_with("--"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(
+            statements.join(" "),
+            "ALTER TABLE aw.projects ADD COLUMN description text; \
+             ALTER TABLE aw.project_repositories \
+             ADD COLUMN revision aw.positive_revision NOT NULL DEFAULT 1, \
+             ADD COLUMN archived_at timestamptz;"
+        );
     }
 }
 

@@ -48,7 +48,8 @@ class Archive(unittest.TestCase):
     def test_unexpected_files_and_sql_drift(self):
         for path in (".env", "web/assets/index-ABC.js.map", "web/unused.js", "../extra",
                      "migrations/0008_git_reviews.sql", "migrations/0009_folders_created_at.sql",
-                     "migrations/0010_unreviewed.sql"):
+                     "migrations/0010_project_description_repository_links.sql",
+                     "migrations/0011_unreviewed.sql"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 raw = c.pack(self.manifest, {**self.files, path: b"wrong"})
                 c.verify(raw, c.digest(raw), self.sha)
