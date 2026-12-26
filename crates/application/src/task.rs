@@ -560,6 +560,23 @@ pub struct EventPoll {
     pub cursor_key: [u8; 32],
 }
 
+/// Receipt and reading are independent facts about one delivery. Neither implies the
+/// other, nor that a required event was processed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InboxMark {
+    Delivered,
+    Read,
+}
+
+pub struct MarkInbox {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub inbox_item_id: [u8; 16],
+    pub expected_revision: i64,
+    pub mark: InboxMark,
+}
+
 pub trait TaskStore: Clone + Send + Sync + 'static {
     /// A collection can only be handed off through its accompanying read fence.
     type PageDisclosure: Send;
@@ -697,5 +714,10 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn poll_events(
         &self,
         command: EventPoll,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn mark_inbox(
+        &self,
+        command: MarkInbox,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

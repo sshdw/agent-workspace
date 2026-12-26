@@ -9,10 +9,10 @@ use aw_application::{
     operation::OperationKind,
     task::{
         AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
-        EventSnapshot, HoldTask, ListConflicts, ListReady, Negotiate, OverrideConflict, Proof,
-        ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
-        ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask, ReviewPolicy,
-        SaveCheckpoint, StartTask, TaskConflict, TaskFailure, TaskOutcome, TaskStore,
+        EventSnapshot, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate, OverrideConflict,
+        Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult,
+        ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask,
+        ReviewPolicy, SaveCheckpoint, StartTask, TaskConflict, TaskFailure, TaskOutcome, TaskStore,
         check_versions,
     },
 };
@@ -2376,6 +2376,10 @@ impl TaskStore for TaskAdapter {
 
     async fn poll_events(&self, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
         poll_events(&self.pool, command).await
+    }
+
+    async fn mark_inbox(&self, command: MarkInbox) -> Result<TaskOutcome, TaskFailure> {
+        pages::mark_inbox(&self.pool, command).await
     }
 }
 

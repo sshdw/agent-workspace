@@ -2972,6 +2972,305 @@ impl GrantCheck<'_> {
             "owner authority: {wrong:#?}, live tokens: {live:?}, disabled while waiting: {late:?}"
         );
     }
+
+    /// Marking a delivery received or read. There is no delivery writer yet, so the
+    /// items are inserted directly.
+    async fn inbox_marks(&self) {
+        const HIDE: &str = "UPDATE aw.tasks SET archived_at = now() WHERE task_id = $1::uuid";
+        const SHOW: &str = "UPDATE aw.tasks SET archived_at = NULL WHERE task_id = $1::uuid";
+        const ROLE: &str =
+            "UPDATE aw.memberships SET role = 'viewer' WHERE principal_id = $1::uuid";
+        let (owner, reader) = (&self.owner, &self.reader);
+        let task = |project: String| async move {
+            let request = self.signed(
+                owner,
+                "/tasks",
+                json!({ "project_id": project, "title": "Addressed", "description": "Inbox",
+                    "priority": 0, "acceptance_criteria": ["recorded"] }),
+            );
+            let request = request.header("Idempotency-Key", Uuid::new_v4().to_string());
+            json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let open = task(self.project(owner, "workspace").await).await;
+        let closed = task(self.project(owner, "restricted").await).await;
+        let agent = self.agent(reader, None).await;
+        let child = self.agent(reader, Some(&agent)).await;
+        let event: String = sqlx::query_scalar(
+            "SELECT event_id::text FROM aw.outbox_events
+             WHERE aggregate_id = $1::uuid AND event_type = 'task.changed'",
+        )
+        .bind(&open)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        let deliver = |recipient: &str, task: &str, event: Option<&str>| {
+            let id = Uuid::new_v4().to_string();
+            let insert = sqlx::query(
+                "INSERT INTO aw.inbox_items (workspace_id, inbox_item_id, recipient_principal_id,
+                     kind, target_type, target_id, event_id, requires_ack, dedup_key, created_at)
+                 VALUES ($1::uuid, $2::uuid, $3::uuid, 'event', 'task', $4::uuid, $5::uuid,
+                     $5 IS NOT NULL, $2, now())",
+            )
+            .bind(self.workspace.to_owned())
+            .bind(id.clone())
+            .bind(recipient.to_owned())
+            .bind(task.to_owned())
+            .bind(event.map(str::to_owned));
+            async move {
+                insert.execute(self.admin).await.unwrap();
+                id
+            }
+        };
+        let item = deliver(&reader.principal, &open, Some(&event)).await;
+        let second = deliver(&reader.principal, &open, None).await;
+        let hidden = deliver(&reader.principal, &closed, None).await;
+        let foreign = deliver(&owner.principal, &open, None).await;
+        let agents = deliver(&agent, &open, None).await;
+        let childs = deliver(&child, &open, None).await;
+        let unknown = Uuid::new_v4().to_string();
+
+        let token = |principal: &str, scopes: &[&str]| {
+            let request = self.signed(
+                reader,
+                "/credentials",
+                json!({ "principal_id": principal, "authority": { "scopes": scopes },
+                    "expires_at": self.expires }),
+            );
+            async move {
+                json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["token"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        let all = ["inbox.ack", "inbox.read", "tasks.read"];
+        let agent_token = token(&agent, &all).await;
+        let child_token = token(&child, &all).await;
+        let blind = token(&reader.principal, &["inbox.ack", "tasks.read"]).await;
+        let unlinked = token(&reader.principal, &["inbox.ack", "inbox.read"]).await;
+        let looking = token(&reader.principal, &["inbox.read", "tasks.read"]).await;
+
+        let path = |id: &str, mark: &str| format!("/inbox/{id}/{mark}");
+        let at = |revision: &str| json!({ "expected_revision": revision });
+        let keyed = |id: &str, mark: &str, revision: &str, key: Uuid| {
+            self.signed(reader, &path(id, mark), at(revision))
+                .header("Idempotency-Key", key.to_string())
+        };
+        let mark = |id: &str, mark: &str, revision: &str| keyed(id, mark, revision, Uuid::new_v4());
+        let with = |token: &str, id: &str, mark: &str| {
+            self.token(token, &path(id, mark), at("1"))
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+        };
+        let ok = |request: reqwest::RequestBuilder| async move {
+            json_ok(request.send().await.unwrap(), StatusCode::OK).await
+        };
+        let conflict = |request: reqwest::RequestBuilder, code: &'static str| async move {
+            json_error(request.send().await.unwrap(), StatusCode::CONFLICT, code).await
+        };
+        let listed = |id: String| async move {
+            let request = self
+                .hub
+                .get(&format!(
+                    "/v1/workspaces/{}/inbox?limit=200",
+                    self.workspace
+                ))
+                .header("Cookie", &reader.cookie);
+            let page = json_ok(request.send().await.unwrap(), StatusCode::OK).await;
+            let items = page["items"].as_array().unwrap().clone();
+            items
+                .into_iter()
+                .find(|item| item["inbox_item_id"] == json!(id))
+        };
+        let stored = || async {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT jsonb_build_object(
+                    'items', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.inbox_item_id)
+                              FROM aw.inbox_items i),
+                    'events', (SELECT count(*) FROM aw.outbox_events),
+                    'receipts', (SELECT count(*) FROM aw.operations))",
+            )
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+
+        // Whatever the inbox does not show this caller is one and the same not_found.
+        let before = stored().await;
+        assert!(listed(hidden.clone()).await.is_none());
+        let mut concealed = Vec::new();
+        for kind in ["delivered", "read"] {
+            concealed.extend([
+                ("unknown", mark(&unknown, kind, "1")),
+                ("another recipient", mark(&foreign, kind, "1")),
+                ("own agent", mark(&agents, kind, "1")),
+                ("hidden target", mark(&hidden, kind, "1")),
+                ("hidden target, stale revision", mark(&hidden, kind, "7")),
+                ("agent for its owner", with(&agent_token, &item, kind)),
+                ("child agent", with(&child_token, &childs, kind)),
+                ("no inbox.read", with(&blind, &item, kind)),
+                ("no tasks.read", with(&unlinked, &item, kind)),
+            ]);
+        }
+        self.conceal(concealed).await;
+        self.refuse(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            vec![
+                ("no inbox.ack", with(&looking, &item, "delivered")),
+                ("no inbox.ack, read", with(&looking, &item, "read")),
+                (
+                    "no inbox.ack, unknown item",
+                    with(&looking, &unknown, "read"),
+                ),
+            ],
+        )
+        .await;
+        let mut malformed = Vec::new();
+        for body in [
+            json!({}),
+            json!(["1"]),
+            json!({ "expected_revision": 1 }),
+            json!({ "expected_revision": "0" }),
+            json!({ "expected_revision": "01" }),
+            json!({ "expected_revision": "1", "read_at": "2026-01-01T00:00:00Z" }),
+        ] {
+            let request = self
+                .signed(reader, &path(&item, "read"), body)
+                .header("Idempotency-Key", Uuid::new_v4().to_string());
+            malformed.push(("body", request));
+        }
+        self.refuse(StatusCode::BAD_REQUEST, "invalid_request", malformed)
+            .await;
+        assert_eq!(stored().await, before, "a refused mark changed something");
+
+        // Receipt is recorded once, and says nothing about reading or processing.
+        let fresh = listed(item.clone()).await.unwrap();
+        assert_eq!(fresh["event_id"], json!(event));
+        let key = Uuid::new_v4();
+        let first = keyed(&item, "delivered", "1", key).send().await.unwrap();
+        assert!(first.headers().get("idempotent-replay").is_none());
+        let received = json_ok(first, StatusCode::OK).await;
+        assert_eq!(listed(item.clone()).await.unwrap(), received);
+        let mut expected = fresh.clone();
+        expected["revision"] = json!("2");
+        expected["delivery_status"] = json!("delivered");
+        expected["delivered_at"] = received["delivered_at"].clone();
+        assert_eq!(received, expected);
+        assert!(received["delivered_at"].is_string());
+        let after = stored().await;
+        let again = keyed(&item, "delivered", "1", key).send().await.unwrap();
+        assert_eq!(again.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(again, StatusCode::OK).await, received);
+        conflict(keyed(&item, "read", "1", key), "idempotency_conflict").await;
+        conflict(keyed(&item, "delivered", "2", key), "idempotency_conflict").await;
+        conflict(mark(&item, "delivered", "1"), "revision_conflict").await;
+        conflict(mark(&item, "read", "3"), "revision_conflict").await;
+        assert_eq!(stored().await, after);
+
+        // Neither mark undoes or repeats the other; a repeat keeps the first time.
+        let read = ok(mark(&item, "read", "2")).await;
+        assert_eq!(read["revision"], "3");
+        assert_eq!(read["read_status"], "read");
+        assert_eq!(read["delivered_at"], received["delivered_at"]);
+        assert_eq!(read["processing_status"], "pending");
+        assert_eq!(ok(mark(&item, "delivered", "3")).await, read);
+        assert_eq!(ok(mark(&item, "read", "3")).await, read);
+        assert_eq!(listed(item.clone()).await.unwrap(), read);
+        let opened = ok(mark(&second, "read", "1")).await;
+        assert_eq!(opened["delivery_status"], "pending");
+        assert!(opened.get("delivered_at").is_none());
+        let both = ok(mark(&second, "delivered", "2")).await;
+        assert_eq!(both["read_at"], opened["read_at"]);
+        assert_eq!(both["read_status"], "read");
+        assert_eq!(both["revision"], "3");
+        let facts: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT e.aggregate_version::bigint, e.aggregate_type, e.payload::text, o.operation_kind
+             FROM aw.outbox_events e JOIN aw.operations o
+               USING (workspace_id, actor_principal_id, operation_id)
+             WHERE e.event_type = 'inbox.changed' AND e.aggregate_id = $1::uuid
+               AND e.actor_principal_id = $2::uuid AND e.project_id IS NULL
+             ORDER BY e.event_position",
+        )
+        .bind(&item)
+        .bind(&reader.principal)
+        .fetch_all(self.admin)
+        .await
+        .unwrap();
+        let fact = |version: i64, kind: &str| {
+            let change = r#"{"change": "updated"}"#.to_owned();
+            (version, "inbox_item".to_owned(), change, kind.to_owned())
+        };
+        assert_eq!(
+            facts,
+            [fact(2, "markInboxDelivered"), fact(3, "markInboxRead")]
+        );
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.audit_records WHERE target_type = 'inbox_item'
+             AND target_id = $1::uuid AND action = 'inbox.ack' AND result = 'succeeded'",
+        )
+        .bind(&item)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(audited, 4);
+
+        // An agent marks its own delivery, and so does a viewer.
+        let own = ok(with(&agent_token, &agents, "read")).await;
+        assert_eq!(own["read_status"], "read");
+        self.sql(ROLE, &reader.principal).await;
+        let viewed = deliver(&reader.principal, &open, None).await;
+        ok(mark(&viewed, "delivered", "1")).await;
+        self.sql(
+            "UPDATE aw.memberships SET role = 'member' WHERE principal_id = $1::uuid",
+            &reader.principal,
+        )
+        .await;
+
+        // Visibility and revision are those under the workspace clock, also on a retry.
+        let raced = deliver(&reader.principal, &open, None).await;
+        let late = self
+            .race(mark(&raced, "read", "1"), Some((HIDE, &open)))
+            .await;
+        json_error(late, StatusCode::NOT_FOUND, "not_found").await;
+        self.conceal(vec![
+            ("retry", keyed(&item, "delivered", "1", key)),
+            (
+                "other request under the key",
+                keyed(&item, "read", "1", key),
+            ),
+        ])
+        .await;
+        self.sql(SHOW, &open).await;
+        assert_eq!(listed(raced.clone()).await.unwrap()["revision"], "1");
+        let (left, right) = tokio::join!(
+            mark(&raced, "read", "1").send(),
+            mark(&raced, "delivered", "1").send()
+        );
+        let mut statuses = [left.unwrap().status(), right.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        assert_eq!(listed(raced.clone()).await.unwrap()["revision"], "2");
+
+        // A retry does not bring back a source event the inbox no longer names.
+        self.sql(
+            "DELETE FROM aw.outbox_events WHERE event_id = $1::uuid",
+            &event,
+        )
+        .await;
+        assert!(
+            listed(item.clone())
+                .await
+                .unwrap()
+                .get("event_id")
+                .is_none()
+        );
+        let mut trimmed = received.clone();
+        trimmed.as_object_mut().unwrap().remove("event_id");
+        assert_eq!(ok(keyed(&item, "delivered", "1", key)).await, trimmed);
+    }
 }
 
 #[tokio::test]
@@ -5637,6 +5936,7 @@ async fn identity_auth_acl_and_revocation() {
     check.group_lifecycle().await;
     check.lineage().await;
     check.rechecks().await;
+    check.inbox_marks().await;
     check.owners().await;
 
     let _ = member_id;
