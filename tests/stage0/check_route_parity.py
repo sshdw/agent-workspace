@@ -172,7 +172,6 @@ KNOWN_MISSING = {
     ("exportAudit", "GET", "/v1/workspaces/{workspace_id}/audit/export"): 'P1.5',
     ("failTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/fail"): 'TASK-04-COORDINATION',
     ("getAgentControl", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}"): 'TASK-05-RELIABILITY',
-    ("getWorkspaceCreationOperation", "GET", "/v1/workspace-creation-operations/{operation_id}"): 'P1.9',
     ("handoffTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/handoff"): 'TASK-05-RELIABILITY',
     ("heartbeatAgentSession", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/heartbeat"): 'TASK-02-IDENTITY',
     ("invokeRemoteMcp", "POST", "/mcp"): 'TASK-03-GATEWAY',

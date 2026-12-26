@@ -282,6 +282,7 @@ async fn coordination_graph_readiness_and_advisory_locks() {
         .header("Origin", ORIGIN)
         .header("Cookie", &cookie)
         .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
         .json(&json!({ "name": "Other" }))
         .send()
         .await
