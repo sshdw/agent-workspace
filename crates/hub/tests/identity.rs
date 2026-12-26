@@ -836,6 +836,388 @@ impl GrantCheck<'_> {
         assert_eq!(self.state().await, before);
         works().await;
     }
+
+    async fn agent(&self, who: &Person, parent: Option<&str>) -> String {
+        let request = self.register(who, parent);
+        json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn register(&self, who: &Person, parent: Option<&str>) -> reqwest::RequestBuilder {
+        let path = parent.map_or("/agents".to_owned(), |id| format!("/agents/{id}/children"));
+        self.signed(
+            who,
+            &path,
+            json!({ "display_name": "Lineage", "authority": { "scopes": [] } }),
+        )
+    }
+
+    async fn holds(&self, sql: &'static str, id: &str) -> bool {
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+    }
+
+    /// Child registration, and what a child may do once its lineage changes.
+    /// Mismatches are collected, so one run shows every open path.
+    async fn lineage(&self) {
+        const STOP: &str = "UPDATE aw.agents SET lifecycle = 'stopped' WHERE agent_id = $1::uuid";
+        const START: &str = "UPDATE aw.agents SET lifecycle = 'active' WHERE agent_id = $1::uuid";
+        const EXPIRE: &str = "UPDATE aw.agents
+            SET lifetime_ends_at = created_at + interval '1 microsecond' WHERE agent_id = $1::uuid";
+        const ENDLESS: &str =
+            "UPDATE aw.agents SET lifetime_ends_at = NULL WHERE agent_id = $1::uuid";
+        const DAY: &str = "UPDATE aw.agents
+            SET lifetime_ends_at = created_at + interval '24 hours' WHERE agent_id = $1::uuid";
+        const DISABLE: &str = "UPDATE aw.principals SET disabled_at = clock_timestamp()
+            WHERE principal_id = $1::uuid";
+        const ENABLE: &str =
+            "UPDATE aw.principals SET disabled_at = NULL WHERE principal_id = $1::uuid";
+
+        let (owner, reader) = (&self.owner, &self.reader);
+        let mut wrong = Vec::new();
+        let mut check = async |label: String,
+                               request: reqwest::RequestBuilder,
+                               status: StatusCode,
+                               code: &str| {
+            let response = request.send().await.unwrap();
+            let actual = response.status();
+            let body = response.json::<Value>().await.unwrap();
+            if actual != status || (!code.is_empty() && body["error"]["code"] != code) {
+                wrong.push(format!("{label}: {actual} {body}"));
+            }
+            body
+        };
+        let (missing, unauthorized) = (StatusCode::NOT_FOUND, StatusCode::UNAUTHORIZED);
+
+        // Only the owner of a live parent may register a child under it.
+        let root = self.agent(owner, None).await;
+        let unknown = Uuid::new_v4().to_string();
+        for (label, who, parent) in [
+            ("foreign parent", reader, &root),
+            (
+                "workspace owner, foreign parent",
+                owner,
+                &self.agent(reader, None).await,
+            ),
+            ("unknown parent", owner, &unknown),
+        ] {
+            let request = self.register(who, Some(parent));
+            check(label.to_owned(), request, missing, "not_found").await;
+        }
+        for (label, lose, restore) in [
+            ("stopped parent", STOP, START),
+            ("expired parent", EXPIRE, ENDLESS),
+            ("disabled parent", DISABLE, ENABLE),
+        ] {
+            self.sql(lose, &root).await;
+            let request = self.register(owner, Some(&root));
+            check(label.to_owned(), request, missing, "not_found").await;
+            self.sql(restore, &root).await;
+        }
+        let raced = self.race(self.register(owner, Some(&root)), Some((STOP, &root)));
+        let raced = raced.await.status();
+        self.sql(START, &root).await;
+
+        // A child lasts 24 hours, and never longer than its parent.
+        let child = self.agent(owner, Some(&root)).await;
+        let day = self
+            .holds(
+                "SELECT COALESCE(lifetime_ends_at = created_at + interval '24 hours', FALSE)
+                 FROM aw.agents WHERE agent_id = $1::uuid",
+                &child,
+            )
+            .await;
+        let brief = self.agent(owner, None).await;
+        self.sql(
+            "UPDATE aw.agents SET lifetime_ends_at = created_at + interval '1 hour'
+             WHERE agent_id = $1::uuid",
+            &brief,
+        )
+        .await;
+        let within = self
+            .holds(
+                "SELECT COALESCE(c.lifetime_ends_at = p.lifetime_ends_at, FALSE)
+                 FROM aw.agents c JOIN aw.agents p ON p.agent_id = c.parent_agent_id
+                 WHERE c.agent_id = $1::uuid",
+                &self.agent(owner, Some(&brief)).await,
+            )
+            .await;
+
+        // A credential ends with the child, whatever was asked for.
+        const BOUNDED: &str = "SELECT t.expires_at <= a.created_at + interval '24 hours'
+            FROM aw.api_tokens t JOIN aw.agents a ON a.agent_id = t.principal_id
+            WHERE t.api_token_id = $1::uuid";
+        let credential = |issued: &Value| {
+            issued["credential"]["credential_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let issued = self.bearer(owner, &child, "tasks.create").await;
+        let mut bounded = self.holds(BOUNDED, &credential(&issued)).await;
+        // A credential issued before this bound existed is cut when rotated.
+        let old = self.bearer(owner, &child, "tasks.create").await;
+        self.sql(
+            "UPDATE aw.api_tokens SET expires_at = created_at + interval '7 days'
+             WHERE api_token_id = $1::uuid",
+            &credential(&old),
+        )
+        .await;
+        let rotate = |id: String| {
+            self.signed(
+                owner,
+                &format!("/credentials/{id}/rotate"),
+                json!({ "expected_revision": "1", "reason": "lineage" }),
+            )
+        };
+        let rotated = rotate(credential(&old)).send().await.unwrap();
+        let rotated = json_ok(rotated, StatusCode::OK).await;
+        bounded &= self.holds(BOUNDED, &credential(&rotated)).await;
+
+        let project = self.project(owner, "restricted").await;
+        for agent in [&brief, &child] {
+            self.granted(self.grant(owner, &project, agent, &["projects.read", "tasks.create"]))
+                .await;
+        }
+        let write = |issued: &Value| {
+            self.token(
+                issued["token"].as_str().unwrap(),
+                "/tasks",
+                json!({ "project_id": project, "title": "Child work", "description": "Lineage",
+                    "priority": 0, "acceptance_criteria": ["recorded"] }),
+            )
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+        };
+        let session = self.bearer(owner, &child, "agents.session").await;
+        let open = || {
+            self.token(
+                session["token"].as_str().unwrap(),
+                &format!("/agents/{child}/sessions"),
+                json!({ "negotiation": { "client_kind": "cli", "client_version": "lineage",
+                    "versions": ["1.0"], "capabilities": [] } }),
+            )
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+        };
+        let issue = || {
+            self.signed(
+                owner,
+                "/credentials",
+                json!({ "principal_id": child, "authority": { "scopes": ["tasks.create"] },
+                    "expires_at": self.expires }),
+            )
+        };
+        let created = StatusCode::CREATED;
+        check("live child write".to_owned(), write(&issued), created, "").await;
+        check("live child session".to_owned(), open(), created, "").await;
+
+        // The end of the child, or of what it derives from, ends its authority at once.
+        for (label, agent, lose, restore) in [
+            ("stopped child", &child, STOP, START),
+            ("expired child", &child, EXPIRE, DAY),
+            (
+                "child registered before lifetimes were stored",
+                &child,
+                "UPDATE aw.agents SET created_at = created_at - interval '25 hours',
+                    lifetime_ends_at = NULL WHERE agent_id = $1::uuid",
+                "UPDATE aw.agents SET created_at = created_at + interval '25 hours',
+                    lifetime_ends_at = created_at + interval '49 hours' WHERE agent_id = $1::uuid",
+            ),
+            ("disabled parent", &root, DISABLE, ENABLE),
+            ("expired parent", &root, EXPIRE, ENDLESS),
+        ] {
+            self.sql(lose, agent).await;
+            let id = credential(&issued);
+            for (path, request, status, code) in [
+                ("write", write(&issued), unauthorized, "invalid_credential"),
+                ("session", open(), unauthorized, "invalid_credential"),
+                ("issue", issue(), missing, "not_found"),
+                ("rotate", rotate(id.clone()), missing, "not_found"),
+            ] {
+                check(format!("{label}, {path}"), request, status, code).await;
+            }
+            // Keep the credential usable for the next case when a rotation got through.
+            self.sql(
+                "UPDATE aw.api_tokens SET revoked_at = NULL WHERE api_token_id = $1::uuid",
+                &id,
+            )
+            .await;
+            self.sql(restore, agent).await;
+        }
+        // A credential cut to the lifetime ends with it, and then rotates like any expired one.
+        self.sql(EXPIRE, &child).await;
+        self.sql(
+            "UPDATE aw.api_tokens SET expires_at = created_at + interval '1 microsecond'
+             WHERE api_token_id = $1::uuid",
+            &credential(&rotated),
+        )
+        .await;
+        check(
+            "rotation after the lifetime".to_owned(),
+            rotate(credential(&rotated)),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+        self.sql(DAY, &child).await;
+        // A child registered under the agent of another member has no authority.
+        sqlx::query(
+            "UPDATE aw.principals SET owner_principal_id = $2::uuid WHERE principal_id = $1::uuid",
+        )
+        .bind(&root)
+        .bind(&reader.principal)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        let label = "child of a foreign parent";
+        check(
+            label.to_owned(),
+            write(&issued),
+            unauthorized,
+            "invalid_credential",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE aw.principals SET owner_principal_id = $2::uuid WHERE principal_id = $1::uuid",
+        )
+        .bind(&root)
+        .bind(&owner.principal)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        // A parent that merely finished does not cascade to an independent child.
+        self.sql(STOP, &root).await;
+        check(
+            "child of a stopped parent".to_owned(),
+            write(&issued),
+            created,
+            "",
+        )
+        .await;
+        let own = self.bearer(owner, &brief, "tasks.create").await;
+        self.sql(STOP, &brief).await;
+        let label = "stopped root agent";
+        check(
+            label.to_owned(),
+            write(&own),
+            unauthorized,
+            "invalid_credential",
+        )
+        .await;
+        self.sql(START, &root).await;
+        // The state that counts is the one under the workspace clock.
+        let late = self
+            .race(write(&issued), Some((STOP, &child)))
+            .await
+            .status();
+        self.sql(START, &child).await;
+
+        // A child that may no longer act frees its slot, although its row stays `active`.
+        const LEGACY_EXPIRE: &str = "UPDATE aw.agents
+            SET created_at = created_at - interval '25 hours', lifetime_ends_at = NULL
+            WHERE agent_id = $1::uuid";
+        let refused = (StatusCode::BAD_REQUEST, "invalid_request");
+        let crowded = self.agent(owner, None).await;
+        let mut children = Vec::new();
+        for _ in 0..10 {
+            children.push(self.agent(owner, Some(&crowded)).await);
+        }
+        for (label, end, ended) in [
+            ("expired", EXPIRE, &children[0]),
+            (
+                "expired without a stored lifetime",
+                LEGACY_EXPIRE,
+                &children[1],
+            ),
+            ("disabled", DISABLE, &children[2]),
+        ] {
+            let next = || self.register(owner, Some(&crowded));
+            let full = format!("eleventh child before one is {label}");
+            check(full, next(), refused.0, refused.1).await;
+            self.sql(end, ended).await;
+            let freed = format!("child in the slot of one {label}");
+            check(freed, next(), created, "").await;
+        }
+
+        // The descendant caps count the whole tree, not the subtree of the parent.
+        let sibling = self.agent(owner, Some(&root)).await;
+        let fill = async |count: i32, lifecycle: &str| {
+            sqlx::query(
+                "WITH made AS (
+                    INSERT INTO aw.principals (workspace_id, principal_id, kind, owner_principal_id, created_at)
+                    SELECT workspace_id, gen_random_uuid(), 'agent', owner_principal_id, now()
+                    FROM aw.principals, generate_series(1, $2) WHERE principal_id = $1::uuid
+                    RETURNING workspace_id, principal_id
+                 ) SELECT count(*) FROM made",
+            )
+            .bind(&sibling)
+            .bind(count)
+            .execute(self.admin)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO aw.agents (workspace_id, agent_id, parent_agent_id, display_name,
+                    lifecycle, lifetime_ends_at, revision, created_at)
+                 SELECT workspace_id, principal_id, $1::uuid, 'Filler', $2,
+                    created_at + interval '24 hours', 1, created_at
+                 FROM aw.principals p WHERE kind = 'agent'
+                   AND NOT EXISTS (SELECT 1 FROM aw.agents a WHERE a.agent_id = p.principal_id)",
+            )
+            .bind(&sibling)
+            .bind(lifecycle)
+            .execute(self.admin)
+            .await
+            .unwrap();
+        };
+        let under = || self.register(owner, Some(&child));
+        // The root already has two children.
+        fill(47, "active").await;
+        check("fiftieth active".to_owned(), under(), created, "").await;
+        const EXPIRE_ONE: &str = "UPDATE aw.agents
+            SET lifetime_ends_at = created_at + interval '1 microsecond'
+            WHERE agent_id = (SELECT agent_id FROM aw.agents WHERE parent_agent_id = $1::uuid
+                AND lifetime_ends_at > clock_timestamp() LIMIT 1)";
+        const LEGACY_EXPIRE_ONE: &str = "UPDATE aw.agents
+            SET created_at = created_at - interval '25 hours', lifetime_ends_at = NULL
+            WHERE agent_id = (SELECT agent_id FROM aw.agents WHERE parent_agent_id = $1::uuid
+                AND lifetime_ends_at > clock_timestamp() LIMIT 1)";
+        for (label, end) in [
+            ("expired", EXPIRE_ONE),
+            ("expired without a stored lifetime", LEGACY_EXPIRE_ONE),
+            // Its fillers keep their own lifetime, but cannot outlive it.
+            ("under an expired agent", EXPIRE),
+        ] {
+            let full = format!("fifty-first active before one is {label}");
+            check(full, under(), refused.0, refused.1).await;
+            self.sql(end, &sibling).await;
+            let freed = format!("descendant in the slot of one {label}");
+            check(freed, under(), created, "").await;
+        }
+        sqlx::query("UPDATE aw.agents SET lifecycle = 'stopped' WHERE display_name = 'Filler'")
+            .execute(self.admin)
+            .await
+            .unwrap();
+        fill(46, "stopped").await;
+        check("hundredth registered".to_owned(), under(), created, "").await;
+        check(
+            "hundred and first registered".to_owned(),
+            under(),
+            refused.0,
+            refused.1,
+        )
+        .await;
+
+        assert!(wrong.is_empty(), "lineage: {wrong:#?}");
+        assert_eq!(raced, missing, "parent stopped while registration waited");
+        assert!(day, "a child has no 24-hour lifetime");
+        assert!(within, "a child outlives its parent");
+        assert!(bounded, "a child credential outlives the child");
+        assert_eq!(late, unauthorized, "child stopped while its write waited");
+    }
 }
 
 #[tokio::test]
@@ -2802,7 +3184,7 @@ async fn identity_auth_acl_and_revocation() {
         csrf,
         principal,
     };
-    GrantCheck {
+    let check = GrantCheck {
         hub: &hub,
         admin: &admin,
         runtime_role: &runtime_role,
@@ -2812,9 +3194,9 @@ async fn identity_auth_acl_and_revocation() {
         peer: person(admit("peer", "admin").await),
         reader: person(admit("reader", "member").await),
         expires: &expires,
-    }
-    .run()
-    .await;
+    };
+    check.run().await;
+    check.lineage().await;
 
     let _ = member_id;
     let _ = proof_from_cookie(&cookie);
