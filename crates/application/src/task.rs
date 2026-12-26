@@ -578,6 +578,47 @@ pub struct MarkInbox {
     pub mark: InboxMark,
 }
 
+/// `Selected` names the events by the listed targets and types.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventScope {
+    Selected,
+    AllAuthorized,
+}
+
+impl EventScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Selected => "selected",
+            Self::AllAuthorized => "all_authorized",
+        }
+    }
+}
+
+pub struct SubscriptionTarget {
+    pub kind: String,
+    pub id: [u8; 16],
+    pub project_id: Option<[u8; 16]>,
+    pub revision: Option<i64>,
+}
+
+pub struct Subscribe {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub targets: Vec<SubscriptionTarget>,
+    pub event_types: Vec<String>,
+    pub event_scope: EventScope,
+}
+
+pub struct Unsubscribe {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub subscription_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 pub trait TaskStore: Clone + Send + Sync + 'static {
     /// A collection can only be handed off through its accompanying read fence.
     type PageDisclosure: Send;
@@ -715,6 +756,16 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn poll_events(
         &self,
         command: EventPoll,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn subscribe(
+        &self,
+        command: Subscribe,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn unsubscribe(
+        &self,
+        command: Unsubscribe,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn mark_inbox(

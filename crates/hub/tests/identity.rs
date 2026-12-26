@@ -3615,6 +3615,482 @@ impl GrantCheck<'_> {
         trimmed.as_object_mut().unwrap().remove("event_id");
         assert_eq!(ok(keyed(&item, "1", event, key)).await, trimmed);
     }
+
+    /// Creating and ending own subscriptions, both judged by `listSubscriptions`.
+    async fn subscriptions(&self) {
+        const HIDE: &str = "UPDATE aw.tasks SET archived_at = now() WHERE task_id = $1::uuid";
+        const SHOW: &str = "UPDATE aw.tasks SET archived_at = NULL WHERE task_id = $1::uuid";
+        const SCOPED: &str = "UPDATE aw.tasks SET task_scope = '{\"restricted\":true}'
+            WHERE task_id = $1::uuid";
+        const VIEWER: &str =
+            "UPDATE aw.memberships SET role = 'viewer' WHERE principal_id = $1::uuid";
+        const MEMBER: &str =
+            "UPDATE aw.memberships SET role = 'member' WHERE principal_id = $1::uuid";
+        const REMOVE: &str = "UPDATE aw.memberships SET removed_at = clock_timestamp()
+            WHERE principal_id = $1::uuid";
+        const REJOIN: &str =
+            "UPDATE aw.memberships SET removed_at = NULL WHERE principal_id = $1::uuid";
+        let (owner, reader) = (&self.owner, &self.reader);
+        let new = Uuid::new_v4;
+        let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+        let task = |project: String| async move {
+            let request = self.signed(
+                owner,
+                "/tasks",
+                json!({ "project_id": project, "title": "Followed", "description": "Events",
+                    "priority": 0, "acceptance_criteria": ["followed"] }),
+            );
+            let request = request.header("Idempotency-Key", Uuid::new_v4().to_string());
+            json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let project = self.project(owner, "workspace").await;
+        let closed_project = self.project(owner, "restricted").await;
+        let open = task(project.clone()).await;
+        let other = task(project.clone()).await;
+        let archived = task(project.clone()).await;
+        let scoped = task(project.clone()).await;
+        let closed = task(closed_project.clone()).await;
+        self.sql(HIDE, &archived).await;
+        self.sql(SCOPED, &scoped).await;
+        let agent = self.agent(reader, None).await;
+        let child = self.agent(reader, Some(&agent)).await;
+        let group = json!({ "name": "Followers", "member_principal_ids": [reader.principal] });
+        let group = self.group(owner, new(), &group).send().await.unwrap();
+        let group = json_ok(group, StatusCode::CREATED).await["group_id"].clone();
+        let group = group.as_str().unwrap();
+
+        let token = |principal: &str, scopes: &[&str]| {
+            let request = self.signed(
+                reader,
+                "/credentials",
+                json!({ "principal_id": principal, "authority": { "scopes": scopes },
+                    "expires_at": self.expires }),
+            );
+            async move {
+                json_ok(request.send().await.unwrap(), StatusCode::CREATED).await["token"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        let all = ["subscriptions.manage", "events.read", "tasks.read"];
+        let agent_token = token(&agent, &all).await;
+        let child_token = token(&child, &all).await;
+        let blind = token(&reader.principal, &["subscriptions.manage", "tasks.read"]).await;
+        let looking = token(&reader.principal, &["events.read", "tasks.read"]).await;
+
+        let target = |kind: &str, id: &str| json!({ "kind": kind, "id": id });
+        let to = |targets: Value| json!({ "targets": targets, "event_types": ["task.changed"] });
+        let keyed = |body: &Value, key: Uuid| {
+            self.signed(reader, "/subscriptions", body.clone())
+                .header("Idempotency-Key", key.to_string())
+        };
+        let ask = |body: Value| keyed(&body, new());
+        let with = |token: &str, body: Value| {
+            self.token(token, "/subscriptions", body)
+                .header("Idempotency-Key", new().to_string())
+        };
+        let created = |request: reqwest::RequestBuilder| async move {
+            json_ok(request.send().await.unwrap(), StatusCode::CREATED).await
+        };
+        let id_of = |made: &Value| made["subscription_id"].as_str().unwrap().to_owned();
+        let list = |request: reqwest::RequestBuilder| async move {
+            let page = json_ok(request.send().await.unwrap(), StatusCode::OK).await;
+            page["items"].as_array().unwrap().clone()
+        };
+        let url = format!("/v1/workspaces/{}/subscriptions?limit=200", self.workspace);
+        let listed = |id: String| {
+            let request = self.hub.get(&url).header("Cookie", &reader.cookie);
+            async move {
+                let items = list(request).await;
+                items
+                    .into_iter()
+                    .find(|item| item["subscription_id"] == json!(id))
+            }
+        };
+        let stored = || async {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT jsonb_build_object(
+                    'subscriptions', (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.subscription_id)
+                                      FROM aw.subscriptions s),
+                    'targets', (SELECT count(*) FROM aw.subscription_targets),
+                    'types', (SELECT count(*) FROM aw.subscription_event_types),
+                    'objects', (SELECT count(*) FROM aw.workspace_objects),
+                    'audit', (SELECT count(*) FROM aw.audit_records),
+                    'events', (SELECT count(*) FROM aw.outbox_events),
+                    'receipts', (SELECT count(*) FROM aw.operations))",
+            )
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+
+        // Whatever the list would leave out is refused, and always in the same way.
+        let before = stored().await;
+        let unknown = new().to_string();
+        let mut refused = Vec::new();
+        for (label, targets) in [
+            ("unknown task", json!([target("task", &unknown)])),
+            ("unknown project", json!([target("project", &unknown)])),
+            ("another workspace", json!([target("workspace", &unknown)])),
+            ("hidden task", json!([target("task", &closed)])),
+            (
+                "hidden project",
+                json!([target("project", &closed_project)]),
+            ),
+            ("archived task", json!([target("task", &archived)])),
+            ("task with a scope", json!([target("task", &scoped)])),
+            ("wrong kind", json!([target("project", &open)])),
+            ("kind the list omits", json!([target("group", group)])),
+            ("no such kind", json!([target("task\0", &open)])),
+            (
+                "one hidden among readable",
+                json!([target("task", &open), target("task", &closed)]),
+            ),
+            (
+                "project of another task",
+                json!([{ "kind": "task", "id": open, "project_id": closed_project }]),
+            ),
+            (
+                "unknown project of a task",
+                json!([{ "kind": "task", "id": open, "project_id": unknown }]),
+            ),
+            (
+                "project of a workspace",
+                json!([{ "kind": "workspace", "id": self.workspace, "project_id": project }]),
+            ),
+            (
+                "revision not reached",
+                json!([{ "kind": "task", "id": open, "revision": "99" }]),
+            ),
+            (
+                "hidden, revision not reached",
+                json!([{ "kind": "task", "id": closed, "revision": "99" }]),
+            ),
+        ] {
+            refused.push((label, ask(to(targets))));
+        }
+        // The ceiling of a bearer hides what its human can read.
+        refused.push((
+            "no projects.read",
+            with(&agent_token, to(json!([target("project", &project)]))),
+        ));
+        refused.push((
+            "no workspace.read",
+            with(
+                &agent_token,
+                to(json!([target("workspace", self.workspace)])),
+            ),
+        ));
+        self.refuse(unprocessable, "invalid_reference", refused)
+            .await;
+        let mut denied = Vec::new();
+        for (label, token) in [
+            ("no subscriptions.manage", &looking),
+            ("no events.read", &blind),
+            ("child agent", &child_token),
+        ] {
+            denied.push((label, with(token, to(json!([target("task", &open)])))));
+            denied.push((label, with(token, to(json!([target("task", &unknown)])))));
+            denied.push((label, with(token, to(json!([])))));
+        }
+        self.refuse(StatusCode::FORBIDDEN, "permission_denied", denied)
+            .await;
+        let types = |count: usize| (0..count).map(|n| format!("type.{n}")).collect::<Vec<_>>();
+        let many: Vec<Value> = (0..101)
+            .map(|_| target("task", &new().to_string()))
+            .collect();
+        let mut malformed = Vec::new();
+        for body in [
+            json!({}),
+            json!([[], []]),
+            json!({ "targets": [] }),
+            json!({ "event_types": ["task.changed"] }),
+            json!({ "targets": [], "event_types": [] }),
+            json!({ "targets": [], "event_types": [], "event_scope": "selected" }),
+            json!({ "targets": [], "event_types": ["task.changed"], "event_scope": null }),
+            json!({ "targets": [], "event_types": ["task.changed"], "event_scope": "all" }),
+            json!({ "targets": [], "event_types": ["task.changed", "task.changed"] }),
+            json!({ "targets": [], "event_types": ["Task"] }),
+            json!({ "targets": [], "event_types": [""] }),
+            json!({ "targets": [], "event_types": ["t".repeat(101)] }),
+            json!({ "targets": [], "event_types": types(101) }),
+            json!({ "targets": [], "event_types": ["task.changed"], "path": "src" }),
+            to(json!(many)),
+            to(json!([target("task", &open), target("task", &open)])),
+            to(json!([["task", open]])),
+            to(json!([{ "kind": "task" }])),
+            to(json!([target("task", &open.to_uppercase())])),
+            to(json!([{ "kind": "task", "id": open, "path_filter": {} }])),
+            to(json!([{ "kind": "task", "id": open, "project_id": null }])),
+            to(json!([{ "kind": "task", "id": open, "revision": "0" }])),
+            to(json!([{ "kind": "task", "id": open, "revision": 1 }])),
+        ] {
+            malformed.push(("body", ask(body)));
+        }
+        self.refuse(StatusCode::BAD_REQUEST, "invalid_request", malformed)
+            .await;
+        json_error(
+            self.signed(reader, "/subscriptions", to(json!([target("task", &open)])))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_required",
+        )
+        .await;
+        assert_eq!(stored().await, before, "a refusal changed something");
+
+        // The answer is what the list shows, for each kind it can show.
+        let epoch = self.epoch().await;
+        let mut body = to(json!([
+            { "kind": "workspace", "id": self.workspace },
+            { "kind": "task", "id": open, "project_id": project, "revision": "1" },
+            { "kind": "project", "id": project },
+        ]));
+        body["event_types"] = json!(["task.ready", "message.created"]);
+        let key = new();
+        let first = keyed(&body, key).send().await.unwrap();
+        assert!(first.headers().get("idempotent-replay").is_none());
+        let made = json_ok(first, StatusCode::CREATED).await;
+        let id = id_of(&made);
+        assert_eq!(
+            made,
+            json!({ "subscription_id": id, "revision": "1", "event_scope": "selected",
+                "event_types": ["message.created", "task.ready"],
+                "targets": [
+                    { "kind": "project", "id": project },
+                    { "kind": "task", "id": open, "project_id": project, "revision": "1" },
+                    { "kind": "workspace", "id": self.workspace },
+                ] })
+        );
+        assert_eq!(listed(id.clone()).await.unwrap(), made);
+        let after = stored().await;
+        let again = keyed(&body, key).send().await.unwrap();
+        assert_eq!(again.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(again, StatusCode::CREATED).await, made);
+        for changed in [
+            to(json!([target("task", &open)])),
+            to(json!([target("task", &closed)])),
+        ] {
+            let reused = keyed(&changed, key).send().await.unwrap();
+            json_error(reused, StatusCode::CONFLICT, "idempotency_conflict").await;
+        }
+        assert_eq!(stored().await, after);
+        let wide = json!({ "targets": [], "event_types": [], "event_scope": "all_authorized" });
+        let wide = created(ask(wide)).await;
+        assert_eq!(wide["event_scope"], "all_authorized");
+        assert_eq!(listed(id_of(&wide)).await.unwrap(), wide);
+        let full = json!({ "targets": [], "event_types": types(100) });
+        let full = created(ask(full)).await;
+        assert_eq!(listed(id_of(&full)).await.unwrap(), full);
+
+        // Everyone has their own: an agent, its human and the owner see no other.
+        let agents = created(with(&agent_token, to(json!([target("task", &open)])))).await;
+        assert_eq!(
+            list(self.hub.get(&url).bearer_auth(&agent_token)).await,
+            std::slice::from_ref(&agents)
+        );
+        assert!(listed(id_of(&agents)).await.is_none());
+        let owned = self
+            .signed(
+                owner,
+                "/subscriptions",
+                to(json!([target("task", &closed)])),
+            )
+            .header("Idempotency-Key", new().to_string());
+        let owned = created(owned).await;
+        assert!(listed(id_of(&owned)).await.is_none());
+        self.sql(VIEWER, &reader.principal).await;
+        let viewed = created(ask(to(json!([target("task", &open)])))).await;
+        assert_eq!(listed(id_of(&viewed)).await.unwrap(), viewed);
+        self.sql(MEMBER, &reader.principal).await;
+
+        // Access is that under the workspace clock, also on a retry.
+        let raced = to(json!([target("task", &other)]));
+        let raced_key = new();
+        let before = stored().await;
+        let late = self
+            .race(keyed(&raced, raced_key), Some((HIDE, &other)))
+            .await;
+        json_error(late, unprocessable, "invalid_reference").await;
+        assert_eq!(stored().await, before);
+        self.sql(SHOW, &other).await;
+        let late = self
+            .race(keyed(&raced, raced_key), Some((REMOVE, &reader.principal)))
+            .await;
+        assert!(late.status().is_client_error(), "{}", late.status());
+        self.sql(REJOIN, &reader.principal).await;
+        assert_eq!(stored().await, before);
+        let followed = created(keyed(&raced, raced_key)).await;
+        let followed_id = id_of(&followed);
+        self.sql(HIDE, &other).await;
+        let retried = keyed(&raced, raced_key).send().await.unwrap();
+        json_error(retried, unprocessable, "invalid_reference").await;
+        assert!(listed(followed_id.clone()).await.is_none());
+
+        // Ending: what the list does not show is not there.
+        let end = |id: &str| format!("/subscriptions/{id}/revoke");
+        let why = |revision: &str| json!({ "expected_revision": revision, "reason": "done" });
+        let ending = |id: &str, revision: &str, key: Uuid| {
+            self.signed(reader, &end(id), why(revision))
+                .header("Idempotency-Key", key.to_string())
+        };
+        let end_with = |token: &str, id: &str| {
+            self.token(token, &end(id), why("1"))
+                .header("Idempotency-Key", new().to_string())
+        };
+        let before = stored().await;
+        self.conceal(vec![
+            ("unknown", ending(&unknown, "1", new())),
+            ("hidden target", ending(&followed_id, "1", new())),
+            ("hidden target, stale", ending(&followed_id, "7", new())),
+            ("own agent's", ending(&id_of(&agents), "1", new())),
+            ("another member's", ending(&id_of(&owned), "1", new())),
+            ("agent for its human", end_with(&agent_token, &id)),
+            ("child agent", end_with(&child_token, &id)),
+            ("no events.read", end_with(&blind, &id)),
+        ])
+        .await;
+        self.refuse(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            vec![
+                ("own", end_with(&looking, &id)),
+                ("unknown", end_with(&looking, &unknown)),
+            ],
+        )
+        .await;
+        let mut malformed = Vec::new();
+        for body in [
+            json!({ "expected_revision": "1" }),
+            json!({ "reason": "done" }),
+            json!({ "expected_revision": "0", "reason": "done" }),
+            json!({ "expected_revision": "1", "reason": "" }),
+            json!({ "expected_revision": "1", "reason": "r".repeat(1001) }),
+            json!({ "expected_revision": "1", "reason": "done", "ended_at": null }),
+        ] {
+            let request = self.signed(reader, &end(&id), body);
+            malformed.push(("body", request.header("Idempotency-Key", new().to_string())));
+        }
+        self.refuse(StatusCode::BAD_REQUEST, "invalid_request", malformed)
+            .await;
+        let stale = ending(&id, "2", new()).send().await.unwrap();
+        json_error(stale, StatusCode::CONFLICT, "revision_conflict").await;
+        assert_eq!(stored().await, before, "a refusal changed something");
+
+        let gone = |response: Response, replayed: bool| async move {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["x-aw-version"], "1.0");
+            assert!(response.headers().contains_key("x-request-id"));
+            assert_eq!(
+                response.headers().contains_key("idempotent-replay"),
+                replayed
+            );
+            assert!(response.bytes().await.unwrap().is_empty());
+        };
+        let end_key = new();
+        gone(ending(&id, "1", end_key).send().await.unwrap(), false).await;
+        assert!(listed(id.clone()).await.is_none());
+        let ended = stored().await;
+        gone(ending(&id, "1", end_key).send().await.unwrap(), true).await;
+        let reused = ending(&id, "2", end_key).send().await.unwrap();
+        json_error(reused, StatusCode::CONFLICT, "idempotency_conflict").await;
+        self.conceal(vec![
+            ("ended", ending(&id, "1", new())),
+            ("ended, current revision", ending(&id, "2", new())),
+        ])
+        .await;
+        // The first answer to `subscribe` stays the answer to its key; it revives nothing.
+        assert_eq!(created(keyed(&body, key)).await, made);
+        assert!(listed(id.clone()).await.is_none());
+        assert_eq!(stored().await, ended);
+        self.sql(HIDE, &open).await;
+        self.conceal(vec![("retry", ending(&id, "1", end_key))])
+            .await;
+        self.sql(SHOW, &open).await;
+
+        // A lost target hides the subscription without ending it.
+        self.sql(SHOW, &other).await;
+        assert_eq!(listed(followed_id.clone()).await.unwrap(), followed);
+        let late = self
+            .race(ending(&followed_id, "1", new()), Some((HIDE, &other)))
+            .await;
+        json_error(late, StatusCode::NOT_FOUND, "not_found").await;
+        self.sql(SHOW, &other).await;
+        let (left, right) = tokio::join!(
+            ending(&followed_id, "1", new()).send(),
+            ending(&followed_id, "1", new()).send()
+        );
+        let mut statuses = [left.unwrap().status(), right.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND]);
+        gone(
+            end_with(&agent_token, &id_of(&agents))
+                .send()
+                .await
+                .unwrap(),
+            false,
+        )
+        .await;
+
+        // One fact and one audit record each. Nobody else's cursors end.
+        let facts: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT e.aggregate_version::bigint, e.payload->>'change', o.operation_kind
+             FROM aw.outbox_events e JOIN aw.operations o
+               USING (workspace_id, actor_principal_id, operation_id)
+             JOIN aw.audit_records a USING (workspace_id, actor_principal_id, operation_id)
+             WHERE e.event_type = 'subscription.changed' AND e.aggregate_type = 'subscription'
+               AND e.aggregate_id = $1::uuid AND e.project_id IS NULL
+               AND a.target_id = e.aggregate_id AND a.action = 'subscriptions.manage'
+               AND a.result = 'succeeded'
+             ORDER BY e.event_position",
+        )
+        .bind(&id)
+        .fetch_all(self.admin)
+        .await
+        .unwrap();
+        let fact = |version, change: &str, kind: &str| (version, change.into(), kind.into());
+        assert_eq!(
+            facts,
+            [
+                fact(1, "created", "subscribe"),
+                fact(2, "removed", "unsubscribe")
+            ]
+        );
+        assert_eq!(self.epoch().await, epoch);
+
+        // No earlier write registers a workspace as something to refer to.
+        let fresh = self
+            .hub
+            .post("/v1/workspaces")
+            .header("Origin", ORIGIN)
+            .header("Cookie", &owner.cookie)
+            .header("X-AW-CSRF", &owner.csrf)
+            .json(&json!({ "name": "Followed" }));
+        let fresh = json_ok(fresh.send().await.unwrap(), StatusCode::CREATED).await;
+        let fresh = fresh["workspace_id"].as_str().unwrap();
+        let path = format!("/v1/workspaces/{fresh}/subscriptions");
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            let request = self
+                .hub
+                .post(&path)
+                .header("Origin", ORIGIN)
+                .header("Cookie", &owner.cookie)
+                .header("X-AW-CSRF", &owner.csrf)
+                .header("Idempotency-Key", new().to_string())
+                .json(&to(json!([target("workspace", fresh)])));
+            made.push(created(request).await);
+        }
+        made.sort_by_key(|item| id_of(item));
+        let shown = list(self.hub.get(&path).header("Cookie", &owner.cookie)).await;
+        assert_eq!(shown, made);
+    }
 }
 
 #[tokio::test]
@@ -4907,7 +5383,7 @@ async fn identity_auth_acl_and_revocation() {
         "cursor_invalid",
     )
     .await;
-    // Subscriptions have no write route yet, so the rows are inserted directly.
+    // Inserted directly, since `subscribe` refuses the rows that the list has to omit.
     let subscriptions_url = format!("/v1/workspaces/{workspace_a}/subscriptions");
     let open_project = Uuid::new_v4();
     let closed_project = Uuid::new_v4();
@@ -6282,6 +6758,7 @@ async fn identity_auth_acl_and_revocation() {
     check.rechecks().await;
     check.inbox_marks().await;
     check.inbox_ack().await;
+    check.subscriptions().await;
     check.owners().await;
 
     let _ = member_id;

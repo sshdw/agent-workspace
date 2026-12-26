@@ -12,8 +12,8 @@ use aw_application::{
         EventSnapshot, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate, OverrideConflict,
         Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult,
         ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask,
-        ReviewPolicy, SaveCheckpoint, StartTask, TaskConflict, TaskFailure, TaskOutcome, TaskStore,
-        check_versions,
+        ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskFailure, TaskOutcome,
+        TaskStore, Unsubscribe, check_versions,
     },
 };
 use aw_domain::{
@@ -2376,6 +2376,14 @@ impl TaskStore for TaskAdapter {
 
     async fn poll_events(&self, command: EventPoll) -> Result<TaskOutcome, TaskFailure> {
         poll_events(&self.pool, command).await
+    }
+
+    async fn subscribe(&self, command: Subscribe) -> Result<TaskOutcome, TaskFailure> {
+        pages::subscribe(&self.pool, command).await
+    }
+
+    async fn unsubscribe(&self, command: Unsubscribe) -> Result<TaskOutcome, TaskFailure> {
+        pages::unsubscribe(&self.pool, command).await
     }
 
     async fn mark_inbox(&self, command: MarkInbox) -> Result<TaskOutcome, TaskFailure> {

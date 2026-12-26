@@ -48,6 +48,7 @@ impl Role {
             | Action::InboxRead
             | Action::InboxAck
             | Action::MessagesRead
+            | Action::SubscriptionsManage
             | Action::KnowledgeRead
             | Action::ArtifactsRead
             | Action::QuotaRead

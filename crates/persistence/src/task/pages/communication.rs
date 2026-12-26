@@ -5,7 +5,7 @@ use crate::mutate::{self, Mutation};
 use aw_application::task::{InboxMark, MarkInbox};
 use sqlx::postgres::PgRow;
 
-type ProjectScopes = [Vec<Uuid>; 4];
+pub(super) type ProjectScopes = [Vec<Uuid>; 4];
 const PROJECT: usize = 0;
 const TASK: usize = 1;
 const MESSAGE: usize = 2;
@@ -375,25 +375,7 @@ async fn shown(
     id: Uuid,
     at: OffsetDateTime,
 ) -> Result<Option<Value>, TaskFailure> {
-    if !actor.allows(Action::InboxRead) {
-        return Ok(None);
-    }
-    match plain_token_expiry(tx, workspace, actor).await {
-        Ok(_) => (),
-        Err(TaskFailure::PermissionDenied) => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    // The inbox is not served to child agents: they have no delegation template yet.
-    let child: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM aw.agents
-         WHERE workspace_id = $1 AND agent_id = $2 AND parent_agent_id IS NOT NULL)",
-    )
-    .bind(workspace)
-    .bind(actor.principal_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(unavailable)?;
-    if child {
+    if !serves(tx, workspace, actor, Action::InboxRead).await? {
         return Ok(None);
     }
     // The deadline and the authority digest bind a paged read; a write has no use for them.
