@@ -497,7 +497,16 @@ impl KnowledgeStore for KnowledgeAdapter {
         }
         let gate = require_write(&mut tx, &access, workspace_id, project_id, at).await?;
         if let Some(artifact_id) = artifact_id {
-            confirm_artifact(&mut tx, &access, workspace_id, artifact_id, project_id, at).await?;
+            confirm_artifact(
+                &mut tx,
+                &access,
+                workspace_id,
+                artifact_id,
+                project_id,
+                true,
+                at,
+            )
+            .await?;
         }
         for item in &command.related {
             confirm_related(
@@ -660,6 +669,7 @@ impl KnowledgeStore for KnowledgeAdapter {
                     workspace_id,
                     artifact_id,
                     item.project_id,
+                    command.artifact_version_id.is_some(),
                     at,
                 )
                 .await?;
@@ -1791,16 +1801,19 @@ async fn see_action(
     task::disclosure::gate_scope(tx, access, workspace_id, project_id, action, at).await
 }
 
+/// `requested` marks a link named by the request. A link kept from the previous version
+/// outlives the archiving of its artifact, or the knowledge could not be revised again.
 async fn confirm_artifact(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
     workspace_id: Uuid,
     artifact_version_id: Uuid,
     knowledge_project: Option<Uuid>,
+    requested: bool,
     at: OffsetDateTime,
 ) -> Result<(), TaskFailure> {
-    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT a.project_id, v.withdrawn_at IS NOT NULL
+    let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
+        "SELECT a.project_id, v.withdrawn_at IS NOT NULL, a.archived_at IS NOT NULL
          FROM aw.artifact_versions v
          JOIN aw.artifacts a ON a.workspace_id = v.workspace_id AND a.artifact_id = v.artifact_id
          WHERE v.workspace_id = $1 AND v.artifact_version_id = $2",
@@ -1810,10 +1823,10 @@ async fn confirm_artifact(
     .fetch_optional(&mut **tx)
     .await
     .map_err(task::unavailable)?;
-    let Some((project_id, withdrawn)) = row else {
+    let Some((project_id, withdrawn, archived)) = row else {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     };
-    if withdrawn || project_id != knowledge_project {
+    if withdrawn || (archived && requested) || project_id != knowledge_project {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     }
     if see_action(

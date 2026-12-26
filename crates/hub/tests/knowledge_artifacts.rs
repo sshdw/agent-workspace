@@ -7346,6 +7346,137 @@ async fn verify_artifact_lifecycle(
     let started = get(agent, path, StatusCode::OK).await;
     assert_eq!(started["status"], "awaiting_bytes");
 
+    // Knowledge cannot newly link an archived artifact, but a link it already has stays.
+    let (linked, linked_version) = file("al-linked.txt", in_project(open)).await;
+    let (live, live_version) = file("al-live.txt", in_project(open)).await;
+    let write = |path: String, body: Value, status: StatusCode| async move {
+        json_at(
+            browser(Method::POST, &path, body, csrf.to_owned())
+                .await
+                .unwrap(),
+            status,
+        )
+        .await
+    };
+    let entry = |link: Option<(&str, &str)>| {
+        let mut body = json!({
+            "kind": "note",
+            "title": "al-note",
+            "reason": "al-reason",
+            "project_id": open,
+            "body": "al-text"
+        });
+        if let Some((id, version)) = link {
+            body["artifact"] = json!({ "artifact_id": id, "artifact_version_id": version });
+        }
+        body
+    };
+    let revision_of = |revision: &str, link: Option<(&str, &str)>| {
+        let mut body = json!({
+            "expected_revision": revision,
+            "title": "al-note",
+            "reason": "al-reason",
+            "body": "al-text"
+        });
+        if let Some((id, version)) = link {
+            body["artifact"] = json!({ "artifact_id": id, "artifact_version_id": version });
+        }
+        body
+    };
+    let create = || "/knowledge".to_owned();
+    let made = write(
+        create(),
+        entry(Some((&linked, &linked_version))),
+        StatusCode::CREATED,
+    )
+    .await;
+    let plain = write(create(), entry(None), StatusCode::CREATED).await;
+    let linking = format!("/knowledge/{}/versions", text(&made["knowledge_id"]));
+    let unlinked = format!("/knowledge/{}/versions", text(&plain["knowledge_id"]));
+    archive(full, &linked, "2", StatusCode::OK).await;
+    let notes = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT concat(
+                (SELECT string_agg(i::text, ';' ORDER BY i.knowledge_id)
+                 FROM aw.knowledge_items i WHERE i.workspace_id = $1),
+                (SELECT string_agg(v::text, ';' ORDER BY v.knowledge_version_id)
+                 FROM aw.knowledge_versions v WHERE v.workspace_id = $1))",
+        )
+        .bind(ws_uuid)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    let before = (state().await, notes().await);
+    let mut failures = Vec::new();
+    for link in [
+        (unknown.as_str(), unknown.as_str()),
+        (&withdrawn, &only),
+        (&linked, &linked_version),
+    ] {
+        for (path, body) in [
+            (create(), entry(Some(link))),
+            (unlinked.clone(), revision_of("1", Some(link))),
+            // Naming the link again is a new request for it.
+            (linking.clone(), revision_of("1", Some(link))),
+        ] {
+            failures.push(bare(
+                write(path, body, StatusCode::UNPROCESSABLE_ENTITY).await,
+            ));
+        }
+    }
+    failures.dedup();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["error"]["code"], "invalid_reference");
+    assert_eq!((state().await, notes().await), before);
+    let link_of = |version: &Value| {
+        let id = text(&version["knowledge_version_id"]);
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT artifact_version_id::text FROM aw.knowledge_versions
+                 WHERE knowledge_version_id = $1",
+            )
+            .bind(uuid(&id))
+            .fetch_one(admin)
+            .await
+            .unwrap()
+        }
+    };
+    let kept = write(linking.clone(), revision_of("1", None), StatusCode::CREATED).await;
+    assert_eq!(link_of(&kept).await.as_ref(), Some(&linked_version));
+    // A live artifact can still be linked, also in place of the archived one.
+    for (path, revision) in [(linking, "2"), (unlinked, "1")] {
+        let body = revision_of(revision, Some((&live, &live_version)));
+        let changed = write(path, body, StatusCode::CREATED).await;
+        assert_eq!(link_of(&changed).await.as_ref(), Some(&live_version));
+    }
+
+    // A tombstone deliberately works on an archived artifact: archiving keeps every
+    // version, and there is no other way left to withdraw the content.
+    archive(full, &live, "2", StatusCode::OK).await;
+    let path = format!("/artifacts/{live}/versions/{live_version}/tombstone");
+    let request = send(
+        Method::POST,
+        full,
+        path,
+        Uuid::new_v4(),
+        at("3").to_string(),
+    );
+    let gone_version = json_at(request.await.unwrap(), StatusCode::OK).await;
+    assert_eq!(gone_version["revision"], "4");
+    assert!(gone_version["tombstoned_at"].is_string());
+    let left: (bool, bool) = sqlx::query_as(
+        "SELECT v.withdrawn_at IS NOT NULL, a.archived_at IS NOT NULL
+         FROM aw.artifact_versions v
+         JOIN aw.artifacts a USING (workspace_id, artifact_id)
+         WHERE v.artifact_version_id = $1",
+    )
+    .bind(uuid(&live_version))
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    assert_eq!(left, (true, true));
+
     // Requests that wait for the workspace clock together are decided in turn.
     let queued = |wanted: i64| async move {
         let waiting = async {
