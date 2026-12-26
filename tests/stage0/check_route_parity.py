@@ -25,7 +25,7 @@ SERVE_SETUP = re.compile(
     r"let state\s*=\s*health::new_state\(PostgresReadiness::new\(db\),\s*identity,\s*artifact_root\)\?;\s*"
     r"let app\s*=\s*Router::new\(\)(?P<merges>[^;]*);\s*"
     rf"{FIXTURE_GATE}\s*let app\s*=\s*app\.merge\(mcp::fixture_routes\(state\.clone\(\),\s*listen\)\?\);\s*"
-    r"let app\s*=\s*app\.with_state\(state\);\s*let listener\s*=\s*tokio::net::TcpListener::bind\(listen\)"
+    r"let app\s*=\s*app\.with_state\(state\.clone\(\)\);\s*let listener\s*=\s*tokio::net::TcpListener::bind\(listen\)"
 )
 MERGE = re.compile(rf"\.merge\(\s*({IDENT})::({IDENT})\(\)\s*,?\s*\)\s*")
 METHOD = re.compile(rf"({IDENT})\(\s*{SYMBOL}\s*,?\s*\)")
@@ -160,8 +160,6 @@ def fixture_bindings(source):
 KNOWN_MISSING = {
     ("acquireTaskLocks", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
     ("archiveRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories/{repository_id}/archive"): 'TASK-02-IDENTITY',
-    ("archiveTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/archive"): 'TASK-04-COORDINATION',
-    ("cancelTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/cancel"): 'TASK-04-COORDINATION',
     ("closeAgentSession", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/close"): 'TASK-02-IDENTITY',
     ("connectRepository", "POST", "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories"): 'TASK-02-IDENTITY',
     ("createServicePrincipal", "POST", "/v1/workspaces/{workspace_id}/service-principals"): 'TASK-02-IDENTITY',
@@ -184,7 +182,6 @@ KNOWN_MISSING = {
     ("reconcileTaskRecovery", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/reconcile"): 'TASK-05-RELIABILITY',
     ("redriveDeadLetter", "POST", "/v1/workspaces/{workspace_id}/events/dead-letters/{dead_letter_id}/redrive"): 'TASK-05-RELIABILITY',
     ("registerIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations"): 'P3.1',
-    ("reopenTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/reopen"): 'TASK-04-COORDINATION',
     ("reportAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}/report"): 'TASK-05-RELIABILITY',
     ("reportIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations/{integration_id}/report"): 'P3.1',
     ("requestAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',

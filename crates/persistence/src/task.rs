@@ -1,5 +1,6 @@
 //! Task, lease and result adapter. Global session authority precedes the workspace clock.
 
+mod decision;
 pub mod disclosure;
 mod lifecycle;
 mod pages;
@@ -13,8 +14,8 @@ use aw_application::{
         EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate,
         OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
         ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
-        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskFailure,
-        TaskOutcome, TaskStore, UnblockTask, Unsubscribe, check_versions,
+        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskDecision,
+        TaskFailure, TaskOutcome, TaskStore, UnblockTask, Unsubscribe, check_versions,
     },
 };
 use aw_domain::{
@@ -43,9 +44,84 @@ pub struct TaskAdapter {
     pool: PgPool,
 }
 
+/// Scheduling hint only. Restarting a scan from the oldest deadline is safe.
+#[derive(Default)]
+pub struct LeaseExpiryScan {
+    after: Option<(OffsetDateTime, Uuid, Uuid)>,
+    through: Option<OffsetDateTime>,
+}
+
 impl TaskAdapter {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Scan one page of the expiry index without locking leases ahead of their
+    /// workspace clocks. A bad row or a busy clock must not pin the first page.
+    pub async fn expire_due_leases(
+        &self,
+        scan: &mut LeaseExpiryScan,
+    ) -> Result<usize, TaskFailure> {
+        const BATCH: i64 = 32;
+        // Freeze the sweep at the first page's database time. Newly due leases
+        // cannot keep extending the range ahead of an earlier failed candidate.
+        let candidates: Vec<(OffsetDateTime, Uuid, Uuid, Uuid, OffsetDateTime)> = sqlx::query_as(
+            "SELECT expires_at, workspace_id, task_id, lease_id, sweep.cutoff
+             FROM aw.task_leases
+             CROSS JOIN (SELECT COALESCE($5::timestamptz, statement_timestamp()) AS cutoff) sweep
+             WHERE ended_at IS NULL AND expires_at <= sweep.cutoff
+               AND (expires_at, workspace_id, task_id) >
+                   (COALESCE($1::timestamptz, '-infinity'::timestamptz), $2, $3)
+             ORDER BY expires_at, workspace_id, task_id LIMIT $4",
+        )
+        .bind(scan.after.map(|key| key.0))
+        .bind(scan.after.map(|key| key.1))
+        .bind(scan.after.map(|key| key.2))
+        .bind(BATCH)
+        .bind(scan.through)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let last_page = candidates.len() < BATCH as usize;
+        let mut expired = 0;
+        let mut failure = None;
+        for (deadline, workspace, task, lease, cutoff) in candidates {
+            // Advance before the await so a cancelled tick can move past a
+            // blocked clock. Any uncommitted candidate returns on the next sweep.
+            scan.through = Some(cutoff);
+            scan.after = Some((deadline, workspace, task));
+            match self.expire_candidate(workspace, task, lease).await {
+                Ok(true) => expired += 1,
+                Ok(false) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        if last_page {
+            *scan = LeaseExpiryScan::default();
+        }
+        failure.map_or(Ok(expired), Err)
+    }
+
+    async fn expire_candidate(
+        &self,
+        workspace_id: Uuid,
+        task_id: Uuid,
+        lease_id: Uuid,
+    ) -> Result<bool, TaskFailure> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        lock_clock(&mut tx, workspace_id, true).await?;
+        let at = decision_time(&mut tx).await?;
+        let Some(rows) =
+            expire_matching_lease(&mut tx, workspace_id, task_id, Some(lease_id), at).await?
+        else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(false);
+        };
+        outbox::insert_lease_expiry(&mut tx, workspace_id, lease_id, at, &outbox_facts(&rows))
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(true)
     }
 }
 
@@ -541,6 +617,7 @@ struct TaskRecord {
     review_policy: Value,
     parent_task_id: Option<Uuid>,
     last_lease_generation: i64,
+    archived_at: Option<OffsetDateTime>,
 }
 
 #[allow(clippy::type_complexity)]
@@ -553,12 +630,12 @@ async fn load_task(
     let sql = if write {
         "SELECT project_id, title, description, priority, state, revision, created_by_principal_id,
                 created_at, updated_at, current_result_id, acceptance_criteria, required_capabilities,
-                review_policy, parent_task_id, last_lease_generation
+                review_policy, parent_task_id, last_lease_generation, archived_at
          FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 FOR UPDATE"
     } else {
         "SELECT project_id, title, description, priority, state, revision, created_by_principal_id,
                 created_at, updated_at, current_result_id, acceptance_criteria, required_capabilities,
-                review_policy, parent_task_id, last_lease_generation
+                review_policy, parent_task_id, last_lease_generation, archived_at
          FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 FOR SHARE"
     };
     let row: Option<(
@@ -577,6 +654,7 @@ async fn load_task(
         Value,
         Option<Uuid>,
         i64,
+        Option<OffsetDateTime>,
     )> = sqlx::query_as(sql)
         .bind(workspace_id)
         .bind(task_id)
@@ -599,6 +677,7 @@ async fn load_task(
         review_policy: row.12,
         parent_task_id: row.13,
         last_lease_generation: row.14,
+        archived_at: row.15,
     }))
 }
 
@@ -738,6 +817,9 @@ async fn task_document(
     }
     if let Some(result_id) = record.current_result_id {
         document["result_id"] = json!(result_id.to_string());
+    }
+    if let Some(archived_at) = record.archived_at {
+        document["archived_at"] = json!(format_ts(archived_at));
     }
     Ok(document)
 }
@@ -949,17 +1031,7 @@ async fn commit_reasoned(
     )
     .await
     .map_err(unavailable)?;
-    let facts: Vec<Fact<'_>> = effect
-        .facts
-        .iter()
-        .map(|fact| Fact {
-            event_type: fact.0,
-            aggregate_type: fact.1,
-            aggregate_id: fact.2,
-            aggregate_version: fact.3,
-            change: fact.4,
-        })
-        .collect();
+    let facts = outbox_facts(&effect.facts);
     outbox::insert_facts(
         &mut tx,
         outbox::OutboxWrite {
@@ -1063,6 +1135,18 @@ struct ClosedAttempt {
 }
 
 type FactRow = (&'static str, &'static str, Uuid, i64, &'static str);
+
+fn outbox_facts<'a>(rows: &[(&'a str, &'a str, Uuid, i64, &'a str)]) -> Vec<Fact<'a>> {
+    rows.iter()
+        .map(|fact| Fact {
+            event_type: fact.0,
+            aggregate_type: fact.1,
+            aggregate_id: fact.2,
+            aggregate_version: fact.3,
+            change: fact.4,
+        })
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn close_lease(
@@ -1271,10 +1355,20 @@ async fn expire_if_due(
     task_id: Uuid,
     at: OffsetDateTime,
 ) -> Result<Option<Vec<FactRow>>, TaskFailure> {
+    expire_matching_lease(tx, workspace_id, task_id, None, at).await
+}
+
+async fn expire_matching_lease(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+    expected_lease: Option<Uuid>,
+    at: OffsetDateTime,
+) -> Result<Option<Vec<FactRow>>, TaskFailure> {
     let Some(lease) = live_lease(tx, workspace_id, task_id).await? else {
         return Ok(None);
     };
-    if lease.expires_at > at {
+    if expected_lease.is_some_and(|id| id != lease.lease_id) || lease.expires_at > at {
         return Ok(None);
     }
     finish_loss(
@@ -1436,6 +1530,8 @@ impl TaskStore for TaskAdapter {
                 "recovery.read" => Some(Action::RecoveryRead),
                 "events.read" => Some(Action::EventsRead),
                 "tasks.pause" => Some(Action::TasksPause),
+                "tasks.cancel" => Some(Action::TasksCancel),
+                "tasks.archive" => Some(Action::TasksArchive),
                 "resources.read" => Some(Action::ResourcesRead),
                 "resources.declare" => Some(Action::ResourcesDeclare),
                 "resources.override" => Some(Action::ResourcesOverride),
@@ -2429,6 +2525,18 @@ impl TaskStore for TaskAdapter {
 
     async fn fail_task(&self, command: FailTask) -> Result<TaskOutcome, TaskFailure> {
         lifecycle::fail_task(&self.pool, command).await
+    }
+
+    async fn cancel_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {
+        decision::cancel_task(&self.pool, command).await
+    }
+
+    async fn reopen_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {
+        decision::reopen_task(&self.pool, command).await
+    }
+
+    async fn archive_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {
+        decision::archive_task(&self.pool, command).await
     }
 
     async fn get_recovery(&self, command: ReadRecovery) -> Result<TaskOutcome, TaskFailure> {
@@ -3885,7 +3993,9 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
         )
         .await;
     }
-    let _ = expire_if_due(&mut tx, workspace_id, task_id, at).await?;
+    let mut facts = expire_if_due(&mut tx, workspace_id, task_id, at)
+        .await?
+        .unwrap_or_default();
     let lease = live_lease(&mut tx, workspace_id, task_id).await?;
     let (retained, renew_until, recovery_id, next_state) =
         if command.disposition == "release_for_recovery" {
@@ -3922,6 +4032,7 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
     .map_err(unavailable)?;
     let revision =
         save_revision(&mut tx, workspace_id, task_id, at, next_state, recovery_id).await?;
+    facts.push(("task.changed", "task", task_id, revision, "updated"));
     let record = load_task(&mut tx, workspace_id, task_id, false)
         .await?
         .ok_or(TaskFailure::Unavailable)?;
@@ -3943,7 +4054,7 @@ async fn hold_task(pool: &PgPool, command: HoldTask) -> Result<TaskOutcome, Task
             action: "tasks.pause",
             version: revision,
             session_id: None,
-            facts: vec![("task.changed", "task", task_id, revision, "updated")],
+            facts,
         },
         at,
     )

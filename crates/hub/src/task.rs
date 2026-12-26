@@ -153,6 +153,18 @@ pub fn routes() -> Router<health::HubState> {
             post(lifecycle::fail_task),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/cancel",
+            post(lifecycle::cancel_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/reopen",
+            post(lifecycle::reopen_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/archive",
+            post(lifecycle::archive_task),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/hold",
             post(hold_task),
         )
