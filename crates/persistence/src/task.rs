@@ -1,5 +1,6 @@
 //! Task, lease and result adapter. Global session authority precedes the workspace clock.
 
+mod decision;
 pub mod disclosure;
 mod lifecycle;
 mod pages;
@@ -13,8 +14,8 @@ use aw_application::{
         EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate,
         OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
         ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
-        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskFailure,
-        TaskOutcome, TaskStore, UnblockTask, Unsubscribe, check_versions,
+        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskDecision,
+        TaskFailure, TaskOutcome, TaskStore, UnblockTask, Unsubscribe, check_versions,
     },
 };
 use aw_domain::{
@@ -616,6 +617,7 @@ struct TaskRecord {
     review_policy: Value,
     parent_task_id: Option<Uuid>,
     last_lease_generation: i64,
+    archived_at: Option<OffsetDateTime>,
 }
 
 #[allow(clippy::type_complexity)]
@@ -628,12 +630,12 @@ async fn load_task(
     let sql = if write {
         "SELECT project_id, title, description, priority, state, revision, created_by_principal_id,
                 created_at, updated_at, current_result_id, acceptance_criteria, required_capabilities,
-                review_policy, parent_task_id, last_lease_generation
+                review_policy, parent_task_id, last_lease_generation, archived_at
          FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 FOR UPDATE"
     } else {
         "SELECT project_id, title, description, priority, state, revision, created_by_principal_id,
                 created_at, updated_at, current_result_id, acceptance_criteria, required_capabilities,
-                review_policy, parent_task_id, last_lease_generation
+                review_policy, parent_task_id, last_lease_generation, archived_at
          FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2 FOR SHARE"
     };
     let row: Option<(
@@ -652,6 +654,7 @@ async fn load_task(
         Value,
         Option<Uuid>,
         i64,
+        Option<OffsetDateTime>,
     )> = sqlx::query_as(sql)
         .bind(workspace_id)
         .bind(task_id)
@@ -674,6 +677,7 @@ async fn load_task(
         review_policy: row.12,
         parent_task_id: row.13,
         last_lease_generation: row.14,
+        archived_at: row.15,
     }))
 }
 
@@ -813,6 +817,9 @@ async fn task_document(
     }
     if let Some(result_id) = record.current_result_id {
         document["result_id"] = json!(result_id.to_string());
+    }
+    if let Some(archived_at) = record.archived_at {
+        document["archived_at"] = json!(format_ts(archived_at));
     }
     Ok(document)
 }
@@ -1523,6 +1530,8 @@ impl TaskStore for TaskAdapter {
                 "recovery.read" => Some(Action::RecoveryRead),
                 "events.read" => Some(Action::EventsRead),
                 "tasks.pause" => Some(Action::TasksPause),
+                "tasks.cancel" => Some(Action::TasksCancel),
+                "tasks.archive" => Some(Action::TasksArchive),
                 "resources.read" => Some(Action::ResourcesRead),
                 "resources.declare" => Some(Action::ResourcesDeclare),
                 "resources.override" => Some(Action::ResourcesOverride),
@@ -2516,6 +2525,18 @@ impl TaskStore for TaskAdapter {
 
     async fn fail_task(&self, command: FailTask) -> Result<TaskOutcome, TaskFailure> {
         lifecycle::fail_task(&self.pool, command).await
+    }
+
+    async fn cancel_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {
+        decision::cancel_task(&self.pool, command).await
+    }
+
+    async fn reopen_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {
+        decision::reopen_task(&self.pool, command).await
+    }
+
+    async fn archive_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {
+        decision::archive_task(&self.pool, command).await
     }
 
     async fn get_recovery(&self, command: ReadRecovery) -> Result<TaskOutcome, TaskFailure> {

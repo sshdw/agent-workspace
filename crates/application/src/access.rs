@@ -62,6 +62,7 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
             role_decision(actor.role, action)
         }
         Action::TasksPause
+        | Action::TasksCancel
         | Action::ResourcesOverride
         | Action::ArtifactsDelete
         | Action::RecoveryReconcile => {
@@ -75,6 +76,7 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::TasksCreate
         | Action::TasksUpdate
         | Action::TasksAssign
+        | Action::TasksArchive
         | Action::TasksClaim
         | Action::TasksRenew
         | Action::TasksCheckpoint
@@ -121,6 +123,7 @@ pub fn task_decision(
     if matches!(
         action,
         Action::TasksPause
+            | Action::TasksCancel
             | Action::ResourcesOverride
             | Action::ArtifactsDelete
             | Action::RecoveryReconcile
@@ -276,5 +279,30 @@ mod tests {
             ),
             Decision::Deny
         );
+    }
+
+    #[test]
+    fn tasks_are_cancelled_by_a_coordinating_person() {
+        let decide = |kind, role, action: Action| {
+            let (own, owner) = match kind {
+                PrincipalKind::Agent => (None, Some(role)),
+                _ => (Some(role), None),
+            };
+            let scopes = [action.scope().to_owned()];
+            task_decision(kind, CredentialClass::Bearer, own, owner, &scopes, action)
+        };
+        for (role, cancel, archive) in [
+            (Role::Owner, Decision::Allow, Decision::Allow),
+            (Role::Admin, Decision::Allow, Decision::Allow),
+            (Role::Member, Decision::Deny, Decision::Allow),
+            (Role::Viewer, Decision::Deny, Decision::Deny),
+        ] {
+            let human = PrincipalKind::Human;
+            let agent = PrincipalKind::Agent;
+            assert_eq!(decide(human, role, Action::TasksCancel), cancel);
+            assert_eq!(decide(agent, role, Action::TasksCancel), Decision::Deny);
+            assert_eq!(decide(human, role, Action::TasksArchive), archive);
+            assert_eq!(decide(agent, role, Action::TasksArchive), archive);
+        }
     }
 }

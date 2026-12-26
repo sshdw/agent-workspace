@@ -56,6 +56,7 @@ impl Role {
             Action::TasksCreate
             | Action::TasksUpdate
             | Action::TasksAssign
+            | Action::TasksArchive
             | Action::TasksClaim
             | Action::TasksRenew
             | Action::TasksCheckpoint
@@ -73,6 +74,7 @@ impl Role {
                 matches!(self, Self::Owner | Self::Admin | Self::Member)
             }
             Action::TasksPause
+            | Action::TasksCancel
             | Action::ResourcesOverride
             | Action::KnowledgeApprove
             | Action::ArtifactsDelete

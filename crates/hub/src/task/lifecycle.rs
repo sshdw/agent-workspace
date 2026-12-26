@@ -1,7 +1,8 @@
-//! Transitions that the owner of a live attempt makes: block, unblock, fail.
+//! Transitions that the owner of a live attempt makes: block, unblock, fail. And those that
+//! need no attempt: cancel, reopen, archive.
 
 use super::*;
-use aw_application::task::{BlockTask, FailTask, UnblockTask};
+use aw_application::task::{BlockTask, FailTask, TaskDecision, UnblockTask};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,4 +156,76 @@ pub(super) async fn fail_task(
             })
             .await,
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionReason {
+    #[serde(deserialize_with = "artifact::revision")]
+    expected_revision: i64,
+    reason: String,
+}
+
+async fn decision(
+    state: &health::HubState,
+    (workspace_id, task_id): (Uuid, Uuid),
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> Result<(String, TaskDecision), Response> {
+    let (request_id, proof, operation_id) = mutation_preface(state, headers).await?;
+    let body: RevisionReason = match artifact::object_body(bytes) {
+        Ok(body) => body,
+        Err(error) => return Err(task_fail(&request_id, error)),
+    };
+    let command = TaskDecision {
+        proof,
+        workspace_id: *workspace_id.as_bytes(),
+        operation_id,
+        task_id: *task_id.as_bytes(),
+        expected_revision: body.expected_revision,
+        reason: body.reason,
+    };
+    Ok((request_id, command))
+}
+
+pub(super) async fn cancel_task(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    match decision(&state, target, &headers, &bytes).await {
+        Ok((request_id, command)) => {
+            into_response(&request_id, state.tasks.cancel_task(command).await)
+        }
+        Err(response) => response,
+    }
+}
+
+pub(super) async fn reopen_task(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    match decision(&state, target, &headers, &bytes).await {
+        Ok((request_id, command)) => {
+            into_response(&request_id, state.tasks.reopen_task(command).await)
+        }
+        Err(response) => response,
+    }
+}
+
+pub(super) async fn archive_task(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    match decision(&state, target, &headers, &bytes).await {
+        Ok((request_id, command)) => {
+            into_response(&request_id, state.tasks.archive_task(command).await)
+        }
+        Err(response) => response,
+    }
 }

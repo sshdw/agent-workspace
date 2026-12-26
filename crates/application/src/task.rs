@@ -497,6 +497,16 @@ pub struct FailTask {
     pub checkpoint_id: Option<[u8; 16]>,
 }
 
+/// Cancels, reopens or archives a task. None of them needs a fence.
+pub struct TaskDecision {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 pub struct PublishResult {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -790,6 +800,21 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn fail_task(
         &self,
         command: FailTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn cancel_task(
+        &self,
+        command: TaskDecision,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn reopen_task(
+        &self,
+        command: TaskDecision,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn archive_task(
+        &self,
+        command: TaskDecision,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn get_recovery(
