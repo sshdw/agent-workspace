@@ -339,7 +339,10 @@ async fn coordination_graph_readiness_and_advisory_locks() {
             .to_owned();
         let issued = hub
             .client
-            .post(format!("{}/v1/workspaces/{workspace}/credentials", hub.base))
+            .post(format!(
+                "{}/v1/workspaces/{workspace}/credentials",
+                hub.base
+            ))
             .header("X-AW-Version", "1.0")
             .header("Content-Type", "application/json")
             .header("Origin", ORIGIN)
@@ -348,7 +351,8 @@ async fn coordination_graph_readiness_and_advisory_locks() {
             .json(&json!({
                 "principal_id": agent_id,
                 "authority": { "scopes": [
-                    "workspace.read", "tasks.read", "tasks.claim", "resources.declare", "resources.read"
+                    "workspace.read", "agents.session", "tasks.read", "tasks.claim",
+                    "resources.declare", "resources.read"
                 ] },
                 "expires_at": expires
             }))

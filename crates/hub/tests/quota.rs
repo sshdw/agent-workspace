@@ -341,7 +341,8 @@ async fn quota_windows_dedup_freshness_budgets_and_claim_gate() {
             .json(&json!({
                 "principal_id": agent_id,
                 "authority": { "scopes": [
-                    "workspace.read", "tasks.read", "tasks.claim", "quota.read", "quota.report"
+                    "workspace.read", "agents.session", "tasks.read", "tasks.claim",
+                    "quota.read", "quota.report"
                 ] },
                 "expires_at": expiry()
             }))

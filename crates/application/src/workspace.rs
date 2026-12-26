@@ -7,9 +7,9 @@ use crate::{
     task::Proof,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CreateWorkspace {
-    pub user_id: [u8; 16],
+    pub proof: Proof,
     pub name: String,
 }
 
@@ -30,6 +30,8 @@ pub struct IssuedCredential {
     pub token: String,
 }
 
+/// Mutations take the caller's proof. The adapter checks it, and the authority the
+/// caller holds, under the locks that precede the write; the request may have waited.
 pub trait WorkspaceStore: Clone + Send + Sync + 'static {
     fn create_workspace(
         &self,
@@ -48,6 +50,7 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
 
     fn patch_workspace(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         expected_revision: i64,
         name: String,
@@ -60,6 +63,7 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
 
     fn revoke_member(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         membership_id: [u8; 16],
         expected_revision: i64,
@@ -67,8 +71,8 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
 
     fn create_invitation(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        issued_by: [u8; 16],
         email: String,
         role: String,
     ) -> impl Future<Output = Result<InvitationIssued, IdentityError>> + Send;
@@ -80,14 +84,15 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
 
     fn revoke_invitation(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         invitation_id: [u8; 16],
     ) -> impl Future<Output = Result<InvitationRow, IdentityError>> + Send;
 
     fn issue_credential(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        issued_by: [u8; 16],
         principal_id: [u8; 16],
         scopes: Vec<String>,
         expires_at: String,
@@ -98,32 +103,31 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
     /// for a workspace owner, of any principal. Others get `NotFound`.
     fn revoke_credential(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        actor_principal: [u8; 16],
         credential_id: [u8; 16],
     ) -> impl Future<Output = Result<CredentialRow, IdentityError>> + Send;
 
     /// Atomically revoke the named active credential and insert its replacement.
     fn rotate_credential(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        actor_principal: [u8; 16],
         credential_id: [u8; 16],
     ) -> impl Future<Output = Result<IssuedCredential, IdentityError>> + Send;
 
     fn create_project(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        owner_principal: [u8; 16],
         name: String,
         visibility: String,
         review_policy: String,
     ) -> impl Future<Output = Result<ProjectRow, IdentityError>> + Send;
 
     /// Requires a current workspace owner, or a current admin holding their own
-    /// live, direct `projects.manage` grant on this project. The proof is checked
-    /// again under the workspace clock. Callers without that authority get
-    /// `NotFound`, as for an unknown project.
+    /// live, direct `projects.manage` grant on this project. Callers without that
+    /// authority get `NotFound`, as for an unknown project.
     fn grant_project(
         &self,
         proof: Proof,

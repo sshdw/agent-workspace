@@ -4,6 +4,7 @@ use aw_application::{
         AcceptInvite, Bootstrap, IdentityError, IdentityStore, Login, SessionOutcome, WorkspaceRow,
     },
     registry::RegistryStore,
+    task::Proof,
     workspace::WorkspaceStore,
 };
 use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
@@ -182,7 +183,6 @@ pub(crate) enum Caller {
     Bearer {
         workspace_id: [u8; 16],
         principal_id: [u8; 16],
-        token_id: [u8; 16],
         kind: PrincipalKind,
         user_id: Option<[u8; 16]>,
         scopes: Vec<String>,
@@ -207,7 +207,6 @@ pub(crate) async fn authenticate(
         return Ok(Caller::Bearer {
             workspace_id: bearer.workspace_id,
             principal_id: bearer.principal_id,
-            token_id: bearer.token_id,
             kind,
             user_id: bearer.user_id,
             scopes: bearer.scopes,
@@ -238,7 +237,7 @@ async fn human_in_workspace(
     caller: &Caller,
     workspace_id: Uuid,
     action: Action,
-) -> Result<([u8; 16], Role, [u8; 16]), IdentityError> {
+) -> Result<(), IdentityError> {
     match caller {
         Caller::Human { user_id, .. } => {
             let membership = state
@@ -254,13 +253,12 @@ async fn human_in_workspace(
             if access::authorize(actor, action) != Decision::Allow {
                 return Err(IdentityError::PermissionDenied);
             }
-            Ok((*user_id, role, membership.principal_id))
+            Ok(())
         }
         Caller::Bearer {
             workspace_id: bound,
             kind,
             user_id,
-            principal_id,
             scopes,
             ..
         } => {
@@ -283,13 +281,22 @@ async fn human_in_workspace(
             {
                 return Err(IdentityError::PermissionDenied);
             }
-            Ok((
-                user_id.unwrap_or(*principal_id),
-                role.unwrap_or(Role::Viewer),
-                *principal_id,
-            ))
+            Ok(())
         }
     }
+}
+
+/// Refuse an unauthorized caller early and hand over the proof, which the store
+/// checks again under its locks.
+async fn management_proof(
+    state: &health::HubState,
+    headers: &HeaderMap,
+    caller: &Caller,
+    workspace_id: Uuid,
+    action: Action,
+) -> Result<Proof, IdentityError> {
+    human_in_workspace(state, caller, workspace_id, action).await?;
+    crate::task::proof_of(caller, headers).map_err(|_| IdentityError::InvalidCredential)
 }
 
 fn action_scope(action: Action) -> &'static str {
@@ -864,11 +871,15 @@ async fn create_workspace(
         return fail(&prepared.request_id, error);
     }
     match authenticate(&state, &headers, true).await {
-        Ok(Caller::Human { user_id, .. }) => {
+        Ok(caller @ Caller::Human { .. }) => {
+            let proof = match crate::task::proof_of(&caller, &headers) {
+                Ok(value) => value,
+                Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
+            };
             match state
                 .store
                 .create_workspace(aw_application::workspace::CreateWorkspace {
-                    user_id,
+                    proof,
                     name: body.name,
                 })
                 .await
@@ -939,18 +950,25 @@ async fn patch_workspace(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    if let Err(error) =
-        human_in_workspace(&state, &caller, workspace_id, Action::WorkspaceManage).await
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::WorkspaceManage,
+    )
+    .await
     {
-        return fail(&prepared.request_id, error);
-    }
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     let revision = match parse_revision(&body.expected_revision) {
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
     };
     match state
         .store
-        .patch_workspace(*workspace_id.as_bytes(), revision, body.name)
+        .patch_workspace(proof, *workspace_id.as_bytes(), revision, body.name)
         .await
     {
         Ok(row) => ok_json(&prepared.request_id, StatusCode::OK, workspace_json(&row)),
@@ -1010,11 +1028,18 @@ async fn revoke_member(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    if let Err(error) =
-        human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::MembersManage,
+    )
+    .await
     {
-        return fail(&prepared.request_id, error);
-    }
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     let revision = match parse_revision(&body.expected_revision) {
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
@@ -1022,6 +1047,7 @@ async fn revoke_member(
     match state
         .store
         .revoke_member(
+            proof,
             *workspace_id.as_bytes(),
             *membership_id.as_bytes(),
             revision,
@@ -1058,26 +1084,26 @@ async fn create_invitation(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let issued_by =
-        match human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await {
-            // `members.manage` lets a token list and revoke invitations. Issuing one
-            // could end in a web session, so the contract requires a web session.
-            Ok(_) if matches!(caller, Caller::Bearer { .. }) => {
-                return fail(&prepared.request_id, IdentityError::PermissionDenied);
-            }
-            Ok((_, role, principal_id)) => {
-                let target = Role::parse(&body.role).ok_or(IdentityError::InvalidRequest);
-                match target {
-                    Ok(target) if role.may_invite(target) => principal_id,
-                    Ok(_) => return fail(&prepared.request_id, IdentityError::PermissionDenied),
-                    Err(error) => return fail(&prepared.request_id, error),
-                }
-            }
-            Err(error) => return fail(&prepared.request_id, error),
-        };
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::MembersManage,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
+    // `members.manage` lets a token list and revoke invitations. Issuing one could end
+    // in a web session, so the contract requires a web session.
+    if matches!(caller, Caller::Bearer { .. }) {
+        return fail(&prepared.request_id, IdentityError::PermissionDenied);
+    }
     match state
         .store
-        .create_invitation(*workspace_id.as_bytes(), issued_by, body.email, body.role)
+        .create_invitation(proof, *workspace_id.as_bytes(), body.email, body.role)
         .await
     {
         Ok(issued) => ok_json(
@@ -1149,14 +1175,21 @@ async fn revoke_invitation(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    if let Err(error) =
-        human_in_workspace(&state, &caller, workspace_id, Action::MembersManage).await
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::MembersManage,
+    )
+    .await
     {
-        return fail(&prepared.request_id, error);
-    }
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     match state
         .store
-        .revoke_invitation(*workspace_id.as_bytes(), *invitation_id.as_bytes())
+        .revoke_invitation(proof, *workspace_id.as_bytes(), *invitation_id.as_bytes())
         .await
     {
         Ok(row) => ok_json(
@@ -1188,11 +1221,18 @@ async fn issue_credential(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let issued_by =
-        match human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await {
-            Ok((_, _, principal_id)) => principal_id,
-            Err(error) => return fail(&prepared.request_id, error),
-        };
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::CredentialsManage,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     let principal = match parse_uuid(&body.principal_id) {
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
@@ -1204,8 +1244,8 @@ async fn issue_credential(
     match state
         .store
         .issue_credential(
+            proof,
             *workspace_id.as_bytes(),
-            issued_by,
             *principal.as_bytes(),
             scopes,
             body.expires_at,
@@ -1246,17 +1286,24 @@ async fn rotate_credential(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let actor =
-        match human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await {
-            Ok((_, _, principal_id)) => principal_id,
-            Err(error) => return fail(&prepared.request_id, error),
-        };
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::CredentialsManage,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     if !body.unknown.is_empty() {
         return fail(&prepared.request_id, IdentityError::InvalidRequest);
     }
     match state
         .store
-        .rotate_credential(*workspace_id.as_bytes(), actor, *credential_id.as_bytes())
+        .rotate_credential(proof, *workspace_id.as_bytes(), *credential_id.as_bytes())
         .await
     {
         Ok(issued) => ok_json(
@@ -1292,14 +1339,21 @@ async fn revoke_credential(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let actor =
-        match human_in_workspace(&state, &caller, workspace_id, Action::CredentialsManage).await {
-            Ok((_, _, principal_id)) => principal_id,
-            Err(error) => return fail(&prepared.request_id, error),
-        };
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::CredentialsManage,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     match state
         .store
-        .revoke_credential(*workspace_id.as_bytes(), actor, *credential_id.as_bytes())
+        .revoke_credential(proof, *workspace_id.as_bytes(), *credential_id.as_bytes())
         .await
     {
         Ok(row) => ok_json(
@@ -1333,16 +1387,23 @@ async fn create_project(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let owner =
-        match human_in_workspace(&state, &caller, workspace_id, Action::ProjectsManage).await {
-            Ok((_, _, principal_id)) => principal_id,
-            Err(error) => return fail(&prepared.request_id, error),
-        };
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::ProjectsManage,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     match state
         .store
         .create_project(
+            proof,
             *workspace_id.as_bytes(),
-            owner,
             body.name,
             body.visibility.unwrap_or_else(|| "restricted".into()),
             body.review_policy.to_string(),
@@ -1507,17 +1568,24 @@ async fn register_agent(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let owner =
-        match human_in_workspace(&state, &caller, workspace_id, Action::AgentsRegister).await {
-            Ok((_, _, principal_id)) => principal_id,
-            Err(error) => return fail(&prepared.request_id, error),
-        };
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &caller,
+        workspace_id,
+        Action::AgentsRegister,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return fail(&prepared.request_id, error),
+    };
     if let Err(error) = refuse_agent_authority(&mut body) {
         return fail(&prepared.request_id, error);
     }
     match state
         .store
-        .register_agent(*workspace_id.as_bytes(), owner, body.display_name, None)
+        .register_agent(proof, *workspace_id.as_bytes(), body.display_name, None)
         .await
     {
         Ok(row) => ok_json(&prepared.request_id, StatusCode::CREATED, agent_json(&row)),
@@ -1539,8 +1607,10 @@ async fn register_child(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let owner = match human_in_workspace(&state, &caller, workspace_id, Action::AgentsSpawn).await {
-        Ok((_, _, principal_id)) => principal_id,
+    let proof = match management_proof(&state, &headers, &caller, workspace_id, Action::AgentsSpawn)
+        .await
+    {
+        Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
     };
     if let Err(error) = refuse_agent_authority(&mut body) {
@@ -1549,8 +1619,8 @@ async fn register_child(
     match state
         .store
         .register_agent(
+            proof,
             *workspace_id.as_bytes(),
-            owner,
             body.display_name,
             Some(*agent_id.as_bytes()),
         )
@@ -1584,22 +1654,25 @@ async fn open_session(
     let Caller::Bearer {
         workspace_id: bound,
         principal_id,
-        token_id,
         kind: PrincipalKind::Agent,
         ..
-    } = caller
+    } = &caller
     else {
         return fail(&prepared.request_id, IdentityError::PermissionDenied);
     };
-    if bound != *workspace_id.as_bytes() || principal_id != *agent_id.as_bytes() {
+    if bound != workspace_id.as_bytes() || principal_id != agent_id.as_bytes() {
         return fail(&prepared.request_id, IdentityError::NotFound);
     }
+    let proof = match crate::task::proof_of(&caller, &headers) {
+        Ok(value) => value,
+        Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
+    };
     match state
         .store
         .open_session(
+            proof,
             *workspace_id.as_bytes(),
             *agent_id.as_bytes(),
-            token_id,
             body.negotiation.to_string(),
         )
         .await

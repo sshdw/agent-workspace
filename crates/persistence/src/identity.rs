@@ -6,7 +6,7 @@ use aw_application::{
         Login, MembershipRow, SessionOutcome, SessionRow, WorkspaceRow,
     },
     registry::{AgentRow, AgentSessionRow, RegistryStore},
-    task::{Proof, TaskFailure},
+    task::{Proof, ProofClass, TaskFailure},
     workspace::{
         CreateWorkspace, CredentialRow, GrantRow, InvitationIssued, InvitationRow,
         IssuedCredential, MemberRow, ProjectRow, WorkspaceStore,
@@ -153,7 +153,7 @@ async fn dummy_verify(password: String) -> Result<(), IdentityError> {
     Ok(())
 }
 
-fn proof(kind: CredentialKind) -> Result<OpaqueProof, IdentityError> {
+fn new_proof(kind: CredentialKind) -> Result<OpaqueProof, IdentityError> {
     OpaqueProof::generate(kind).map_err(|_| IdentityError::Unavailable)
 }
 
@@ -165,7 +165,7 @@ async fn insert_session(
     at: OffsetDateTime,
 ) -> Result<SessionOutcome, IdentityError> {
     let session_id = new_id()?;
-    let secret = proof(CredentialKind::WebSession)?;
+    let secret = new_proof(CredentialKind::WebSession)?;
     let digest = secret.digest();
     let expires = at + SESSION_ABSOLUTE;
     let idle = at + SESSION_IDLE;
@@ -225,6 +225,46 @@ async fn lock_clock(
     Ok(())
 }
 
+fn err_access(error: TaskFailure) -> IdentityError {
+    match error {
+        TaskFailure::InvalidCredential => IdentityError::InvalidCredential,
+        TaskFailure::PermissionDenied => IdentityError::PermissionDenied,
+        TaskFailure::NotFound => IdentityError::NotFound,
+        _ => IdentityError::Unavailable,
+    }
+}
+
+/// Begin a workspace mutation: authenticate the caller again under the workspace
+/// clock and authorize `action` on what is committed by then. Locks are taken in the
+/// order of `task::begin`: account and browser session, then clock, then bearer token.
+async fn begin_as(
+    pool: &PgPool,
+    proof: &Proof,
+    workspace_id: Uuid,
+    kind: PrincipalKind,
+    action: Action,
+) -> Result<(Transaction<'static, Postgres>, task::Access, OffsetDateTime), IdentityError> {
+    let (mut tx, access, at, _) = task::begin(pool, proof, workspace_id, true)
+        .await
+        .map_err(err_access)?;
+    if access.kind != kind || !access.allows(action) {
+        return Err(IdentityError::PermissionDenied);
+    }
+    // Loading a bearer token does not check whether its account is disabled.
+    let disabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM aw.human_users
+             WHERE user_id = $1 AND disabled_at IS NOT NULL)",
+    )
+    .bind(access.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(err_sql)?;
+    if disabled {
+        return Err(IdentityError::InvalidCredential);
+    }
+    Ok((tx, access, at))
+}
+
 /// Current authority over the grants of one project.
 struct GrantAuthority {
     actor: Uuid,
@@ -233,9 +273,9 @@ struct GrantAuthority {
     until: Option<OffsetDateTime>,
 }
 
-/// Authenticate the caller again under the workspace clock and require a workspace
-/// owner, or an admin designated on exactly this project by their own live, direct
-/// `projects.manage` grant. Everyone else sees an unknown project.
+/// Begin a grant write and require a workspace owner, or an admin designated on
+/// exactly this project by their own live, direct `projects.manage` grant. Everyone
+/// else sees an unknown project.
 async fn grant_authority(
     pool: &PgPool,
     proof: &Proof,
@@ -249,31 +289,15 @@ async fn grant_authority(
     ),
     IdentityError,
 > {
-    let (mut tx, access, at, _) =
-        task::begin(pool, proof, workspace_id, true)
-            .await
-            .map_err(|error| match error {
-                TaskFailure::InvalidCredential => IdentityError::InvalidCredential,
-                TaskFailure::PermissionDenied => IdentityError::PermissionDenied,
-                TaskFailure::NotFound => IdentityError::NotFound,
-                _ => IdentityError::Unavailable,
-            })?;
-    let role = access
-        .role
-        .filter(|_| access.kind == PrincipalKind::Human && access.allows(Action::ProjectsManage))
-        .ok_or(IdentityError::PermissionDenied)?;
-    // Loading a bearer token does not check whether its account is disabled.
-    let disabled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM aw.human_users
-             WHERE user_id = $1 AND disabled_at IS NOT NULL)",
+    let (mut tx, access, at) = begin_as(
+        pool,
+        proof,
+        workspace_id,
+        PrincipalKind::Human,
+        Action::ProjectsManage,
     )
-    .bind(access.user_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(err_sql)?;
-    if disabled {
-        return Err(IdentityError::InvalidCredential);
-    }
+    .await?;
+    let role = access.role.ok_or(IdentityError::PermissionDenied)?;
     let until = if role == Role::Owner {
         sqlx::query("SELECT 1 FROM aw.projects WHERE workspace_id = $1 AND project_id = $2")
             .bind(workspace_id)
@@ -885,16 +909,11 @@ impl WorkspaceStore for IdentityAdapter {
         let name = workspace_name(&command.name)
             .map_err(|_| IdentityError::InvalidRequest)?
             .to_owned();
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        sqlx::query("SELECT user_id FROM aw.human_users WHERE user_id = $1 FOR UPDATE")
-            .bind(uuid_of(command.user_id))
-            .fetch_optional(&mut *tx)
+        let (mut tx, account, at) = task::begin_account(&self.pool, &command.proof)
             .await
-            .map_err(err_sql)?
-            .ok_or(IdentityError::InvalidCredential)?;
-        let at = now(&mut tx).await?;
+            .map_err(err_access)?;
         let (workspace_id, _, revision) =
-            create_owned_workspace(&mut tx, uuid_of(command.user_id), "", &name, at).await?;
+            create_owned_workspace(&mut tx, account, "", &name, at).await?;
         tx.commit().await.map_err(err_sql)?;
         Ok(WorkspaceRow {
             workspace_id: bytes(workspace_id),
@@ -957,6 +976,7 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn patch_workspace(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         expected_revision: i64,
         name: String,
@@ -964,8 +984,14 @@ impl WorkspaceStore for IdentityAdapter {
         let name = workspace_name(&name)
             .map_err(|_| IdentityError::InvalidRequest)?
             .to_owned();
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let (mut tx, _, _) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::WorkspaceManage,
+        )
+        .await?;
         let row: Option<(i64, OffsetDateTime)> = sqlx::query_as(
             "SELECT revision, created_at FROM aw.workspaces WHERE workspace_id = $1 FOR UPDATE",
         )
@@ -1028,12 +1054,19 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn revoke_member(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         membership_id: [u8; 16],
         expected_revision: i64,
     ) -> Result<MemberRow, IdentityError> {
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let (mut tx, _, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::MembersManage,
+        )
+        .await?;
         let row: Option<(Uuid, String, String, i64, Option<OffsetDateTime>)> = sqlx::query_as(
             "SELECT m.principal_id, u.display_name, m.role, m.revision, m.removed_at
              FROM aw.memberships m
@@ -1066,7 +1099,6 @@ impl WorkspaceStore for IdentityAdapter {
         if workspace::last_owner_protected(owners as u32, role == "owner", None) {
             return Err(IdentityError::LastOwner);
         }
-        let at = now(&mut tx).await?;
         sqlx::query(
             "UPDATE aw.memberships SET removed_at = $3, revision = revision + 1
              WHERE workspace_id = $1 AND principal_id = $2",
@@ -1110,17 +1142,28 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn create_invitation(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        issued_by: [u8; 16],
         email: String,
         role: String,
     ) -> Result<InvitationIssued, IdentityError> {
         let login = login_key(&email).map_err(|_| IdentityError::InvalidRequest)?;
-        Role::parse(&role).ok_or(IdentityError::InvalidRequest)?;
-        let secret = proof(CredentialKind::Invitation)?;
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
-        let at = now(&mut tx).await?;
+        let invited = Role::parse(&role).ok_or(IdentityError::InvalidRequest)?;
+        let secret = new_proof(CredentialKind::Invitation)?;
+        let (mut tx, access, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::MembersManage,
+        )
+        .await?;
+        // Accepting an invitation ends in a web session, so issuing one requires one.
+        if access.class != ProofClass::WebSession
+            || !access.role.is_some_and(|role| role.may_invite(invited))
+        {
+            return Err(IdentityError::PermissionDenied);
+        }
         let invitation_id = new_id()?;
         let expires = at + INVITE_TTL;
         sqlx::query(
@@ -1131,7 +1174,7 @@ impl WorkspaceStore for IdentityAdapter {
         )
         .bind(uuid_of(workspace_id))
         .bind(invitation_id)
-        .bind(uuid_of(issued_by))
+        .bind(access.principal_id)
         .bind(&role)
         .bind(&login)
         .bind(secret.digest().as_storage_bytes().as_slice())
@@ -1193,11 +1236,18 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn revoke_invitation(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         invitation_id: [u8; 16],
     ) -> Result<InvitationRow, IdentityError> {
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let (mut tx, _, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::MembersManage,
+        )
+        .await?;
         let row: Option<(
             String,
             OffsetDateTime,
@@ -1218,7 +1268,6 @@ impl WorkspaceStore for IdentityAdapter {
         if accepted.is_some() || revoked.is_some() {
             return Err(IdentityError::Conflict);
         }
-        let at = now(&mut tx).await?;
         sqlx::query(
             "UPDATE aw.invitations SET revoked_at = $3 WHERE workspace_id = $1 AND invitation_id = $2",
         )
@@ -1240,18 +1289,23 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn issue_credential(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        issued_by: [u8; 16],
         principal_id: [u8; 16],
         scopes: Vec<String>,
         expires_at: String,
         previous_token: Option<[u8; 16]>,
     ) -> Result<IssuedCredential, IdentityError> {
         let mut expires = parse_time(&expires_at)?;
-        let secret = proof(CredentialKind::Bearer)?;
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
-        let at = now(&mut tx).await?;
+        let secret = new_proof(CredentialKind::Bearer)?;
+        let (mut tx, access, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::CredentialsManage,
+        )
+        .await?;
         if expires <= at || expires > at + TOKEN_MAX {
             return Err(IdentityError::InvalidRequest);
         }
@@ -1268,7 +1322,7 @@ impl WorkspaceStore for IdentityAdapter {
         let Some((kind, owner)) = target else {
             return Err(IdentityError::NotFound);
         };
-        if !may_issue_for(uuid_of(issued_by), uuid_of(principal_id), &kind, owner) {
+        if !may_issue_for(access.principal_id, uuid_of(principal_id), &kind, owner) {
             return Err(IdentityError::PermissionDenied);
         }
         if kind == "agent" {
@@ -1299,7 +1353,7 @@ impl WorkspaceStore for IdentityAdapter {
         .bind(uuid_of(workspace_id))
         .bind(token_id)
         .bind(uuid_of(principal_id))
-        .bind(uuid_of(issued_by))
+        .bind(access.principal_id)
         .bind(previous_token.map(uuid_of))
         .bind(secret.digest().as_storage_bytes().as_slice())
         .bind(sqlx::types::Json(scopes_json(&scopes)))
@@ -1321,12 +1375,18 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn revoke_credential(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        actor_principal: [u8; 16],
         credential_id: [u8; 16],
     ) -> Result<CredentialRow, IdentityError> {
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let (mut tx, access, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::CredentialsManage,
+        )
+        .await?;
         let row: Option<(
             Uuid,
             sqlx::types::Json<Value>,
@@ -1359,7 +1419,7 @@ impl WorkspaceStore for IdentityAdapter {
         )
         .bind(uuid_of(workspace_id))
         .bind(principal_id)
-        .bind(uuid_of(actor_principal))
+        .bind(access.principal_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(err_sql)?;
@@ -1367,7 +1427,6 @@ impl WorkspaceStore for IdentityAdapter {
             return Err(IdentityError::NotFound);
         }
         if revoked.is_none() {
-            let at = now(&mut tx).await?;
             sqlx::query(
                 "UPDATE aw.api_tokens SET revoked_at = $3
                  WHERE workspace_id = $1 AND api_token_id = $2 AND revoked_at IS NULL",
@@ -1392,13 +1451,19 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn rotate_credential(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        actor_principal: [u8; 16],
         credential_id: [u8; 16],
     ) -> Result<IssuedCredential, IdentityError> {
-        let secret = proof(CredentialKind::Bearer)?;
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let secret = new_proof(CredentialKind::Bearer)?;
+        let (mut tx, access, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::CredentialsManage,
+        )
+        .await?;
         let row: Option<(
             Uuid,
             sqlx::types::Json<Value>,
@@ -1431,10 +1496,9 @@ impl WorkspaceStore for IdentityAdapter {
         };
         // Rotation returns a new secret, so it has no workspace-owner override.
         // A foreign credential reads as unknown.
-        if !may_issue_for(uuid_of(actor_principal), principal_id, &kind, owner) {
+        if !may_issue_for(access.principal_id, principal_id, &kind, owner) {
             return Err(IdentityError::NotFound);
         }
-        let at = now(&mut tx).await?;
         if revoked.is_some() || expires <= at {
             return Err(IdentityError::Conflict);
         }
@@ -1470,7 +1534,7 @@ impl WorkspaceStore for IdentityAdapter {
         .bind(uuid_of(workspace_id))
         .bind(token_id)
         .bind(principal_id)
-        .bind(uuid_of(actor_principal))
+        .bind(access.principal_id)
         .bind(uuid_of(credential_id))
         .bind(secret.digest().as_storage_bytes().as_slice())
         .bind(ceiling)
@@ -1492,8 +1556,8 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn create_project(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        owner_principal: [u8; 16],
         name: String,
         visibility: String,
         review_policy: String,
@@ -1506,9 +1570,14 @@ impl WorkspaceStore for IdentityAdapter {
         } else {
             "restricted"
         };
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
-        let at = now(&mut tx).await?;
+        let (mut tx, access, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            Action::ProjectsManage,
+        )
+        .await?;
         let project_id = new_id()?;
         let policy: Value = serde_json::from_str(&review_policy).unwrap_or_else(|_| json!({}));
         sqlx::query(
@@ -1542,7 +1611,7 @@ impl WorkspaceStore for IdentityAdapter {
         .bind(uuid_of(workspace_id))
         .bind(new_id()?)
         .bind(project_id)
-        .bind(uuid_of(owner_principal))
+        .bind(access.principal_id)
         .bind(sqlx::types::Json(
             json!({"scopes": ["projects.read", "projects.manage"]}),
         ))
@@ -1684,23 +1753,34 @@ impl WorkspaceStore for IdentityAdapter {
 impl RegistryStore for IdentityAdapter {
     async fn register_agent(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        owner_principal: [u8; 16],
         display_name: String,
         parent_agent_id: Option<[u8; 16]>,
     ) -> Result<AgentRow, IdentityError> {
         let display = aw_domain::identity::display_name(&display_name)
             .map_err(|_| IdentityError::InvalidRequest)?
             .to_owned();
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
+        let action = if parent_agent_id.is_some() {
+            Action::AgentsSpawn
+        } else {
+            Action::AgentsRegister
+        };
+        let (mut tx, access, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Human,
+            action,
+        )
+        .await?;
         // A parent of another member, or one that may no longer act, reads as unknown.
         let parent = match parent_agent_id {
             Some(parent) => Some(
                 task::live_agent(&mut tx, uuid_of(workspace_id), uuid_of(parent))
                     .await
                     .map_err(err_sql)?
-                    .filter(|parent| parent.owner == uuid_of(owner_principal))
+                    .filter(|parent| parent.owner == access.principal_id)
                     .ok_or(IdentityError::NotFound)?,
             ),
             None => None,
@@ -1743,7 +1823,6 @@ impl RegistryStore for IdentityAdapter {
                 },
             )?;
         }
-        let at = now(&mut tx).await?;
         let lifetime = parent.map(|parent| {
             let day = at + Duration::hours(registry::CHILD_LIFETIME_HOURS);
             parent.until.map_or(day, |until| until.min(day))
@@ -1755,7 +1834,7 @@ impl RegistryStore for IdentityAdapter {
         )
         .bind(uuid_of(workspace_id))
         .bind(agent_id)
-        .bind(uuid_of(owner_principal))
+        .bind(access.principal_id)
         .bind(at)
         .execute(&mut *tx)
         .await
@@ -1779,7 +1858,7 @@ impl RegistryStore for IdentityAdapter {
         Ok(AgentRow {
             agent_id: bytes(agent_id),
             display_name: display,
-            owner_id: owner_principal,
+            owner_id: bytes(access.principal_id),
             parent_agent_id,
             revision: 1,
             lifecycle: "active".into(),
@@ -1789,32 +1868,22 @@ impl RegistryStore for IdentityAdapter {
 
     async fn open_session(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         agent_id: [u8; 16],
-        token_id: [u8; 16],
         capabilities: String,
     ) -> Result<AgentSessionRow, IdentityError> {
-        let mut tx = self.pool.begin().await.map_err(err_sql)?;
-        lock_clock(&mut tx, uuid_of(workspace_id)).await?;
-        let bound: Option<Uuid> = sqlx::query_scalar(
-            "SELECT principal_id FROM aw.api_tokens
-             WHERE workspace_id = $1 AND api_token_id = $2 AND principal_id = $3
-               AND revoked_at IS NULL AND expires_at > pg_catalog.now()",
+        let (mut tx, access, at) = begin_as(
+            &self.pool,
+            &proof,
+            uuid_of(workspace_id),
+            PrincipalKind::Agent,
+            Action::AgentsSession,
         )
-        .bind(uuid_of(workspace_id))
-        .bind(uuid_of(token_id))
-        .bind(uuid_of(agent_id))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(err_sql)?;
-        if bound.is_none() {
-            return Err(IdentityError::PermissionDenied);
+        .await?;
+        if access.principal_id != uuid_of(agent_id) {
+            return Err(IdentityError::NotFound);
         }
-        task::live_agent(&mut tx, uuid_of(workspace_id), uuid_of(agent_id))
-            .await
-            .map_err(err_sql)?
-            .ok_or(IdentityError::InvalidCredential)?;
-        let at = now(&mut tx).await?;
         let session_id = new_id()?;
         let manifest: Value = serde_json::from_str(&capabilities).unwrap_or_else(|_| json!({}));
         sqlx::query(
@@ -1826,7 +1895,7 @@ impl RegistryStore for IdentityAdapter {
         .bind(uuid_of(workspace_id))
         .bind(session_id)
         .bind(uuid_of(agent_id))
-        .bind(uuid_of(token_id))
+        .bind(access.token_id)
         .bind(sqlx::types::Json(manifest))
         .bind(at)
         .execute(&mut *tx)

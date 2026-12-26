@@ -84,7 +84,7 @@ def worker(account, workspace, name, scopes):
     expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
     agent = account.request(prefix + "/agents", {"display_name": name}, status=201)["agent_id"]
     issued = account.request(prefix + "/credentials", {
-        "principal_id": agent, "authority": {"scopes": scopes},
+        "principal_id": agent, "authority": {"scopes": ["agents.session", *scopes]},
         "expires_at": expiry.strftime("%Y-%m-%dT%H:%M:%S.000000Z")
     }, status=201)
     client = Client(account.cfg)
