@@ -2,6 +2,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationKind {
+    CreateWorkspace,
     CreateTask,
     ClaimTask,
     StartTask,
@@ -60,6 +61,7 @@ pub enum OperationKind {
 impl OperationKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::CreateWorkspace => "createWorkspace",
             Self::CreateTask => "createTask",
             Self::ClaimTask => "claimTask",
             Self::StartTask => "startTask",

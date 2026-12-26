@@ -5,7 +5,7 @@ use aw_application::{
         AcceptInvite, BearerPrincipal, Bootstrap, BootstrapOutcome, IdentityError, IdentityStore,
         Login, MembershipRow, SessionOutcome, SessionRow, WorkspaceRow,
     },
-    operation::OperationKind,
+    operation::{OperationKind, RECEIPT_DAYS},
     registry::{AgentRow, AgentSessionRow, RegistryStore},
     task::{Proof, ProofClass, TaskConflict, TaskFailure, TaskOutcome},
     workspace::{
@@ -514,6 +514,68 @@ async fn create_owned_workspace(
     Ok((workspace_id, principal_id, 1))
 }
 
+struct CreationReceipt {
+    fingerprint: Vec<u8>,
+    /// The created workspace and its current revision.
+    workspace: Option<(Uuid, i64)>,
+    succeeded: bool,
+    status: Option<i32>,
+    body: Option<Value>,
+    completed_at: OffsetDateTime,
+    expired: bool,
+}
+
+/// The receipt that `account` holds for `operation_id`. A caller who may no longer
+/// read the created workspace is refused before anything about the receipt is told.
+async fn creation_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    proof: &Proof,
+    account: Uuid,
+    operation_id: Uuid,
+    mut at: OffsetDateTime,
+) -> Result<Option<CreationReceipt>, TaskFailure> {
+    type Row = (
+        Vec<u8>,
+        Option<Uuid>,
+        String,
+        Option<i32>,
+        Option<Value>,
+        OffsetDateTime,
+        OffsetDateTime,
+        Option<OffsetDateTime>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT request_fingerprint, workspace_id, outcome, response_status, response_body,
+                completed_at, result_expires_at, compacted_at
+         FROM aw.workspace_creation_operations WHERE user_id = $1 AND operation_id = $2",
+    )
+    .bind(account)
+    .bind(operation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some((fingerprint, workspace_id, outcome, status, body, completed_at, expires, compacted)) =
+        row
+    else {
+        return Ok(None);
+    };
+    let mut workspace = None;
+    if let Some(workspace_id) = workspace_id {
+        let (decided, revision) = task::authorize_workspace(tx, proof, workspace_id).await?;
+        at = decided;
+        workspace = Some((workspace_id, revision));
+    }
+    Ok(Some(CreationReceipt {
+        fingerprint,
+        workspace,
+        succeeded: outcome == "succeeded",
+        status,
+        body,
+        completed_at,
+        expired: compacted.is_some() || expires <= at,
+    }))
+}
+
 async fn audit(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Option<Uuid>,
@@ -999,25 +1061,111 @@ impl IdentityStore for IdentityAdapter {
 }
 
 impl WorkspaceStore for IdentityAdapter {
-    async fn create_workspace(
-        &self,
-        command: CreateWorkspace,
-    ) -> Result<WorkspaceRow, IdentityError> {
-        let name = workspace_name(&command.name)
-            .map_err(|_| IdentityError::InvalidRequest)?
-            .to_owned();
-        let (mut tx, account, at) = task::begin_account(&self.pool, &command.proof)
+    async fn create_workspace(&self, command: CreateWorkspace) -> Result<TaskOutcome, TaskFailure> {
+        let name = workspace_name(&command.name).map_err(|_| TaskFailure::InvalidRequest)?;
+        let operation_id = uuid_of(command.operation_id);
+        let digest = task::fingerprint(
+            OperationKind::CreateWorkspace.as_str(),
+            &json!({ "name": name }),
+        )?;
+        let (mut tx, account, at) = task::begin_account(&self.pool, &command.proof, true).await?;
+        // The contract gives this operation no 404, so a lost workspace is a denial.
+        let prior = creation_receipt(&mut tx, &command.proof, account, operation_id, at)
             .await
-            .map_err(err_access)?;
-        let (workspace_id, _, revision) =
-            create_owned_workspace(&mut tx, account, "", &name, at).await?;
-        tx.commit().await.map_err(err_sql)?;
-        Ok(WorkspaceRow {
-            workspace_id: bytes(workspace_id),
-            name,
-            revision,
-            role: "owner",
-            created_at: ts(at),
+            .map_err(|error| match error {
+                TaskFailure::NotFound => TaskFailure::PermissionDenied,
+                other => other,
+            })?;
+        if let Some(prior) = prior {
+            if !task::same_bytes(&prior.fingerprint, &digest) {
+                return Err(TaskFailure::Conflict(TaskConflict::Idempotency));
+            }
+            let (false, Some(status), Some(body)) = (prior.expired, prior.status, prior.body)
+            else {
+                return Err(TaskFailure::Gone("idempotency_expired"));
+            };
+            let outcome = TaskOutcome {
+                status: u16::try_from(status).map_err(|_| TaskFailure::Unavailable)?,
+                body_json: body.to_string(),
+                replay: true,
+            };
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(outcome);
+        }
+        let (workspace_id, principal_id, revision) =
+            create_owned_workspace(&mut tx, account, "", name, at)
+                .await
+                .map_err(|_| TaskFailure::Unavailable)?;
+        let body = json!({
+            "workspace_id": workspace_id,
+            "name": name,
+            "revision": revision.to_string(),
+            "role": "owner",
+            "created_at": ts(at),
+        });
+        sqlx::query(
+            "INSERT INTO aw.workspace_creation_operations (
+                user_id, operation_id, request_fingerprint, workspace_id, creator_principal_id,
+                outcome, response_status, response_body, completed_at, result_expires_at
+             ) VALUES ($1, $2, $3, $4, $5, 'succeeded', 201, $6, $7, $8)",
+        )
+        .bind(account)
+        .bind(operation_id)
+        .bind(digest.as_slice())
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(&body)
+        .bind(at)
+        .bind(at + Duration::days(RECEIPT_DAYS))
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        tx.commit().await.map_err(task::unavailable)?;
+        Ok(TaskOutcome {
+            status: 201,
+            body_json: body.to_string(),
+            replay: false,
+        })
+    }
+
+    async fn workspace_creation(
+        &self,
+        proof: Proof,
+        operation_id: [u8; 16],
+    ) -> Result<TaskOutcome, TaskFailure> {
+        let operation_id = uuid_of(operation_id);
+        // A creation in progress holds the account, so this waits for its outcome and
+        // never has a pending one to report.
+        let (mut tx, account, at) = task::begin_account(&self.pool, &proof, false).await?;
+        let receipt = creation_receipt(&mut tx, &proof, account, operation_id, at)
+            .await?
+            .ok_or(TaskFailure::NotFound)?;
+        if receipt.expired {
+            return Err(TaskFailure::Gone("idempotency_expired"));
+        }
+        let mut document = json!({
+            "operation_id": operation_id,
+            "operation_type": OperationKind::CreateWorkspace.as_str(),
+            "status": if receipt.succeeded { "committed" } else { "rejected" },
+            "created_at": ts(receipt.completed_at),
+        });
+        if let Some((id, revision)) = receipt.workspace {
+            document["target"] =
+                json!({ "kind": "workspace", "id": id, "revision": revision.to_string() });
+        }
+        if !receipt.succeeded
+            && let Some(code) = receipt
+                .body
+                .as_ref()
+                .and_then(|body| body.pointer("/error/code"))
+        {
+            document["outcome_code"] = code.clone();
+        }
+        tx.commit().await.map_err(task::unavailable)?;
+        Ok(TaskOutcome {
+            status: 200,
+            body_json: document.to_string(),
+            replay: false,
         })
     }
 

@@ -10,6 +10,8 @@ use crate::{
 #[derive(Debug)]
 pub struct CreateWorkspace {
     pub proof: Proof,
+    /// Scoped to the account: no workspace exists yet.
+    pub operation_id: [u8; 16],
     pub name: String,
 }
 
@@ -65,7 +67,14 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
     fn create_workspace(
         &self,
         command: CreateWorkspace,
-    ) -> impl Future<Output = Result<WorkspaceRow, IdentityError>> + Send;
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// The receipt of the caller's own `create_workspace`, by its operation ID.
+    fn workspace_creation(
+        &self,
+        proof: Proof,
+        operation_id: [u8; 16],
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn get_workspace(
         &self,
