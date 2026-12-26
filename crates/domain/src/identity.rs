@@ -159,6 +159,10 @@ pub fn workspace_name(value: &str) -> Result<&str, IdentityValidation> {
     bounded_name(value, IdentityValidation::InvalidName)
 }
 
+pub fn group_name(value: &str) -> Result<&str, IdentityValidation> {
+    bounded_name(value, IdentityValidation::InvalidName)
+}
+
 fn bounded_name(value: &str, error: IdentityValidation) -> Result<&str, IdentityValidation> {
     let len = value.chars().count();
     if value.is_empty()

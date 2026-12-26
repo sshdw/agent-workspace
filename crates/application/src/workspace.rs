@@ -4,13 +4,22 @@ use std::future::Future;
 
 use crate::{
     identity::{IdentityError, WorkspaceRow},
-    task::Proof,
+    task::{Proof, TaskFailure, TaskOutcome},
 };
 
 #[derive(Debug)]
 pub struct CreateWorkspace {
     pub proof: Proof,
     pub name: String,
+}
+
+pub struct CreateGroup {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub name: String,
+    /// A set: the order carries no meaning.
+    pub member_principal_ids: Vec<[u8; 16]>,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +97,13 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
         workspace_id: [u8; 16],
         invitation_id: [u8; 16],
     ) -> impl Future<Output = Result<InvitationRow, IdentityError>> + Send;
+
+    /// Requires a current workspace owner. Every named member must hold a current
+    /// membership of this workspace.
+    fn create_group(
+        &self,
+        command: CreateGroup,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn issue_credential(
         &self,

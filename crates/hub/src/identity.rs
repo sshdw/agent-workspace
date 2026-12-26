@@ -5,23 +5,25 @@ use aw_application::{
     },
     registry::RegistryStore,
     task::Proof,
-    workspace::WorkspaceStore,
+    workspace::{CreateGroup, WorkspaceStore},
 };
 use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
 use aw_domain::workspace::Role;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::{
+    artifact::{canonical_id, object_body},
     config::IdentitySettings,
     health::{self, REQUEST_ID_HEADER, VERSION, VERSION_HEADER, with_headers},
 };
@@ -1205,6 +1207,55 @@ async fn revoke_invitation(
         ),
         Err(error) => fail(&prepared.request_id, error),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupBody {
+    name: String,
+    #[serde(default, deserialize_with = "canonical_ids")]
+    member_principal_ids: Vec<Uuid>,
+}
+
+fn canonical_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Uuid>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|text| canonical_id(text))
+        .collect()
+}
+
+pub(crate) async fn create_group(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: GroupBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .create_group(CreateGroup {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                name: body.name,
+                member_principal_ids: body
+                    .member_principal_ids
+                    .iter()
+                    .map(|id| *id.as_bytes())
+                    .collect(),
+            })
+            .await,
+    )
 }
 
 async fn issue_credential(

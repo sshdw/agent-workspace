@@ -5,15 +5,16 @@ use aw_application::{
         AcceptInvite, BearerPrincipal, Bootstrap, BootstrapOutcome, IdentityError, IdentityStore,
         Login, MembershipRow, SessionOutcome, SessionRow, WorkspaceRow,
     },
+    operation::OperationKind,
     registry::{AgentRow, AgentSessionRow, RegistryStore},
-    task::{Proof, ProofClass, TaskFailure},
+    task::{Proof, ProofClass, TaskFailure, TaskOutcome},
     workspace::{
-        CreateWorkspace, CredentialRow, GrantRow, InvitationIssued, InvitationRow,
+        CreateGroup, CreateWorkspace, CredentialRow, GrantRow, InvitationIssued, InvitationRow,
         IssuedCredential, MemberRow, ProjectRow, WorkspaceStore,
     },
 };
 use aw_domain::{
-    identity::{Action, PrincipalKind, display_name, login_key, workspace_name},
+    identity::{Action, PrincipalKind, display_name, group_name, login_key, workspace_name},
     registry::{self, LineageError},
     workspace::{self, Role},
 };
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     credential::{CredentialKind, OpaqueProof, PasswordRecord},
+    mutate::{self, Mutation},
     task::{self, disclosure::action_list_only},
 };
 
@@ -33,6 +35,7 @@ const SESSION_IDLE: Duration = Duration::minutes(30);
 const SESSION_ABSOLUTE: Duration = Duration::hours(12);
 const INVITE_TTL: Duration = Duration::hours(24);
 const TOKEN_MAX: Duration = Duration::days(30);
+const GROUP_MEMBERS_MAX: usize = 100;
 
 #[derive(Clone)]
 pub struct IdentityAdapter {
@@ -1285,6 +1288,115 @@ impl WorkspaceStore for IdentityAdapter {
             expires_at: ts(expires),
             status: "revoked",
         })
+    }
+
+    async fn create_group(&self, command: CreateGroup) -> Result<TaskOutcome, TaskFailure> {
+        let name = group_name(&command.name).map_err(|_| TaskFailure::InvalidRequest)?;
+        let mut members: Vec<Uuid> = command
+            .member_principal_ids
+            .into_iter()
+            .map(uuid_of)
+            .collect();
+        members.sort_unstable();
+        if members.len() > GROUP_MEMBERS_MAX || members.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let digest = task::fingerprint(
+            OperationKind::CreateGroup.as_str(),
+            &json!({ "name": name, "member_principal_ids": members }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        // `allows` judges an agent by its owner, but no agent manages members.
+        if access.kind != PrincipalKind::Human || !access.allows(Action::MembersManage) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        // The check above is all the authority a group takes, so it covers a replay too.
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        // Removing a member takes the workspace clock, which this transaction holds.
+        let current: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.memberships m
+             JOIN aw.principals p ON p.workspace_id = m.workspace_id
+                AND p.principal_id = m.principal_id
+             WHERE m.workspace_id = $1 AND m.principal_id = ANY($2)
+               AND m.removed_at IS NULL AND p.disabled_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(&members)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if usize::try_from(current) != Ok(members.len()) {
+            return Err(TaskFailure::Unprocessable("invalid_reference"));
+        }
+        let group_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.workspace_groups (workspace_id, group_id, name, revision)
+             VALUES ($1, $2, $3, 1)",
+        )
+        .bind(workspace_id)
+        .bind(group_id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.workspace_group_members (workspace_id, group_id, principal_id, added_at)
+             SELECT $1, $2, member, $4 FROM unnest($3::uuid[]) AS member",
+        )
+        .bind(workspace_id)
+        .bind(group_id)
+        .bind(&members)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.workspace_objects (workspace_id, object_id, object_type)
+             VALUES ($1, $2, 'group')",
+        )
+        .bind(workspace_id)
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        // No message addresses a new group yet, so nobody's visible set changes and the
+        // authorization epoch stays.
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::CreateGroup,
+                fingerprint: &digest,
+                target_type: "group",
+                target_id: group_id,
+                project_id: None,
+                status: 201,
+                body: json!({
+                    "group_id": group_id,
+                    "name": name,
+                    "revision": "1",
+                    "member_principal_ids": members,
+                }),
+                succeeded: true,
+                action: Action::MembersManage.scope(),
+                version: 1,
+                reason: None,
+                event_type: Some("group.changed"),
+                change: "created",
+            },
+            at,
+        )
+        .await
     }
 
     async fn issue_credential(
