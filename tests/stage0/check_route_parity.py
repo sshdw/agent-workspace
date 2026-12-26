@@ -190,7 +190,6 @@ KNOWN_MISSING = {
     ("listIntegrations", "GET", "/v1/workspaces/{workspace_id}/integrations"): 'P1.5',
     ("listMessages", "GET", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',
     ("listProjectGrants", "GET", "/v1/workspaces/{workspace_id}/projects/{project_id}/grants"): 'TASK-02-IDENTITY',
-    ("listSubscriptions", "GET", "/v1/workspaces/{workspace_id}/subscriptions"): 'TASK-05-RELIABILITY',
     ("listTaskLocks", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
     ("listTimeline", "GET", "/v1/workspaces/{workspace_id}/timeline"): 'P1.5',
     ("markInboxDelivered", "POST", "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/delivered"): 'TASK-05-RELIABILITY',

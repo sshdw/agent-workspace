@@ -282,6 +282,7 @@ pub enum TaskCollection {
         project_id: Option<[u8; 16]>,
     },
     Groups,
+    Subscriptions,
     Credentials,
     Artifacts {
         project_id: Option<[u8; 16]>,
