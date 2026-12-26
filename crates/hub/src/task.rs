@@ -18,7 +18,7 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,6 +50,14 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/groups",
             get(list_groups).post(identity::create_group),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/groups/{group_id}",
+            patch(identity::update_group),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/groups/{group_id}/archive",
+            post(identity::archive_group),
         )
         .route(
             "/v1/workspaces/{workspace_id}/subscriptions",

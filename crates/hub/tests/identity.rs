@@ -178,6 +178,13 @@ impl Hub {
             .header("Content-Type", "application/json")
     }
 
+    fn patch(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .patch(format!("{}{path}", self.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+    }
+
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
             .get(format!("{}{path}", self.base))
@@ -1376,6 +1383,744 @@ impl GrantCheck<'_> {
             StatusCode::CREATED,
         )
         .await;
+        self.sql(ADMIN, &steward.principal).await;
+    }
+
+    fn regroup(
+        &self,
+        who: &Person,
+        group: &str,
+        key: Uuid,
+        body: &Value,
+    ) -> reqwest::RequestBuilder {
+        self.hub
+            .patch(&format!("/v1/workspaces/{}/groups/{group}", self.workspace))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &who.cookie)
+            .header("X-AW-CSRF", &who.csrf)
+            .header("Idempotency-Key", key.to_string())
+            .json(body)
+    }
+
+    fn retire(
+        &self,
+        who: &Person,
+        group: &str,
+        key: Uuid,
+        body: &Value,
+    ) -> reqwest::RequestBuilder {
+        self.signed(who, &format!("/groups/{group}/archive"), body.clone())
+            .header("Idempotency-Key", key.to_string())
+    }
+
+    /// Everything that a group write may change, in one comparable value.
+    async fn group_state(&self) -> Value {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                'groups', (SELECT jsonb_agg(to_jsonb(g) ORDER BY group_id)
+                    FROM aw.workspace_groups g),
+                'members', (SELECT jsonb_agg(to_jsonb(m) ORDER BY group_id, principal_id)
+                    FROM aw.workspace_group_members m),
+                'objects', (SELECT jsonb_agg(to_jsonb(o) ORDER BY object_id)
+                    FROM aw.workspace_objects o WHERE object_type = 'group'),
+                'operations', (SELECT count(*) FROM aw.operations),
+                'audit', (SELECT count(*) FROM aw.audit_records),
+                'events', (SELECT count(*) FROM aw.outbox_events),
+                'epoch', (SELECT authz_epoch FROM aw.workspace_clocks
+                    WHERE workspace_id = $1::uuid))",
+        )
+        .bind(self.workspace)
+        .fetch_one(self.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn epoch(&self) -> i64 {
+        self.state().await.3
+    }
+
+    /// Who may edit or archive a group, what that does to the messages sent to it, and
+    /// what a retry returns.
+    async fn group_lifecycle(&self) {
+        const OWNER: &str =
+            "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
+        const ADMIN: &str =
+            "UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid";
+        const REMOVE: &str = "UPDATE aw.memberships SET removed_at = clock_timestamp()
+            WHERE principal_id = $1::uuid";
+        const REJOIN: &str =
+            "UPDATE aw.memberships SET removed_at = NULL WHERE principal_id = $1::uuid";
+        const STOP: &str = "UPDATE aw.agents SET lifecycle = 'stopped' WHERE agent_id = $1::uuid";
+        const RAISE: &str =
+            "UPDATE aw.workspace_groups SET revision = revision + 1 WHERE group_id = $1::uuid";
+
+        let (owner, steward, peer, reader) = (&self.owner, &self.steward, &self.peer, &self.reader);
+        let workspace = Uuid::parse_str(self.workspace).unwrap();
+        let new = Uuid::new_v4;
+        let ok = StatusCode::OK;
+        let conflict = StatusCode::CONFLICT;
+        let forbidden = StatusCode::FORBIDDEN;
+        let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+        let sorted = |ids: &[&str]| {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            json!(ids)
+        };
+        let made = async |who: &Person, name: &str, members: &[&str]| {
+            let body = json!({ "name": name, "member_principal_ids": members });
+            let response = self.group(who, new(), &body).send().await.unwrap();
+            let group = json_ok(response, StatusCode::CREATED).await;
+            group["group_id"].as_str().unwrap().to_owned()
+        };
+        let edit = async |who: &Person, group: &str, body: Value| {
+            let response = self.regroup(who, group, new(), &body).send().await.unwrap();
+            assert!(response.headers().get("idempotent-replay").is_none());
+            json_ok(response, ok).await
+        };
+        let stored = async |group: &str| -> Value {
+            sqlx::query_scalar(
+                "SELECT COALESCE(jsonb_agg(principal_id ORDER BY principal_id), '[]')
+                 FROM aw.workspace_group_members WHERE workspace_id = $1 AND group_id = $2::uuid",
+            )
+            .bind(workspace)
+            .bind(group)
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+        let listed = async |group: &str| -> Option<Value> {
+            let url = format!("/v1/workspaces/{}/groups?limit=200", self.workspace);
+            let request = self.hub.get(&url).header("Cookie", &reader.cookie);
+            let page = json_ok(request.send().await.unwrap(), ok).await;
+            let items = page["items"].as_array().unwrap();
+            items.iter().find(|item| item["group_id"] == group).cloned()
+        };
+        // The newest event and audit record of a group: change, version, reason, actor.
+        let recorded = async |group: &str| -> Value {
+            sqlx::query_scalar(
+                "SELECT jsonb_build_array(
+                    (SELECT jsonb_build_array(event_type, payload, aggregate_version,
+                                              actor_principal_id, project_id)
+                     FROM aw.outbox_events WHERE workspace_id = $1 AND aggregate_type = 'group'
+                       AND aggregate_id = $2::uuid ORDER BY aggregate_version DESC LIMIT 1),
+                    (SELECT jsonb_build_array(action, result, target_version, reason,
+                                              actor_principal_id, project_id)
+                     FROM aw.audit_records WHERE workspace_id = $1 AND target_type = 'group'
+                       AND target_id = $2::uuid ORDER BY target_version DESC LIMIT 1))",
+            )
+            .bind(workspace)
+            .bind(group)
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+
+        // Two messages to one group and one to another, each with an inbox item. The
+        // peer joins later, so no snapshot names them.
+        let group = made(owner, "desk", &[&owner.principal, &reader.principal]).await;
+        let other = made(owner, "other desk", &[&reader.principal]).await;
+        let mut sent = Vec::new();
+        for target in [&group, &group, &other] {
+            let (message, item) = (new(), new());
+            for sql in [
+                "INSERT INTO aw.messages (workspace_id, message_id, author_principal_id, audience,
+                                          kind, body, created_at)
+                 SELECT $1, $2, $5::uuid, 'addressed', 'text', 'hello', clock_timestamp()
+                 WHERE $3::uuid IS NOT NULL AND $4::uuid IS NOT NULL AND $6::uuid IS NOT NULL",
+                "INSERT INTO aw.message_recipient_groups (workspace_id, message_id, group_id)
+                 SELECT $1, $2, $3::uuid
+                 WHERE $4::uuid IS NOT NULL AND $5::uuid IS NOT NULL AND $6::uuid IS NOT NULL",
+                "INSERT INTO aw.message_group_recipient_snapshots
+                    (workspace_id, message_id, group_id, recipient_principal_id)
+                 SELECT $1, $2, $3::uuid, $4::uuid
+                 WHERE $5::uuid IS NOT NULL AND $6::uuid IS NOT NULL",
+                "INSERT INTO aw.inbox_items (workspace_id, recipient_principal_id, inbox_item_id,
+                                             kind, message_id, dedup_key, created_at)
+                 SELECT $1, $4::uuid, $6, 'notification', $2, $6::text, clock_timestamp()
+                 WHERE $3::uuid IS NOT NULL AND $5::uuid IS NOT NULL",
+            ] {
+                sqlx::query(sql)
+                    .bind(workspace)
+                    .bind(message)
+                    .bind(target)
+                    .bind(&reader.principal)
+                    .bind(&owner.principal)
+                    .bind(item)
+                    .execute(self.admin)
+                    .await
+                    .unwrap();
+            }
+            sent.push((message.to_string(), item.to_string()));
+        }
+        let read = |who: &Person, path: String| {
+            let request = self
+                .hub
+                .get(&format!("/v1/workspaces/{}{path}", self.workspace))
+                .header("Cookie", &who.cookie);
+            async move { request.send().await.unwrap() }
+        };
+        // Which of the three messages the reader sees, in the history, alone and in the inbox.
+        let sees = async |expected: [bool; 3]| {
+            let history = json_ok(read(reader, "/messages?limit=200".to_owned()).await, ok).await;
+            let inbox = json_ok(read(reader, "/inbox?limit=200".to_owned()).await, ok).await;
+            let has = |page: &Value, key: &str, id: &str| {
+                let items = page["items"].as_array().unwrap();
+                items.iter().any(|item| item[key] == id)
+            };
+            for ((message, item), expected) in sent.iter().zip(expected) {
+                assert_eq!(has(&history, "message_id", message), expected);
+                assert_eq!(has(&inbox, "inbox_item_id", item), expected);
+                let single = read(reader, format!("/messages/{message}")).await;
+                let status = if expected { ok } else { StatusCode::NOT_FOUND };
+                assert_eq!(single.status(), status);
+            }
+        };
+        let cursors = async || {
+            let mut out = Vec::new();
+            for path in ["/messages", "/inbox"] {
+                let page = json_ok(read(reader, format!("{path}?limit=1")).await, ok).await;
+                let next = page["next_cursor"].as_str().unwrap();
+                out.push(format!("{path}?limit=1&page_cursor={next}"));
+            }
+            out
+        };
+        let retired = async |cursors: Vec<String>| {
+            for cursor in cursors {
+                json_error(read(reader, cursor).await, conflict, "scope_changed").await;
+            }
+        };
+        sees([true; 3]).await;
+
+        // A new name leaves the members, what they see and their cursors alone. The
+        // answer does not name members that the caller did not name.
+        let (epoch, held) = (self.epoch().await, cursors().await);
+        let renamed = edit(
+            owner,
+            &group,
+            json!({ "expected_revision": "1", "name": "front desk" }),
+        )
+        .await;
+        assert_eq!(
+            renamed,
+            json!({ "group_id": group, "name": "front desk", "revision": "2" })
+        );
+        let both = sorted(&[&owner.principal, &reader.principal]);
+        assert_eq!(stored(&group).await, both);
+        assert_eq!(listed(&group).await, Some(renamed));
+        assert_eq!(self.epoch().await, epoch);
+        for cursor in held {
+            json_ok(read(reader, cursor).await, ok).await;
+        }
+        assert_eq!(
+            recorded(&group).await,
+            json!([
+                ["group.changed", { "change": "updated" }, 2, owner.principal, null],
+                ["members.manage", "succeeded", 2, null, owner.principal, null]
+            ])
+        );
+        // The same set again changes nobody's access, and keeps when each one joined.
+        let joined = self.group_state().await["members"].clone();
+        let same = edit(
+            owner,
+            &group,
+            json!({ "expected_revision": "2",
+                "member_principal_ids": [both[1], both[0]] }),
+        )
+        .await;
+        assert_eq!(
+            same,
+            json!({ "group_id": group, "name": "front desk", "revision": "3",
+                "member_principal_ids": both })
+        );
+        assert_eq!(self.group_state().await["members"], joined);
+        assert_eq!(self.epoch().await, epoch);
+        // An edit may name nothing to change.
+        let nothing = edit(owner, &group, json!({ "expected_revision": "3" })).await;
+        assert_eq!(
+            nothing,
+            json!({ "group_id": group, "name": "front desk", "revision": "4" })
+        );
+        assert_eq!(stored(&group).await, both);
+
+        // Leaving hides the messages to that group only, and retires open cursors.
+        let held = cursors().await;
+        let without = edit(
+            owner,
+            &group,
+            json!({ "expected_revision": "4", "name": "desk",
+                "member_principal_ids": [peer.principal, owner.principal] }),
+        )
+        .await;
+        let swapped = sorted(&[&owner.principal, &peer.principal]);
+        assert_eq!(
+            without,
+            json!({ "group_id": group, "name": "desk", "revision": "5",
+                "member_principal_ids": swapped })
+        );
+        assert_eq!(stored(&group).await, swapped);
+        assert_eq!(self.epoch().await, epoch + 1);
+        retired(held).await;
+        sees([false, false, true]).await;
+        // Joining later does not open what was sent before.
+        for (message, _) in &sent[..2] {
+            let response = read(peer, format!("/messages/{message}")).await;
+            json_error(response, StatusCode::NOT_FOUND, "not_found").await;
+        }
+        // Coming back does, for whoever the message was sent to.
+        let back = json!({ "expected_revision": "5",
+            "member_principal_ids": [reader.principal] });
+        edit(owner, &group, back).await;
+        assert_eq!(self.epoch().await, epoch + 2);
+        sees([true; 3]).await;
+        let held = cursors().await;
+        let emptied = json!({ "expected_revision": "6", "member_principal_ids": [] });
+        let emptied = edit(owner, &group, emptied).await;
+        assert_eq!(emptied["member_principal_ids"], json!([]));
+        assert_eq!(stored(&group).await, json!([]));
+        assert_eq!(self.epoch().await, epoch + 3);
+        retired(held).await;
+        sees([false, false, true]).await;
+        let back = json!({ "expected_revision": "7",
+            "member_principal_ids": [reader.principal, peer.principal] });
+        edit(owner, &group, back).await;
+        sees([true; 3]).await;
+
+        // Whoever is added must qualify as for a new group. Whoever stays need not: they
+        // stay if named, also an agent the caller cannot read, and leave if not.
+        self.sql(OWNER, &steward.principal).await;
+        let agent = self.agent(steward, None).await;
+        let desk = made(steward, "mixed", &[&agent, &peer.principal]).await;
+        let reference = "invalid_reference";
+        let naming = |who: &Person, group: &str, revision: &str, members: &[&str]| {
+            self.regroup(
+                who,
+                group,
+                new(),
+                &json!({ "expected_revision": revision, "member_principal_ids": members }),
+            )
+        };
+        let unknown = new().to_string();
+        let before = self.group_state().await;
+        self.refuse(
+            unprocessable,
+            reference,
+            vec![
+                (
+                    "unknown",
+                    naming(owner, &group, "8", &[&unknown, &reader.principal]),
+                ),
+                (
+                    "another owner's agent",
+                    naming(owner, &group, "8", &[&agent]),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(self.group_state().await, before);
+        self.sql(REMOVE, &peer.principal).await;
+        self.sql(STOP, &agent).await;
+        let grown = [&agent, &peer.principal, &reader.principal].map(String::as_str);
+        let response = naming(owner, &desk, "1", &grown).send().await.unwrap();
+        let kept = json_ok(response, ok).await;
+        assert_eq!(kept["member_principal_ids"], sorted(&grown));
+        assert_eq!(stored(&desk).await, sorted(&grown));
+        json_ok(
+            naming(steward, &desk, "2", &[&reader.principal])
+                .send()
+                .await
+                .unwrap(),
+            ok,
+        )
+        .await;
+        let before = self.group_state().await;
+        self.refuse(
+            unprocessable,
+            reference,
+            vec![
+                ("stopped agent", naming(steward, &desk, "3", &[&agent])),
+                (
+                    "removed member",
+                    naming(owner, &desk, "3", &[&peer.principal]),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(self.group_state().await, before);
+        self.sql(REJOIN, &peer.principal).await;
+
+        // Archiving takes the group from the list, the inbox and the messages. Its
+        // members and messages stay on record, and its author keeps the message.
+        let (epoch, held) = (self.epoch().await, cursors().await);
+        let members = stored(&group).await;
+        let key = new();
+        let wanted = json!({ "expected_revision": "8", "reason": "desk closed" });
+        let response = self.retire(owner, &group, key, &wanted).send().await;
+        let archived = json_ok(response.unwrap(), ok).await;
+        let at = archived["archived_at"].as_str().unwrap();
+        assert_eq!(
+            archived,
+            json!({ "group_id": group, "name": "desk", "revision": "9", "archived_at": at })
+        );
+        let marked: (bool, bool, i64) = sqlx::query_as(
+            "SELECT g.archived_at = $3::timestamptz, o.archived_at = $3::timestamptz, g.revision
+             FROM aw.workspace_groups g JOIN aw.workspace_objects o
+               ON o.workspace_id = g.workspace_id AND o.object_id = g.group_id
+              AND o.object_type = 'group'
+             WHERE g.workspace_id = $1 AND g.group_id = $2::uuid",
+        )
+        .bind(workspace)
+        .bind(&group)
+        .bind(at)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(marked, (true, true, 9));
+        assert_eq!(
+            recorded(&group).await,
+            json!([
+                ["group.changed", { "change": "updated" }, 9, owner.principal, null],
+                ["members.manage", "succeeded", 9, "desk closed", owner.principal, null]
+            ])
+        );
+        assert_eq!(stored(&group).await, members);
+        assert_eq!(listed(&group).await, None);
+        assert_eq!(self.epoch().await, epoch + 1);
+        retired(held).await;
+        sees([false, false, true]).await;
+        json_ok(read(owner, format!("/messages/{}", sent[0].0)).await, ok).await;
+
+        // An archived group is gone for every write, whatever its revision.
+        let foreign: (String, String) = sqlx::query_as(
+            "WITH made AS (
+                INSERT INTO aw.workspace_groups (workspace_id, group_id, name)
+                SELECT workspace_id, $2, 'foreign' FROM aw.workspaces
+                WHERE workspace_id <> $1 LIMIT 1 RETURNING workspace_id, group_id
+             ) SELECT workspace_id::text, group_id::text FROM made",
+        )
+        .bind(workspace)
+        .bind(new())
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        let before = self.group_state().await;
+        let rename = |revision: &str| json!({ "expected_revision": revision, "name": "late" });
+        let close = |revision: &str| json!({ "expected_revision": revision, "reason": "late" });
+        self.conceal(vec![
+            (
+                "edit archived",
+                self.regroup(owner, &group, new(), &rename("9")),
+            ),
+            (
+                "edit archived, stale",
+                self.regroup(owner, &group, new(), &rename("1")),
+            ),
+            (
+                "archive again",
+                self.retire(owner, &group, new(), &close("9")),
+            ),
+            (
+                "edit unknown",
+                self.regroup(owner, &unknown, new(), &rename("1")),
+            ),
+            (
+                "archive unknown",
+                self.retire(owner, &unknown, new(), &close("1")),
+            ),
+            (
+                "edit foreign",
+                self.regroup(owner, &foreign.1, new(), &rename("1")),
+            ),
+            (
+                "archive foreign",
+                self.retire(owner, &foreign.1, new(), &close("1")),
+            ),
+        ])
+        .await;
+
+        // A key returns what it did once, and is bound to all it asked for.
+        let again = self
+            .retire(owner, &group, key, &wanted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(again, ok).await, archived);
+        assert_eq!(self.group_state().await, before);
+        let key = new();
+        let team = made(steward, "team", &[]).await;
+        let [low, high] = {
+            let mut ids = [&owner.principal, &reader.principal];
+            ids.sort_unstable();
+            ids
+        };
+        let wanted = json!({ "expected_revision": "1", "member_principal_ids": [low, high] });
+        let turned = json!({ "expected_revision": "1", "member_principal_ids": [high, low] });
+        let response = self.regroup(steward, &team, key, &wanted).send().await;
+        let first = json_ok(response.unwrap(), ok).await;
+        // The replay also survives later edits.
+        edit(steward, &team, rename("2")).await;
+        let before = self.group_state().await;
+        for body in [&wanted, &turned] {
+            let again = self
+                .regroup(steward, &team, key, body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(again.headers()["idempotent-replay"], "true");
+            assert_eq!(json_ok(again, ok).await, first);
+        }
+        self.refuse(
+            conflict,
+            "idempotency_conflict",
+            vec![
+                ("fewer members", {
+                    let body = json!({ "expected_revision": "1", "member_principal_ids": [low] });
+                    self.regroup(steward, &team, key, &body)
+                }),
+                ("no members", {
+                    let body = json!({ "expected_revision": "1", "member_principal_ids": [] });
+                    self.regroup(steward, &team, key, &body)
+                }),
+                ("members left out", {
+                    let body = json!({ "expected_revision": "1" });
+                    self.regroup(steward, &team, key, &body)
+                }),
+                ("a name", {
+                    let mut body = wanted.clone();
+                    body["name"] = json!("team");
+                    self.regroup(steward, &team, key, &body)
+                }),
+                ("other revision", {
+                    let mut body = wanted.clone();
+                    body["expected_revision"] = json!("3");
+                    self.regroup(steward, &team, key, &body)
+                }),
+                ("other group", self.regroup(steward, &other, key, &wanted)),
+                (
+                    "other action",
+                    self.retire(steward, &team, key, &close("3")),
+                ),
+            ],
+        )
+        .await;
+        self.refuse(
+            conflict,
+            "revision_conflict",
+            vec![
+                (
+                    "stale edit",
+                    self.regroup(steward, &team, new(), &rename("2")),
+                ),
+                (
+                    "future edit",
+                    self.regroup(steward, &team, new(), &rename("4")),
+                ),
+                (
+                    "stale archive",
+                    self.retire(steward, &team, new(), &close("2")),
+                ),
+            ],
+        )
+        .await;
+
+        // Only an owner manages groups, on a retry as well, and no agent does.
+        let scope = "members.manage";
+        let manager = self.bearer(steward, &steward.principal, scope).await;
+        let narrow = self
+            .bearer(steward, &steward.principal, "workspace.read")
+            .await;
+        let worker = self.agent(steward, None).await;
+        let worker = self.bearer(steward, &worker, scope).await;
+        let by_token = |issued: &Value, path: &str, key: Uuid, body: &Value| {
+            let url = format!("/v1/workspaces/{}/groups/{path}", self.workspace);
+            let request = if path.ends_with("/archive") {
+                self.hub.post(&url)
+            } else {
+                self.hub.patch(&url)
+            };
+            request
+                .bearer_auth(issued["token"].as_str().unwrap())
+                .header("Idempotency-Key", key.to_string())
+                .json(body)
+        };
+        let shut = format!("{team}/archive");
+        let again = by_token(&manager, &team, key, &wanted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_ok(again, ok).await, first);
+        self.refuse(
+            forbidden,
+            "permission_denied",
+            vec![
+                (
+                    "edit by narrow token",
+                    by_token(&narrow, &team, new(), &rename("3")),
+                ),
+                (
+                    "retry by narrow token",
+                    by_token(&narrow, &team, key, &wanted),
+                ),
+                (
+                    "archive by narrow token",
+                    by_token(&narrow, &shut, new(), &close("3")),
+                ),
+                (
+                    "edit by agent",
+                    by_token(&worker, &team, new(), &rename("3")),
+                ),
+                (
+                    "archive by agent",
+                    by_token(&worker, &shut, new(), &close("3")),
+                ),
+                (
+                    "edit by admin",
+                    self.regroup(peer, &team, new(), &rename("3")),
+                ),
+                (
+                    "archive by admin",
+                    self.retire(peer, &team, new(), &close("3")),
+                ),
+                (
+                    "edit by member",
+                    self.regroup(reader, &team, new(), &rename("3")),
+                ),
+                (
+                    "edit unknown by member",
+                    self.regroup(reader, &unknown, new(), &rename("3")),
+                ),
+            ],
+        )
+        .await;
+        self.sql(ADMIN, &steward.principal).await;
+        self.refuse(
+            forbidden,
+            "permission_denied",
+            vec![
+                (
+                    "retry by a former owner",
+                    self.regroup(steward, &team, key, &wanted),
+                ),
+                (
+                    "retry by their token",
+                    by_token(&manager, &team, key, &wanted),
+                ),
+            ],
+        )
+        .await;
+        self.sql(OWNER, &steward.principal).await;
+        assert_eq!(self.group_state().await["groups"], before["groups"]);
+
+        // A write that waited for the workspace clock decides on what was committed
+        // meanwhile.
+        for request in [
+            self.regroup(steward, &team, new(), &rename("3")),
+            self.retire(steward, &team, new(), &close("3")),
+        ] {
+            let raced = self.race(request, Some((ADMIN, &steward.principal))).await;
+            json_error(raced, forbidden, "permission_denied").await;
+            self.sql(OWNER, &steward.principal).await;
+        }
+        let raced = self
+            .race(
+                naming(owner, &team, "3", &[&peer.principal]),
+                Some((REMOVE, &peer.principal)),
+            )
+            .await;
+        json_error(raced, unprocessable, reference).await;
+        self.sql(REJOIN, &peer.principal).await;
+        for (revision, archive) in [("3", false), ("4", true)] {
+            let request = if archive {
+                self.retire(owner, &team, new(), &close(revision))
+            } else {
+                self.regroup(owner, &team, new(), &rename(revision))
+            };
+            let raced = self.race(request, Some((RAISE, &team))).await;
+            json_error(raced, conflict, "revision_conflict").await;
+        }
+        assert_eq!(stored(&team).await, json!([low, high]));
+
+        // Bodies outside the schema, a browser without its proof, and no key.
+        let before = self.group_state().await;
+        let base = |extra: Value| {
+            let mut body = json!({ "expected_revision": "5" });
+            let fields = body.as_object_mut().unwrap();
+            fields.extend(extra.as_object().unwrap().clone());
+            body.to_string()
+        };
+        let crowd: Vec<String> = (0..101).map(|_| new().to_string()).collect();
+        let edits = [
+            String::new(),
+            "null".to_owned(),
+            r#"["5"]"#.to_owned(),
+            json!({ "name": "bad" }).to_string(),
+            json!({ "expected_revision": 5, "name": "bad" }).to_string(),
+            json!({ "expected_revision": "0", "name": "bad" }).to_string(),
+            json!({ "expected_revision": "05", "name": "bad" }).to_string(),
+            base(json!({ "name": "" })),
+            base(json!({ "name": null })),
+            base(json!({ "name": "x".repeat(201) })),
+            base(json!({ "name": "b\u{0}d" })),
+            base(json!({ "reason": "bad" })),
+            base(json!({ "member_principal_ids": null })),
+            base(json!({ "member_principal_ids": low })),
+            base(json!({ "member_principal_ids": [low, low] })),
+            base(json!({ "member_principal_ids": [low.replace('-', "")] })),
+            base(json!({ "member_principal_ids": crowd })),
+        ];
+        let archives = [
+            String::new(),
+            base(json!({})),
+            json!({ "reason": "bad" }).to_string(),
+            base(json!({ "reason": "" })),
+            base(json!({ "reason": null })),
+            base(json!({ "reason": "x".repeat(1001) })),
+            base(json!({ "reason": "bad", "name": "bad" })),
+        ];
+        let edits = edits
+            .into_iter()
+            .map(|body| (self.regroup(owner, &team, new(), &Value::Null), body));
+        let archives = archives
+            .into_iter()
+            .map(|body| (self.retire(owner, &team, new(), &Value::Null), body));
+        for (request, body) in edits.chain(archives) {
+            let response = request.body(body.clone()).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            json_error(response, StatusCode::BAD_REQUEST, "invalid_request").await;
+        }
+        let url = format!("/v1/workspaces/{}/groups/{team}", self.workspace);
+        for (request, body) in [
+            (self.hub.patch(&url), rename("5")),
+            (self.hub.post(&format!("{url}/archive")), close("5")),
+        ] {
+            let keyed = request
+                .json(&body)
+                .header("Idempotency-Key", new().to_string());
+            let anonymous = keyed.try_clone().unwrap();
+            let forged = keyed
+                .header("Cookie", &owner.cookie)
+                .header("Origin", ORIGIN);
+            for (request, status, code) in [
+                (
+                    anonymous,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_required",
+                ),
+                (forged, forbidden, "csrf_failed"),
+            ] {
+                json_error(request.send().await.unwrap(), status, code).await;
+            }
+        }
+        json_error(
+            self.signed(owner, &format!("/groups/{team}/archive"), close("5"))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_required",
+        )
+        .await;
+        assert_eq!(self.group_state().await, before);
         self.sql(ADMIN, &steward.principal).await;
     }
 
@@ -5188,6 +5933,7 @@ async fn identity_auth_acl_and_revocation() {
     };
     check.run().await;
     check.groups().await;
+    check.group_lifecycle().await;
     check.lineage().await;
     check.rechecks().await;
     check.inbox_marks().await;
