@@ -13,6 +13,7 @@ use super::{disclosure::action_list_only, *};
 use aw_application::task::{ListTaskPage, TaskCollection};
 
 pub(super) use communication::mark as mark_inbox;
+pub(super) use subscriptions::{subscribe, unsubscribe};
 
 pub(super) struct Page {
     agent_cursor_until: OffsetDateTime,
@@ -108,6 +109,35 @@ async fn plain_token_expiry(
         return Err(TaskFailure::PermissionDenied);
     }
     Ok(Some(expiry))
+}
+
+/// Whether a list of the caller's own rows is served to them at all. A write that must
+/// agree with such a list starts here.
+async fn serves(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    actor: &Access,
+    read: Action,
+) -> Result<bool, TaskFailure> {
+    if !actor.allows(read) {
+        return Ok(false);
+    }
+    match plain_token_expiry(tx, workspace, actor).await {
+        Ok(_) => (),
+        Err(TaskFailure::PermissionDenied) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    // Lists are not served to child agents: they have no delegation template yet.
+    let child: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM aw.agents
+         WHERE workspace_id = $1 AND agent_id = $2 AND parent_agent_id IS NOT NULL)",
+    )
+    .bind(workspace)
+    .bind(actor.principal_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(!child)
 }
 
 impl Page {

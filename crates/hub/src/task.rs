@@ -3,12 +3,13 @@
 use aw_application::{
     context::CheckContext,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
+        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll, EventScope,
         EventSnapshot, HoldTask, InboxMark, ListConflicts, ListReady, ListTaskPage, MarkInbox,
         Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
         ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease,
         ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint,
-        StartTask, TaskCollection, TaskFailure, TaskOutcome, TaskStore,
+        StartTask, Subscribe, SubscriptionTarget, TaskCollection, TaskFailure, TaskOutcome,
+        TaskStore, Unsubscribe,
     },
 };
 use aw_domain::ownership::Ownership;
@@ -65,7 +66,11 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/subscriptions",
-            get(list_subscriptions),
+            get(list_subscriptions).post(subscribe),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/subscriptions/{subscription_id}/revoke",
+            post(unsubscribe),
         )
         .route("/v1/workspaces/{workspace_id}/tasks", get(list_tasks).post(create_task))
         .route(
@@ -212,7 +217,15 @@ fn outcome_response(request_id: &str, outcome: TaskOutcome) -> Response {
         error.insert("request_id".to_owned(), json!(request_id));
     }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = identity::ok_json(request_id, status, value);
+    let mut response = if status == StatusCode::NO_CONTENT {
+        let mut response = with_headers(status.into_response(), request_id);
+        response
+            .headers_mut()
+            .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
+        response
+    } else {
+        identity::ok_json(request_id, status, value)
+    };
     if outcome.replay {
         response
             .headers_mut()
@@ -1264,6 +1277,124 @@ async fn list_subscriptions(
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Subscriptions)));
     list_page(&state, &headers, &uri, ids).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionBody {
+    // As objects, since Serde would also read the fields of a target from an array.
+    targets: Vec<serde_json::Map<String, Value>>,
+    event_types: Vec<String>,
+    #[serde(default, deserialize_with = "artifact::present_name")]
+    event_scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionTargetBody {
+    kind: String,
+    id: String,
+    #[serde(default, deserialize_with = "artifact::present_id")]
+    project_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present_revision")]
+    revision: Option<i64>,
+}
+
+fn present_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    artifact::revision(deserializer).map(Some)
+}
+
+fn subscription_target(
+    fields: serde_json::Map<String, Value>,
+) -> Result<SubscriptionTarget, serde_json::Error> {
+    let body: SubscriptionTargetBody = serde_json::from_value(Value::Object(fields))?;
+    Ok(SubscriptionTarget {
+        id: *artifact::canonical_id::<serde_json::Error>(&body.id)?.as_bytes(),
+        kind: body.kind,
+        project_id: body.project_id.map(|id| *id.as_bytes()),
+        revision: body.revision,
+    })
+}
+
+type Selection = (Vec<SubscriptionTarget>, Vec<String>, EventScope);
+
+fn selection(bytes: &[u8]) -> Result<Selection, TaskFailure> {
+    let body: SubscriptionBody = artifact::object_body(bytes)?;
+    // The contract names no default. Leaving the scope out never widens it.
+    let scope = match body.event_scope.as_deref() {
+        None | Some("selected") => EventScope::Selected,
+        Some("all_authorized") => EventScope::AllAuthorized,
+        Some(_) => return Err(TaskFailure::InvalidRequest),
+    };
+    let targets = body
+        .targets
+        .into_iter()
+        .map(subscription_target)
+        .collect::<Result<_, _>>()
+        .map_err(|_| TaskFailure::InvalidRequest)?;
+    Ok((targets, body.event_types, scope))
+}
+
+async fn subscribe(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let (targets, event_types, event_scope) = match selection(&bytes) {
+        Ok(selection) => selection,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .subscribe(Subscribe {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                targets,
+                event_types,
+                event_scope,
+            })
+            .await,
+    )
+}
+
+async fn unsubscribe(
+    State(state): State<health::HubState>,
+    Path((workspace_id, subscription_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: artifact::ArchiveBody = match artifact::object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .unsubscribe(Unsubscribe {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                subscription_id: *subscription_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
+            })
+            .await,
+    )
 }
 
 async fn list_messages(

@@ -135,7 +135,9 @@ pub(crate) fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
 }
 
 /// An optional ID may be left out, but not sent as null or in another spelling.
-fn present_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
+pub(crate) fn present_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Uuid>, D::Error> {
     canonical_id(&String::deserialize(deserializer)?).map(Some)
 }
 
