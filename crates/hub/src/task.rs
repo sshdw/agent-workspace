@@ -4,16 +4,17 @@ use aw_application::{
     context::CheckContext,
     task::{
         AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
-        EventSnapshot, HoldTask, ListConflicts, ListReady, ListTaskPage, Negotiate,
-        OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
-        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
-        ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, TaskCollection,
-        TaskFailure, TaskOutcome, TaskStore,
+        EventSnapshot, HoldTask, InboxMark, ListConflicts, ListReady, ListTaskPage, MarkInbox,
+        Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
+        ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease,
+        ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint,
+        StartTask, TaskCollection, TaskFailure, TaskOutcome, TaskStore,
     },
 };
 use aw_domain::ownership::Ownership;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, State, rejection::PathRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    artifact,
     health::{self, VERSION, VERSION_HEADER, with_headers},
     identity::{self, Caller},
 };
@@ -32,6 +34,14 @@ pub fn routes() -> Router<health::HubState> {
     Router::new()
         .route("/v1/workspaces/{workspace_id}/negotiate", post(negotiate))
         .route("/v1/workspaces/{workspace_id}/inbox", get(list_inbox))
+        .route(
+            "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/delivered",
+            post(mark_inbox_delivered),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/read",
+            post(mark_inbox_read),
+        )
         .route("/v1/workspaces/{workspace_id}/messages", get(list_messages))
         .route(
             "/v1/workspaces/{workspace_id}/messages/{message_id}",
@@ -993,6 +1003,62 @@ fn hex_nibble(byte: u8) -> Result<u8, TaskFailure> {
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(TaskFailure::InvalidRequest),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxMarkBody {
+    #[serde(deserialize_with = "artifact::revision")]
+    expected_revision: i64,
+}
+
+async fn mark_inbox_delivered(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    mark_inbox(state, target, headers, bytes, InboxMark::Delivered).await
+}
+
+async fn mark_inbox_read(
+    State(state): State<health::HubState>,
+    Path(target): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    mark_inbox(state, target, headers, bytes, InboxMark::Read).await
+}
+
+async fn mark_inbox(
+    state: health::HubState,
+    (workspace_id, inbox_item_id): (Uuid, Uuid),
+    headers: HeaderMap,
+    bytes: Bytes,
+    mark: InboxMark,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: InboxMarkBody = match artifact::object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .mark_inbox(MarkInbox {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                inbox_item_id: *inbox_item_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                mark,
+            })
+            .await,
+    )
 }
 
 async fn list_inbox(

@@ -46,6 +46,8 @@ pub enum OperationKind {
     RequestTaskReview,
     SubmitTaskReview,
     CompleteTask,
+    MarkInboxDelivered,
+    MarkInboxRead,
 }
 
 impl OperationKind {
@@ -95,6 +97,8 @@ impl OperationKind {
             Self::RequestTaskReview => "requestTaskReview",
             Self::SubmitTaskReview => "submitTaskReview",
             Self::CompleteTask => "completeTask",
+            Self::MarkInboxDelivered => "markInboxDelivered",
+            Self::MarkInboxRead => "markInboxRead",
         }
     }
 }

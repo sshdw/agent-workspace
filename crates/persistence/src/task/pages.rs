@@ -12,6 +12,8 @@ mod subscriptions;
 use super::{disclosure::action_list_only, *};
 use aw_application::task::{ListTaskPage, TaskCollection};
 
+pub(super) use communication::mark as mark_inbox;
+
 pub(super) struct Page {
     agent_cursor_until: OffsetDateTime,
     incarnation: Uuid,
@@ -80,6 +82,32 @@ impl BoundPage<'_> {
     fn finish(&self, items: Vec<Value>, next: Option<&Key>) -> String {
         json!({"items": items, "next_cursor": next.map(|key| self.encode(key))}).to_string()
     }
+}
+
+/// The expiry of the caller's bearer. A ceiling with more than action names is refused.
+async fn plain_token_expiry(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    access: &Access,
+) -> Result<Option<OffsetDateTime>, TaskFailure> {
+    let Some(token) = access.token_id else {
+        return Ok(None);
+    };
+    let (ceiling, expiry): (Value, OffsetDateTime) = sqlx::query_as(
+        "SELECT permission_ceiling, expires_at FROM aw.api_tokens
+         WHERE workspace_id = $1 AND api_token_id = $2 AND principal_id = $3",
+    )
+    .bind(workspace)
+    .bind(token)
+    .bind(access.principal_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(TaskFailure::InvalidCredential)?;
+    if !action_list_only(&ceiling) {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    Ok(Some(expiry))
 }
 
 impl Page {
@@ -246,21 +274,7 @@ impl Page {
             return Err(TaskFailure::PermissionDenied);
         }
         let mut authority = self.authority.clone();
-        if let Some(token) = access.token_id {
-            let (ceiling, expiry): (Value, OffsetDateTime) = sqlx::query_as(
-                "SELECT permission_ceiling, expires_at FROM aw.api_tokens
-                 WHERE workspace_id = $1 AND api_token_id = $2 AND principal_id = $3",
-            )
-            .bind(self.workspace)
-            .bind(token)
-            .bind(access.principal_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(unavailable)?
-            .ok_or(TaskFailure::InvalidCredential)?;
-            if !action_list_only(&ceiling) {
-                return Err(TaskFailure::PermissionDenied);
-            }
+        if let Some(expiry) = plain_token_expiry(tx, self.workspace, access).await? {
             authority.update(&timestamp_micros(expiry).to_le_bytes());
         }
         if let TaskCollection::Inbox = self.target {

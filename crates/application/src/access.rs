@@ -83,6 +83,7 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::RecoveryRead
         | Action::EventsRead
         | Action::InboxRead
+        | Action::InboxAck
         | Action::MessagesRead
         | Action::ResourcesRead
         | Action::ResourcesDeclare

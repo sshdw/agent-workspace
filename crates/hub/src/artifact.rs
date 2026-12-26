@@ -152,7 +152,7 @@ fn present_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Str
     String::deserialize(deserializer).map(Some)
 }
 
-fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+pub(crate) fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let text = String::deserialize(deserializer)?;
     parse_revision(&text)
         .ok()
@@ -160,7 +160,7 @@ fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error>
         .ok_or_else(|| serde::de::Error::custom("expected a canonical revision"))
 }
 
-fn object_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TaskFailure> {
+pub(crate) fn object_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TaskFailure> {
     // Serde would also read the fields from a JSON array.
     if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err(TaskFailure::InvalidRequest);
