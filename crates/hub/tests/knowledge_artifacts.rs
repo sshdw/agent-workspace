@@ -6998,6 +6998,10 @@ async fn verify_artifact_lifecycle(
     )
     .await;
     let unpublished = owner_of(draft).await;
+    let hidden_draft = upload(full, "al-hidden-draft.txt", in_project(restricted)).await;
+    let hidden_draft = owner_of(hidden_draft).await;
+    let gone_draft = upload(full, "al-gone-draft.txt", in_project(gone)).await;
+    let gone_draft = owner_of(gone_draft).await;
     let place = folder("al-in-open", Some(open)).await;
     let place_other = folder("al-in-other", Some(other)).await;
     let place_loose = folder("al-in-none", None).await;
@@ -7038,10 +7042,14 @@ async fn verify_artifact_lifecycle(
         &hidden,
         &in_gone,
         &closed,
-        // Neither has a current version, so there is no artifact to show.
+        // Without a current version, an artifact the caller cannot see is no different.
+        &hidden_draft,
+        &gone_draft,
+        // One the caller may archive still cannot be edited.
         &withdrawn,
         &unpublished,
     ] {
+        let live = [&withdrawn, &unpublished].contains(&id);
         for revision in ["1", "2", "3", "9"] {
             for body in [
                 json!({ "expected_revision": revision, "name": "al-no.txt" }),
@@ -7049,9 +7057,11 @@ async fn verify_artifact_lifecycle(
             ] {
                 failures.push(bare(edit(full, id, body, StatusCode::NOT_FOUND).await));
             }
-            failures.push(bare(
-                archive(full, id, revision, StatusCode::NOT_FOUND).await,
-            ));
+            if !live {
+                failures.push(bare(
+                    archive(full, id, revision, StatusCode::NOT_FOUND).await,
+                ));
+            }
         }
         // A missing permission is refused before the artifact is looked at.
         let body = json!({ "expected_revision": "2", "name": "al-no.txt" });
@@ -7185,18 +7195,137 @@ async fn verify_artifact_lifecycle(
     let changed = json_at(changed.unwrap(), StatusCode::OK).await;
     assert_eq!(changed["name"], "al-browser.txt");
 
-    // An artifact that was never published has no representation in the contract, so it
-    // cannot be archived and still holds its folder.
-    let path = format!("/folders/{holder}/archive");
-    let held = send(
-        Method::POST,
-        full,
-        path,
-        Uuid::new_v4(),
-        at("1").to_string(),
-    );
-    let held = json_at(held.await.unwrap(), StatusCode::CONFLICT).await;
-    assert_eq!(held["error"]["code"], "invalid_transition");
+    // An artifact without a current version, whether never published or fully withdrawn,
+    // holds its folder until it is archived. The answer then names no version.
+    for case in ["pending", "staged", "failed", "expired", "withdrawn"] {
+        let name = format!("al-bare-{case}.txt");
+        let (id, folder_id) = if case == "pending" {
+            (unpublished.clone(), holder.clone())
+        } else {
+            let folder_id = folder("al-bare", Some(open)).await;
+            let mut extra = json!({ "project_id": open, "folder_id": folder_id });
+            if case == "failed" {
+                extra["sha256"] = json!("0".repeat(64));
+            }
+            let mut made = upload(full, &name, extra).await;
+            let id = owner_of(made.clone()).await;
+            match case {
+                "staged" => {
+                    stage(full, &made, StatusCode::OK).await;
+                }
+                "failed" => {
+                    stage(full, &made, StatusCode::UNPROCESSABLE_ENTITY).await;
+                }
+                "expired" => {
+                    run(
+                        "UPDATE aw.artifact_uploads
+                         SET created_at = clock_timestamp() - interval '2 days',
+                             expires_at = clock_timestamp() - interval '1 day'
+                         WHERE upload_id = $1",
+                        made,
+                    )
+                    .await;
+                }
+                _ => {
+                    // Two versions, so that withdrawing one of them is not enough.
+                    let mut versions = Vec::new();
+                    for revision in ["2", "3"] {
+                        stage(full, &made, StatusCode::OK).await;
+                        let done = publish(full, &made).await.unwrap();
+                        let done = json_at(done, StatusCode::CREATED).await;
+                        versions.push(text(&done["artifact_version_id"]));
+                        if revision == "2" {
+                            let next = json!({
+                                "artifact_id": id, "expected_artifact_revision": revision
+                            });
+                            made = upload(full, &name, next).await;
+                        }
+                    }
+                    for (version, revision) in versions.iter().zip(["3", "4"]) {
+                        let path = format!("/artifacts/{id}/versions/{version}/tombstone");
+                        let body = at(revision).to_string();
+                        let request = send(Method::POST, full, path, Uuid::new_v4(), body);
+                        json_at(request.await.unwrap(), StatusCode::OK).await;
+                    }
+                }
+            }
+            (id, folder_id)
+        };
+        let name = if case == "pending" {
+            "al-draft.txt".to_owned()
+        } else {
+            name
+        };
+        let seen: i64 = if case == "withdrawn" { 5 } else { 1 };
+        let revision = seen.to_string();
+        let close_place = || {
+            let path = format!("/folders/{folder_id}/archive");
+            let body = at("1").to_string();
+            send(Method::POST, full, path, Uuid::new_v4(), body)
+        };
+        let held = json_at(close_place().await.unwrap(), StatusCode::CONFLICT).await;
+        assert_eq!(held["error"]["code"], "invalid_transition", "{case}");
+        // Search is the read that shows it, with the revision an archive needs.
+        let search = format!("/search?q={name}&kind=artifact&limit=40");
+        let hits = get(full, search.clone(), StatusCode::OK).await;
+        assert_eq!(
+            hits["items"],
+            json!([{
+                "ref": {
+                    "kind": "artifact", "id": id, "project_id": open, "revision": revision
+                },
+                "title": name
+            }]),
+            "{case}"
+        );
+        get(full, format!("/artifacts/{id}"), StatusCode::NOT_FOUND).await;
+        let before = state().await;
+        let stale = archive(full, &id, "9", StatusCode::CONFLICT).await;
+        assert_eq!(stale["error"]["code"], "revision_conflict", "{case}");
+        assert_eq!(state().await, before, "{case}");
+
+        let key = Uuid::new_v4();
+        let close = || {
+            let path = format!("/artifacts/{id}/archive");
+            send(Method::POST, full, path, key, at(&revision).to_string())
+        };
+        let done = json_at(close().await.unwrap(), StatusCode::OK).await;
+        assert_eq!(
+            done,
+            json!({
+                "artifact_id": id,
+                "revision": (seen + 1).to_string(),
+                "name": name,
+                "status": "archived",
+                "owner": { "principal_id": owner_id, "kind": "human" },
+                "folder_id": folder_id,
+                "project_id": open
+            }),
+            "{case}"
+        );
+        let left = recorded(id.clone(), Some(open.clone()), seen + 1, "artifacts.delete").await;
+        assert_eq!(left, (1, 1, 1), "{case}");
+        let still_open: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.artifact_uploads
+             WHERE artifact_id = $1 AND state IN ('pending', 'staged')",
+        )
+        .bind(uuid(&id))
+        .fetch_one(admin)
+        .await
+        .unwrap();
+        assert_eq!(still_open, 0, "{case}");
+        let before = state().await;
+        let again = close().await.unwrap();
+        assert_eq!(again.headers()["idempotent-replay"], "true");
+        assert_eq!(json_at(again, StatusCode::OK).await, done, "{case}");
+        let next = (seen + 1).to_string();
+        archive(full, &id, &next, StatusCode::NOT_FOUND).await;
+        get(full, format!("/artifacts/{id}"), StatusCode::NOT_FOUND).await;
+        let hits = get(full, search, StatusCode::OK).await;
+        assert_eq!(hits["items"], json!([]), "{case}");
+        assert_eq!(state().await, before, "{case}");
+        json_at(close_place().await.unwrap(), StatusCode::OK).await;
+    }
 
     // A retry returns the first result, and the key is bound to its body and artifact.
     let key = Uuid::new_v4();
@@ -7502,20 +7631,25 @@ async fn verify_artifact_lifecycle(
         ("publish", true, StatusCode::OK, "upload_state_conflict"),
         // The publication moves the revision, so the archive has seen an older state.
         ("publish", false, StatusCode::CONFLICT, ""),
+        // The same holds for the first publication of an artifact.
+        ("first", true, StatusCode::OK, "upload_state_conflict"),
+        ("first", false, StatusCode::CONFLICT, ""),
         ("move", true, StatusCode::OK, "not_found"),
         ("move", false, StatusCode::CONFLICT, ""),
         ("folder", true, StatusCode::OK, ""),
         ("folder", false, StatusCode::OK, "invalid_transition"),
     ] {
         let raced_folder = folder("al-raced", Some(open)).await;
-        let (raced, _) = file(
-            "al-raced.txt",
-            json!({ "project_id": open, "folder_id": raced_folder }),
-        )
-        .await;
-        let extra = json!({ "artifact_id": raced, "expected_artifact_revision": "2" });
-        let made = upload(full, "al-raced.txt", extra).await;
-        if rival == "publish" {
+        let placed = json!({ "project_id": open, "folder_id": raced_folder });
+        let (raced, made, seen) = if rival == "first" {
+            let made = upload(full, "al-raced.txt", placed).await;
+            (owner_of(made.clone()).await, made, "1")
+        } else {
+            let (raced, _) = file("al-raced.txt", placed).await;
+            let extra = json!({ "artifact_id": raced, "expected_artifact_revision": "2" });
+            (raced, upload(full, "al-raced.txt", extra).await, "2")
+        };
+        if matches!(rival, "publish" | "first") {
             stage(full, &made, StatusCode::OK).await;
         }
         let mut held = admin.begin().await.unwrap();
@@ -7534,7 +7668,7 @@ async fn verify_artifact_lifecycle(
                 queued(1).await;
             }
             let path = format!("/artifacts/{raced}/archive");
-            let body = at("2").to_string();
+            let body = at(seen).to_string();
             let response = send(Method::POST, full, path, Uuid::new_v4(), body);
             answer(response.await.unwrap()).await
         };
@@ -7557,7 +7691,7 @@ async fn verify_artifact_lifecycle(
                         .send()
                         .await
                 }
-                "publish" => publish(full, &made).await,
+                "publish" | "first" => publish(full, &made).await,
                 "move" => {
                     let body = json!({ "expected_revision": "2", "folder_id": null }).to_string();
                     let path = format!("/artifacts/{raced}");

@@ -106,6 +106,15 @@ def check_wire_examples():
         "availability": "unknown",
         "rate_limited": False,
     }
+    archived_artifact = {
+        "artifact_id": id_value,
+        "revision": "2",
+        "name": "synthetic.txt",
+        "status": "archived",
+        "owner": {"principal_id": id_value, "kind": "human"},
+        "folder_id": None,
+        "project_id": id_value,
+    }
     examples = (
         ("SnapshotObject", snapshot, True),
         ("SnapshotObject", {**snapshot, "ref": {"kind": "task", "id": id_value}}, False),
@@ -122,6 +131,9 @@ def check_wire_examples():
         ("QuotaObservationInput", manual_quota, True),
         ("QuotaObservationInput", {**manual_quota, "confidence": "verified"}, False),
         ("QuotaObservationInput", {**manual_quota, "availability": "exhausted"}, False),
+        ("Artifact", {**archived_artifact, "current_version_id": id_value}, True),
+        ("Artifact", archived_artifact, True),
+        ("Artifact", {**archived_artifact, "current_version_id": None}, False),
     )
     for model, example, expected in examples:
         validator = Draft202012Validator({"$ref": f"{api}#/$defs/{model}"}, registry=registry)
