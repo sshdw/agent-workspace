@@ -3872,6 +3872,15 @@ impl GrantCheck<'_> {
         let again = keyed(&body, key).send().await.unwrap();
         assert_eq!(again.headers()["idempotent-replay"], "true");
         assert_eq!(json_ok(again, StatusCode::CREATED).await, made);
+        // The selections are sets, so their order does not make another request.
+        let mut reordered = body.clone();
+        for set in ["targets", "event_types"] {
+            reordered[set].as_array_mut().unwrap().reverse();
+        }
+        assert_ne!(reordered, body);
+        let again = keyed(&reordered, key).send().await.unwrap();
+        assert_eq!(again.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(again, StatusCode::CREATED).await, made);
         for changed in [
             to(json!([target("task", &open)])),
             to(json!([target("task", &closed)])),
@@ -3932,7 +3941,7 @@ impl GrantCheck<'_> {
         json_error(retried, unprocessable, "invalid_reference").await;
         assert!(listed(followed_id.clone()).await.is_none());
 
-        // Ending: what the list does not show is not there.
+        // Ending goes by ownership: only the caller's own live subscription is there.
         let end = |id: &str| format!("/subscriptions/{id}/revoke");
         let why = |revision: &str| json!({ "expected_revision": revision, "reason": "done" });
         let ending = |id: &str, revision: &str, key: Uuid| {
@@ -3946,13 +3955,10 @@ impl GrantCheck<'_> {
         let before = stored().await;
         self.conceal(vec![
             ("unknown", ending(&unknown, "1", new())),
-            ("hidden target", ending(&followed_id, "1", new())),
-            ("hidden target, stale", ending(&followed_id, "7", new())),
             ("own agent's", ending(&id_of(&agents), "1", new())),
             ("another member's", ending(&id_of(&owned), "1", new())),
             ("agent for its human", end_with(&agent_token, &id)),
             ("child agent", end_with(&child_token, &id)),
-            ("no events.read", end_with(&blind, &id)),
         ])
         .await;
         self.refuse(
@@ -3978,8 +3984,10 @@ impl GrantCheck<'_> {
         }
         self.refuse(StatusCode::BAD_REQUEST, "invalid_request", malformed)
             .await;
-        let stale = ending(&id, "2", new()).send().await.unwrap();
-        json_error(stale, StatusCode::CONFLICT, "revision_conflict").await;
+        for id in [&id, &followed_id] {
+            let stale = ending(id, "2", new()).send().await.unwrap();
+            json_error(stale, StatusCode::CONFLICT, "revision_conflict").await;
+        }
         assert_eq!(stored().await, before, "a refusal changed something");
 
         let gone = |response: Response, replayed: bool| async move {
@@ -4010,21 +4018,42 @@ impl GrantCheck<'_> {
         assert!(listed(id.clone()).await.is_none());
         assert_eq!(stored().await, ended);
         self.sql(HIDE, &open).await;
-        self.conceal(vec![("retry", ending(&id, "1", end_key))])
-            .await;
+        gone(ending(&id, "1", end_key).send().await.unwrap(), true).await;
         self.sql(SHOW, &open).await;
 
-        // A lost target hides the subscription without ending it.
+        // A lost target hides the subscription, and its owner can still leave it.
         self.sql(SHOW, &other).await;
         assert_eq!(listed(followed_id.clone()).await.unwrap(), followed);
-        let late = self
-            .race(ending(&followed_id, "1", new()), Some((HIDE, &other)))
+        self.sql(HIDE, &other).await;
+        assert!(listed(followed_id.clone()).await.is_none());
+        let left_key = new();
+        let left = ending(&followed_id, "1", left_key).send().await.unwrap();
+        gone(left, false).await;
+        let left = ending(&followed_id, "1", left_key).send().await.unwrap();
+        gone(left, true).await;
+        self.conceal(vec![("ended, hidden", ending(&followed_id, "2", new()))])
             .await;
-        json_error(late, StatusCode::NOT_FOUND, "not_found").await;
         self.sql(SHOW, &other).await;
+        assert!(listed(followed_id.clone()).await.is_none());
+        let wide_id = id_of(&wide);
+        gone(end_with(&blind, &wide_id).send().await.unwrap(), false).await;
+        assert!(listed(wide_id).await.is_none());
+
+        // The caller's own authority is that under the workspace clock.
+        let viewed_id = id_of(&viewed);
+        let before = stored().await;
+        let late = self
+            .race(
+                ending(&viewed_id, "1", new()),
+                Some((REMOVE, &reader.principal)),
+            )
+            .await;
+        assert!(late.status().is_client_error(), "{}", late.status());
+        self.sql(REJOIN, &reader.principal).await;
+        assert_eq!(stored().await, before);
         let (left, right) = tokio::join!(
-            ending(&followed_id, "1", new()).send(),
-            ending(&followed_id, "1", new()).send()
+            ending(&viewed_id, "1", new()).send(),
+            ending(&viewed_id, "1", new()).send()
         );
         let mut statuses = [left.unwrap().status(), right.unwrap().status()];
         statuses.sort();

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 /// The contract's bound on the targets and on the event types of one subscription.
 const MAX_SELECTORS: usize = 100;
 
-type Row = (Uuid, i64, String, Value, Vec<String>, bool);
+type Row = (Uuid, i64, String, Value, Vec<String>);
 
 pub(super) async fn project(
     page: &Page,
@@ -63,7 +63,7 @@ pub(super) async fn project(
     Ok(bound.finish(items, if more { last.as_ref() } else { None }))
 }
 
-fn document((id, revision, event_scope, targets, event_types, _): Row) -> Value {
+fn document((id, revision, event_scope, targets, event_types): Row) -> Value {
     json!({"subscription_id": id, "revision": revision.to_string(),
         "targets": targets, "event_types": event_types, "event_scope": event_scope})
 }
@@ -139,9 +139,14 @@ fn checked_selection(command: &Subscribe) -> Result<(), TaskFailure> {
 /// would keep it out of the list is one and the same failure, whatever the cause.
 pub(in crate::task) async fn subscribe(
     pool: &PgPool,
-    command: Subscribe,
+    mut command: Subscribe,
 ) -> Result<TaskOutcome, TaskFailure> {
     checked_selection(&command)?;
+    // Sets: a retry that lists the same selection in another order is the same request.
+    command
+        .targets
+        .sort_by(|a, b| (&a.kind, a.id).cmp(&(&b.kind, b.id)));
+    command.event_types.sort_unstable();
     let workspace = uuid_of(command.workspace_id);
     let operation_id = uuid_of(command.operation_id);
     let digest = fingerprint(
@@ -293,8 +298,9 @@ async fn insert_targets(
     Ok(stored.rows_affected() == targets.len() as u64)
 }
 
-/// Ends a subscription that `listSubscriptions` shows its owner now. Every other one,
-/// unknown, foreign, ended or hidden, is one and the same failure.
+/// Ends the caller's own subscription, also one that `listSubscriptions` omits since a
+/// target became unreadable: leaving needs no access to it, and the answer tells
+/// nothing about it. An unknown, foreign or ended one is one and the same failure.
 ///
 /// The authorization epoch stays: no snapshot or replay handle is bound to a
 /// subscription yet. One that will be has to bind the revision, which advances here.
@@ -321,12 +327,19 @@ pub(in crate::task) async fn unsubscribe(
     if !access.allows(Action::SubscriptionsManage) {
         return Err(TaskFailure::PermissionDenied);
     }
-    if !serves(&mut tx, workspace, &access, Action::EventsRead).await? {
-        return Err(TaskFailure::NotFound);
-    }
-    let (_, revision, .., ended) = own(&mut tx, workspace, &access, id, at)
-        .await?
-        .ok_or(TaskFailure::NotFound)?;
+    plain_token_expiry(&mut tx, workspace, &access).await?;
+    let (revision, ended): (i64, bool) = sqlx::query_as(
+        "SELECT revision::bigint, ended_at IS NOT NULL FROM aw.subscriptions
+         WHERE workspace_id = $1 AND subscription_id = $2 AND subscriber_principal_id = $3
+         FOR UPDATE",
+    )
+    .bind(workspace)
+    .bind(id)
+    .bind(access.principal_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
     if let Some(prior) = replay(&mut tx, &access, workspace, operation_id, &digest, at).await? {
         tx.commit().await.map_err(unavailable)?;
         return Ok(prior);
@@ -395,8 +408,7 @@ SELECT s.subscription_id, s.revision::bigint, s.event_scope,
      FROM aw.subscription_targets t
      WHERE t.workspace_id=$1 AND t.subscription_id=s.subscription_id),
     ARRAY(SELECT v.event_type FROM aw.subscription_event_types v
-          WHERE v.workspace_id=$1 AND v.subscription_id=s.subscription_id ORDER BY v.event_type),
-    s.ended_at IS NOT NULL
+          WHERE v.workspace_id=$1 AND v.subscription_id=s.subscription_id ORDER BY v.event_type)
 FROM aw.subscriptions s
 WHERE s.workspace_id=$1 AND s.subscriber_principal_id=$2
   AND CASE WHEN $8::uuid IS NULL THEN s.ended_at IS NULL ELSE s.subscription_id=$8 END
