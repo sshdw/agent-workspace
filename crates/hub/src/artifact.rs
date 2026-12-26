@@ -127,7 +127,7 @@ struct ArchiveBody {
     reason: String,
 }
 
-fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
+pub(crate) fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
     Uuid::parse_str(text)
         .ok()
         .filter(|id| id.to_string() == text)
@@ -160,7 +160,7 @@ fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error>
         .ok_or_else(|| serde::de::Error::custom("expected a canonical revision"))
 }
 
-fn object_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TaskFailure> {
+pub(crate) fn object_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TaskFailure> {
     // Serde would also read the fields from a JSON array.
     if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err(TaskFailure::InvalidRequest);

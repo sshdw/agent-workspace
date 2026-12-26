@@ -37,7 +37,10 @@ pub fn routes() -> Router<health::HubState> {
             "/v1/workspaces/{workspace_id}/messages/{message_id}",
             get(get_message),
         )
-        .route("/v1/workspaces/{workspace_id}/groups", get(list_groups))
+        .route(
+            "/v1/workspaces/{workspace_id}/groups",
+            get(list_groups).post(identity::create_group),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/subscriptions",
             get(list_subscriptions),
