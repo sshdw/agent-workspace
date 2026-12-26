@@ -1313,23 +1313,38 @@ impl WorkspaceStore for IdentityAdapter {
         if access.kind != PrincipalKind::Human || !access.allows(Action::MembersManage) {
             return Err(TaskFailure::PermissionDenied);
         }
-        // The check above is all the authority a group takes, so it covers a replay too.
+        // The check above is all the authority a replay takes: its result names only the
+        // members that the caller has just named again.
         if let Some(prior) =
             task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
         {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        // Removing a member takes the workspace clock, which this transaction holds.
+        // Agents follow the row predicate of `getAgent`: a guessed ID must not reveal
+        // another member's agent. The owner is the caller, so a current member.
         let current: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM aw.memberships m
-             JOIN aw.principals p ON p.workspace_id = m.workspace_id
-                AND p.principal_id = m.principal_id
-             WHERE m.workspace_id = $1 AND m.principal_id = ANY($2)
-               AND m.removed_at IS NULL AND p.disabled_at IS NULL",
+            "SELECT count(*) FROM aw.principals p
+             WHERE p.workspace_id = $1 AND p.principal_id = ANY($2) AND p.disabled_at IS NULL
+               AND CASE p.kind
+                 WHEN 'human' THEN EXISTS (
+                    SELECT 1 FROM aw.memberships m
+                    JOIN aw.human_users u ON u.user_id = m.user_id
+                    WHERE m.workspace_id = p.workspace_id AND m.principal_id = p.principal_id
+                      AND m.removed_at IS NULL AND u.disabled_at IS NULL)
+                 WHEN 'agent' THEN $3 AND p.owner_principal_id = $4 AND EXISTS (
+                    SELECT 1 FROM aw.agents a
+                    WHERE a.workspace_id = p.workspace_id AND a.agent_id = p.principal_id
+                      AND a.parent_agent_id IS NULL AND a.lifecycle = 'active'
+                      AND (a.lifetime_ends_at IS NULL OR a.lifetime_ends_at > $5))
+                 ELSE p.kind = 'service'
+               END",
         )
         .bind(workspace_id)
         .bind(&members)
+        .bind(access.allows(Action::AgentsRead))
+        .bind(access.principal_id)
+        .bind(at)
         .fetch_one(&mut *tx)
         .await
         .map_err(task::unavailable)?;

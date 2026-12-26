@@ -880,6 +880,16 @@ impl GrantCheck<'_> {
             "UPDATE aw.principals SET disabled_at = NULL WHERE principal_id = $1::uuid";
         const REVOKE: &str = "UPDATE aw.api_tokens SET revoked_at = clock_timestamp()
             WHERE api_token_id = $1::uuid";
+        const LOCK_OUT: &str = "UPDATE aw.human_users SET disabled_at = clock_timestamp()
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const LET_IN: &str = "UPDATE aw.human_users SET disabled_at = NULL
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const STOP: &str = "UPDATE aw.agents SET lifecycle = 'stopped' WHERE agent_id = $1::uuid";
+        const START: &str = "UPDATE aw.agents SET lifecycle = 'active' WHERE agent_id = $1::uuid";
+        const EXPIRE: &str = "UPDATE aw.agents
+            SET lifetime_ends_at = created_at + interval '1 microsecond' WHERE agent_id = $1::uuid";
+        const ENDLESS: &str =
+            "UPDATE aw.agents SET lifetime_ends_at = NULL WHERE agent_id = $1::uuid";
 
         let (owner, steward, peer, reader) = (&self.owner, &self.steward, &self.peer, &self.reader);
         let workspace = Uuid::parse_str(self.workspace).unwrap();
@@ -1135,14 +1145,35 @@ impl GrantCheck<'_> {
         )
         .await;
 
-        // Whoever is not a current member of this workspace is refused the same way.
-        let naming = |members: Value| {
+        // Every kind of principal can be a member. An agent takes a caller who can read
+        // it: its own owner, with the read scope when a token asks.
+        assert_eq!(written().await, before);
+        let naming_as = |who: &Person, members: Value| {
             self.group(
-                owner,
+                who,
                 new(),
-                &json!({ "name": "refused", "member_principal_ids": members }),
+                &json!({ "name": "named", "member_principal_ids": members }),
             )
         };
+        let naming = |members: Value| naming_as(owner, members);
+        let service = key.to_string();
+        let accepted = async |who: &Person, member: &str| {
+            let response = naming_as(who, json!([member])).send().await.unwrap();
+            let group = json_ok(response, StatusCode::CREATED).await;
+            assert_eq!(group["member_principal_ids"], json!([member]));
+        };
+        accepted(steward, &agent_id).await;
+        accepted(owner, &service).await;
+        let mut mixed = [first, &agent_id, &service];
+        mixed.sort();
+        let group = naming_as(steward, json!(mixed)).send().await.unwrap();
+        let group = json_ok(group, StatusCode::CREATED).await;
+        assert_eq!(group["member_principal_ids"], json!(mixed));
+        let child = self.agent(steward, Some(&agent_id)).await;
+        let readers = self.agent(reader, None).await;
+        let before = written().await;
+
+        // Everyone else is refused the same way.
         let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
         let unknown = new().to_string();
         let strangers: Vec<String> = (0..100).map(|_| new().to_string()).collect();
@@ -1154,25 +1185,99 @@ impl GrantCheck<'_> {
                 ("unknown", naming(json!([unknown]))),
                 ("one unknown", naming(json!([first, unknown, second]))),
                 ("another workspace", naming(json!([foreign.1]))),
-                ("agent", naming(json!([agent_id]))),
-                ("service", naming(json!([key]))),
+                ("another owner's agent", naming(json!([agent_id]))),
+                ("child agent", naming_as(steward, json!([child]))),
+                (
+                    "agent by a token that cannot read it",
+                    self.token(
+                        manager["token"].as_str().unwrap(),
+                        "/groups",
+                        json!({ "name": "named", "member_principal_ids": [agent_id] }),
+                    )
+                    .header("Idempotency-Key", new().to_string()),
+                ),
                 ("most members", naming(json!(strangers))),
             ],
         )
         .await;
-        for (lose, restore) in [(REMOVE, REJOIN), (DISABLE, ENABLE)] {
-            self.sql(lose, &peer.principal).await;
+        for (label, who, member, lose, restore, id) in [
+            (
+                "removed member",
+                owner,
+                &peer.principal,
+                REMOVE,
+                REJOIN,
+                &peer.principal,
+            ),
+            (
+                "disabled member",
+                owner,
+                &peer.principal,
+                DISABLE,
+                ENABLE,
+                &peer.principal,
+            ),
+            (
+                "disabled account",
+                owner,
+                &peer.principal,
+                LOCK_OUT,
+                LET_IN,
+                &peer.principal,
+            ),
+            (
+                "disabled service",
+                owner,
+                &service,
+                DISABLE,
+                ENABLE,
+                &service,
+            ),
+            (
+                "disabled agent",
+                steward,
+                &agent_id,
+                DISABLE,
+                ENABLE,
+                &agent_id,
+            ),
+            ("stopped agent", steward, &agent_id, STOP, START, &agent_id),
+            (
+                "expired agent",
+                steward,
+                &agent_id,
+                EXPIRE,
+                ENDLESS,
+                &agent_id,
+            ),
+            (
+                "agent of a removed owner",
+                steward,
+                &readers,
+                REMOVE,
+                REJOIN,
+                &reader.principal,
+            ),
+        ] {
+            self.sql(lose, id).await;
             refuse(
                 unprocessable,
                 reference,
                 vec![
                     ("unknown", naming(json!([unknown]))),
-                    ("former member", naming(json!([first, peer.principal]))),
+                    (label, naming_as(who, json!([member]))),
+                    (label, naming_as(who, json!([owner.principal, member]))),
                 ],
             )
             .await;
-            self.sql(restore, &peer.principal).await;
+            self.sql(restore, id).await;
         }
+        // What was refused for its state alone is accepted once that is restored.
+        assert_eq!(written().await, before);
+        accepted(owner, &peer.principal).await;
+        accepted(owner, &service).await;
+        accepted(steward, &agent_id).await;
+        let before = written().await;
 
         // A write that waited for the workspace clock decides on what was committed
         // meanwhile.
@@ -1182,6 +1287,14 @@ impl GrantCheck<'_> {
             .await;
         json_error(raced, unprocessable, reference).await;
         self.sql(REJOIN, &peer.principal).await;
+        let raced = self
+            .race(
+                naming_as(steward, json!([agent_id])),
+                Some((STOP, &agent_id)),
+            )
+            .await;
+        json_error(raced, unprocessable, reference).await;
+        self.sql(START, &agent_id).await;
         let raced = self
             .race(
                 self.group(steward, new(), &wanted),

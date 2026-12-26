@@ -98,8 +98,8 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
         invitation_id: [u8; 16],
     ) -> impl Future<Output = Result<InvitationRow, IdentityError>> + Send;
 
-    /// Requires a current workspace owner. Every named member must hold a current
-    /// membership of this workspace.
+    /// Requires a current workspace owner. A member is a current human member, an
+    /// enabled service, or a live agent that `getAgent` would show the caller.
     fn create_group(
         &self,
         command: CreateGroup,
