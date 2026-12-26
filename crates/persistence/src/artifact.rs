@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use aw_application::{
     artifact::{
-        ArchiveArtifact, ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload, Download,
-        PublishUpload, ReadArtifact, StageBytes, TombstoneVersion, UpdateArtifact, UpdateFolder,
+        AbortUpload, ArchiveArtifact, ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload,
+        Download, PublishUpload, ReadArtifact, StageBytes, TombstoneVersion, UpdateArtifact,
+        UpdateFolder,
     },
     operation::OperationKind,
     task::{ProofClass, TaskConflict, TaskFailure, TaskOutcome},
@@ -24,6 +25,10 @@ use crate::mutate::{self, Mutation};
 use crate::task::{self, Gate};
 
 const MAX_BLOB: i64 = 64 * 1024 * 1024;
+
+/// The failure code of an upload its creator gave up. Storage keeps such an upload as
+/// `failed`; the readback tells it apart from every other failure by this code.
+const ABORTED: &str = "aborted";
 
 #[derive(Clone)]
 pub struct ArtifactAdapter {
@@ -1194,6 +1199,85 @@ impl ArtifactStore for ArtifactAdapter {
         .await
     }
 
+    /// Gives up an unfinished upload and with it the quota slot, also past its deadline,
+    /// since nothing else releases that slot. Staged bytes stay for the storage cleanup,
+    /// so this needs no artifact store. The artifact itself does not change.
+    async fn abort_upload(&self, command: AbortUpload) -> Result<TaskOutcome, TaskFailure> {
+        checked_reason(&command.reason)?;
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let upload_id = task::uuid_of(command.upload_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let digest = task::fingerprint(
+            OperationKind::AbortArtifactUpload.as_str(),
+            &json!({
+                "reason": command.reason,
+                "upload_id": upload_id.to_string(),
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        // Depends on the caller alone, so it says nothing about the upload.
+        if !access.allows(Action::ArtifactsWrite) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        // The answer has no body to find the upload by, so a replay is authorized here too.
+        let upload = lock_upload(&mut tx, workspace_id, upload_id).await?;
+        if upload.principal_id != access.principal_id {
+            return Err(TaskFailure::NotFound);
+        }
+        let artifact = lock_artifact(&mut tx, workspace_id, upload.artifact_id).await?;
+        require_artifact(
+            &mut tx,
+            &access,
+            workspace_id,
+            artifact.project_id,
+            Action::ArtifactsWrite,
+            at,
+        )
+        .await?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        if !matches!(upload.state.as_str(), "pending" | "staged") {
+            return Err(TaskFailure::Conflict(TaskConflict::UploadState));
+        }
+        mark_upload(
+            &mut tx,
+            workspace_id,
+            upload_id,
+            "failed",
+            Some(ABORTED),
+            at,
+        )
+        .await?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::AbortArtifactUpload,
+                fingerprint: &digest,
+                target_type: "artifact",
+                target_id: upload.artifact_id,
+                project_id: artifact.project_id,
+                status: 204,
+                body: json!({}),
+                succeeded: true,
+                action: "artifacts.write",
+                version: artifact.revision,
+                reason: Some(command.reason.as_str()),
+                event_type: None,
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
     async fn read_version(&self, command: ReadArtifact) -> Result<TaskOutcome, TaskFailure> {
         let workspace_id = task::uuid_of(command.workspace_id);
         let artifact_id = task::uuid_of(command.artifact_id);
@@ -2027,6 +2111,7 @@ pub(crate) async fn artifact_detail(
 pub(crate) struct UploadTarget {
     pub(crate) project_id: Option<Uuid>,
     upload_id: Uuid,
+    /// As stored, except that an aborted upload is `aborted` rather than `failed`.
     state: String,
     expires: time::OffsetDateTime,
     size: i64,
@@ -2043,7 +2128,9 @@ pub(crate) async fn upload_target(
 ) -> Result<UploadTarget, TaskFailure> {
     let presented = credential_of(access)?;
     let row = sqlx::query(
-        "SELECT a.project_id, u.state, u.expires_at, u.expected_byte_count, u.expected_sha256
+        "SELECT a.project_id, u.expires_at, u.expected_byte_count, u.expected_sha256,
+                CASE WHEN u.state = 'failed' AND u.failure_code = $6
+                     THEN 'aborted' ELSE u.state END AS state
          FROM aw.artifact_uploads u
          JOIN aw.artifacts a
            ON a.workspace_id = u.workspace_id AND a.artifact_id = u.artifact_id
@@ -2057,6 +2144,7 @@ pub(crate) async fn upload_target(
     .bind(access.principal_id)
     .bind(presented.token_id)
     .bind(presented.session_id)
+    .bind(ABORTED)
     .fetch_optional(&mut **tx)
     .await
     .map_err(task::unavailable)?

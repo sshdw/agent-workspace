@@ -1,8 +1,8 @@
 //! Artifact version history, upload, publish, download, and tombstone routes.
 
 use aw_application::artifact::{
-    ArchiveArtifact, ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload, PublishUpload,
-    ReadArtifact, StageBytes, TombstoneVersion, UpdateArtifact, UpdateFolder,
+    AbortUpload, ArchiveArtifact, ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload,
+    PublishUpload, ReadArtifact, StageBytes, TombstoneVersion, UpdateArtifact, UpdateFolder,
 };
 use aw_application::task::TaskFailure;
 use axum::{
@@ -42,6 +42,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/publish",
             post(publish),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifact-uploads/{upload_id}/abort",
+            post(abort_upload),
         )
         .route(
             "/v1/workspaces/{workspace_id}/folders",
@@ -125,6 +129,12 @@ pub(crate) struct ArchiveBody {
     #[serde(deserialize_with = "revision")]
     pub(crate) expected_revision: i64,
     pub(crate) reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReasonBody {
+    reason: String,
 }
 
 pub(crate) fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
@@ -415,6 +425,35 @@ async fn publish(
                 expected_artifact_revision: expected,
                 ownership: None,
                 expected_task_revision: None,
+            })
+            .await,
+    )
+}
+
+async fn abort_upload(
+    State(state): State<health::HubState>,
+    Path((workspace_id, upload_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: ReasonBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .abort_upload(AbortUpload {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                upload_id: *upload_id.as_bytes(),
+                reason: body.reason,
             })
             .await,
     )
