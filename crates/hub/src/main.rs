@@ -5,6 +5,7 @@ mod git;
 mod health;
 mod identity;
 mod knowledge;
+mod maintenance;
 #[cfg(all(feature = "mcp-http-test", debug_assertions))]
 mod mcp;
 mod quota;
@@ -58,7 +59,7 @@ async fn run() -> Result<(), &'static str> {
                 .merge(reviews::routes());
             #[cfg(all(feature = "mcp-http-test", debug_assertions))]
             let app = app.merge(mcp::fixture_routes(state.clone(), listen)?);
-            let app = app.with_state(state);
+            let app = app.with_state(state.clone());
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
                 .map_err(|_| "could not bind the Hub listener")?;
@@ -67,9 +68,10 @@ async fn run() -> Result<(), &'static str> {
                 .map_err(|_| "could not inspect the Hub listener")?
                 .port();
             println!("aw-hub: listening on port {port}");
-            axum::serve(listener, app)
-                .await
-                .map_err(|_| "the Hub listener stopped")
+            tokio::select! {
+                result = axum::serve(listener, app) => result.map_err(|_| "the Hub listener stopped"),
+                never = maintenance::run(state.datastore, state.tasks) => never,
+            }
         }
     }
 }

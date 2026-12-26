@@ -25,7 +25,7 @@ SERVE_SETUP = re.compile(
     r"let state\s*=\s*health::new_state\(PostgresReadiness::new\(db\),\s*identity,\s*artifact_root\)\?;\s*"
     r"let app\s*=\s*Router::new\(\)(?P<merges>[^;]*);\s*"
     rf"{FIXTURE_GATE}\s*let app\s*=\s*app\.merge\(mcp::fixture_routes\(state\.clone\(\),\s*listen\)\?\);\s*"
-    r"let app\s*=\s*app\.with_state\(state\);\s*let listener\s*=\s*tokio::net::TcpListener::bind\(listen\)"
+    r"let app\s*=\s*app\.with_state\(state\.clone\(\)\);\s*let listener\s*=\s*tokio::net::TcpListener::bind\(listen\)"
 )
 MERGE = re.compile(rf"\.merge\(\s*({IDENT})::({IDENT})\(\)\s*,?\s*\)\s*")
 METHOD = re.compile(rf"({IDENT})\(\s*{SYMBOL}\s*,?\s*\)")

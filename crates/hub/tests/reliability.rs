@@ -23,7 +23,7 @@ use aw_application::{
 use aw_persistence::{
     identity::IdentityAdapter,
     task::{
-        TaskAdapter,
+        LeaseExpiryScan, TaskAdapter,
         disclosure::{Disclosure, McpErrorScope, McpReceiptLookup, McpTarget},
     },
 };
@@ -845,6 +845,51 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     .execute(&admin)
     .await
     .unwrap();
+    // A second serving Hub starts with overdue work. Observe only through
+    // the fixture database until one of the Hubs commits the loss.
+    let replica = Hub::launch(runtime_url.as_str(), &setup_secret).await;
+    let workspace_key = Uuid::from_bytes(workspace_uuid);
+    let task_key = Uuid::from_bytes(loss_uuid);
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let lost: bool = sqlx::query_scalar(
+                "SELECT t.state = 'worker_lost' AND t.current_recovery_id IS NOT NULL
+                        AND l.state = 'expired' AND l.ended_at >= l.expires_at
+                 FROM aw.tasks t JOIN aw.task_leases l USING (workspace_id, task_id)
+                 WHERE t.workspace_id = $1 AND t.task_id = $2 AND l.lease_id = $3",
+            )
+            .bind(workspace_key)
+            .bind(task_key)
+            .bind(Uuid::parse_str(expired_lease).unwrap())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+            if lost {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Hub must expire the lease without a client request");
+    drop(replica);
+    assert_eq!(
+        transport_tasks
+            .expire_due_leases(&mut LeaseExpiryScan::default())
+            .await
+            .unwrap(),
+        0
+    );
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT state = 'active' AND ended_at IS NULL AND expires_at > clock_timestamp()
+         FROM aw.task_leases WHERE workspace_id = $1 AND lease_id = $2",
+    )
+    .bind(workspace_key)
+    .bind(Uuid::parse_str(&lease_id).unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert!(fresh, "the renewed lease must remain active");
     let expired_renew = hub
         .client
         .post(format!(
@@ -882,6 +927,76 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     .await
     .unwrap();
     assert!(package.1 == "partial" || package.1 == "unknown");
+    assert_eq!(package.2, "blocked");
+    let reclaim = transport_tasks
+        .claim_task(ClaimTask {
+            proof: browser(browser_proof),
+            workspace_id: workspace_uuid,
+            task_id: loss_uuid,
+            expected_revision: 3,
+            operation_id: *Uuid::new_v4().as_bytes(),
+            session_id: None,
+            resources: vec![],
+            recovery: false,
+            override_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reclaim.status, 409);
+    let denial: Value = serde_json::from_str(&reclaim.body_json).unwrap();
+    assert_eq!(denial["error"]["code"], "recovery_blocked");
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM aw.recovery_packages
+                 WHERE workspace_id = $1 AND task_id = $2),
+                (SELECT count(*) FROM aw.jobs
+                 WHERE workspace_id = $1 AND job_kind = 'task_recovery' AND dedup_key = $3),
+                (SELECT count(*) FROM aw.audit_records
+                 WHERE workspace_id = $1 AND target_id = $2 AND action = 'lease.expired')",
+    )
+    .bind(workspace_key)
+    .bind(task_key)
+    .bind(expired_claim["lease"]["attempt_id"].as_str().unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1));
+    let facts: Vec<(i64, String, Uuid, bool)> = sqlx::query_as(
+        "SELECT e.event_position, e.event_type, e.aggregate_id,
+                a.audit_id IS NOT NULL AND a.source_kind = 'hub_maintenance'
+                AND a.actor_principal_id IS NULL AND a.operation_id IS NULL
+                AND e.actor_principal_id IS NULL AND e.operation_id IS NULL
+         FROM aw.outbox_events e
+         LEFT JOIN aw.audit_records a USING (workspace_id, correlation_id)
+         WHERE e.workspace_id = $1 AND e.aggregate_id IN ($2, $3, $4)
+           AND e.event_type IN ('lease.expired', 'task.worker_lost', 'recovery.changed')
+         ORDER BY e.event_position",
+    )
+    .bind(workspace_key)
+    .bind(task_key)
+    .bind(Uuid::parse_str(expired_lease).unwrap())
+    .bind(Uuid::parse_str(&package.0).unwrap())
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(facts.len(), 3);
+    for (index, (kind, id)) in [
+        ("lease.expired", expired_lease),
+        ("task.worker_lost", loss_id.as_str()),
+        ("recovery.changed", package.0.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            facts[index],
+            (
+                facts[0].0 + index as i64,
+                kind.to_owned(),
+                Uuid::parse_str(id).unwrap(),
+                true
+            )
+        );
+    }
     Transport::recovery_metadata(
         &transport_tasks,
         || EventPoll {
@@ -1255,6 +1370,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     let snapshot: Value = serde_json::from_str(&snapshot.body_json).unwrap();
     let cursor = snapshot["resume_cursor"].as_str().unwrap();
     claim(&hub, &cookie, &csrf, &workspace, &id).await;
+    fixture.stale_expiry_candidates().await;
     fixture.browser_lock_order(proof).await;
     let agent = Uuid::parse_str(&agent_id).unwrap();
     let owner_principal: Uuid = sqlx::query_scalar(
@@ -1315,6 +1431,21 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
             Uuid::parse_str(&release_id).unwrap(),
         )
         .await;
+    // Claim before the replay checks log out the browser session. Stop the
+    // serving Hub so its worker cannot race the controlled scan below.
+    let mut tasks = Vec::new();
+    for i in 0..65 {
+        let title = format!("Sweep {i}");
+        let task = make_task(&hub, &cookie, &csrf, &workspace, &project_id, &title).await;
+        claim(&hub, &cookie, &csrf, &workspace, &task).await;
+        tasks.push(Uuid::parse_str(&task).unwrap());
+    }
+    drop(hub);
+    tasks.sort_unstable();
+    fixture
+        .expiry_sweep_retries(&tasks, runtime_url.as_str())
+        .await;
+
     fixture.events(&db, proof, cursor).await;
     let transport_grant = provision_agent_grant().await;
     fixture.finite_responses().await;
@@ -1369,6 +1500,168 @@ struct Transport<'a> {
 }
 
 impl Transport<'_> {
+    async fn expiry_sweep_retries(&self, tasks: &[Uuid], runtime: &str) {
+        // Equal deadlines put the 33 original candidates in task ID order.
+        let (original, later) = tasks.split_at(33);
+        sqlx::query(
+            "UPDATE aw.task_leases SET issued_at = now() - interval '2 seconds',
+                expires_at = CASE WHEN task_id = ANY($2) THEN now() - interval '1 second'
+                                  ELSE now() + interval '2 minutes' END
+             WHERE workspace_id = $1 AND task_id = ANY($3) AND ended_at IS NULL",
+        )
+        .bind(self.workspace)
+        .bind(original)
+        .bind(tasks)
+        .execute(self.admin)
+        .await
+        .unwrap();
+
+        // Cancel the first tick only once its oldest candidate is waiting.
+        let mut scan = LeaseExpiryScan::default();
+        let mut clock = self.admin.begin().await.unwrap();
+        let blocker = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE",
+        )
+        .bind(self.workspace)
+        .fetch_one(&mut *clock)
+        .await
+        .unwrap();
+        tokio::select! {
+            result = self.tasks.expire_due_leases(&mut scan) => panic!("unexpected tick: {result:?}"),
+            _ = self.wait_for_reader(blocker, "%workspace_clocks%FOR UPDATE%") => {}
+        }
+        clock.rollback().await.unwrap();
+
+        // The next full page's first lease hits a real lock timeout. Other
+        // candidates can commit, and the error must remain observable.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(runtime)
+            .await
+            .unwrap();
+        admin_stmt(&pool, "SET lock_timeout = '100ms'").await;
+        let scanner = TaskAdapter::new(pool);
+        let mut lock = self.admin.begin().await.unwrap();
+        sqlx::query(
+            "SELECT 1 FROM aw.task_leases WHERE workspace_id = $1 AND task_id = $2 FOR UPDATE",
+        )
+        .bind(self.workspace)
+        .bind(original[1])
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+        assert!(matches!(
+            timeout(WAIT, scanner.expire_due_leases(&mut scan))
+                .await
+                .unwrap(),
+            Err(TaskFailure::Unavailable)
+        ));
+        lock.rollback().await.unwrap();
+        let pending: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT task_id FROM aw.task_leases
+             WHERE workspace_id = $1 AND task_id = ANY($2) AND ended_at IS NULL ORDER BY task_id",
+        )
+        .bind(self.workspace)
+        .bind(original)
+        .fetch_all(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(pending, original[..2]);
+
+        // A fresh full page becomes due after the sweep began. It must not
+        // postpone wrapping to the cancelled and failed candidates.
+        sqlx::query(
+            "UPDATE aw.task_leases SET expires_at = statement_timestamp()
+             WHERE workspace_id = $1 AND task_id = ANY($2) AND ended_at IS NULL",
+        )
+        .bind(self.workspace)
+        .bind(later)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(scanner.expire_due_leases(&mut scan).await.unwrap(), 0);
+        assert_eq!(scanner.expire_due_leases(&mut scan).await.unwrap(), 32);
+        let retried: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.task_leases
+             WHERE workspace_id = $1 AND task_id = ANY($2) AND state = 'expired'",
+        )
+        .bind(self.workspace)
+        .bind(&original[..2])
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(retried, 2);
+        assert_eq!(scanner.expire_due_leases(&mut scan).await.unwrap(), 2);
+    }
+
+    async fn stale_expiry_candidates(&self) {
+        let mut clock = self.admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE")
+            .bind(self.workspace)
+            .fetch_one(&mut *clock)
+            .await
+            .unwrap();
+        // Expose an overdue snapshot while the clock holder has a new
+        // deadline pending. Neither scanner may act on its provisional read.
+        sqlx::query(
+            "UPDATE aw.task_leases SET issued_at = now() - interval '2 seconds',
+                    expires_at = now() - interval '1 second'
+             WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL",
+        )
+        .bind(self.workspace)
+        .bind(self.task)
+        .execute(self.admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE aw.task_leases SET expires_at = clock_timestamp() + interval '2 minutes'
+             WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL",
+        )
+        .bind(self.workspace)
+        .bind(self.task)
+        .execute(&mut *clock)
+        .await
+        .unwrap();
+        let scans = [self.tasks.clone(), self.tasks.clone()].map(|tasks| {
+            tokio::spawn(async move {
+                tasks
+                    .expire_due_leases(&mut LeaseExpiryScan::default())
+                    .await
+            })
+        });
+        timeout(WAIT, async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                     AND wait_event_type = 'Lock' AND application_name <> 'aw-hub-runtime'
+                     AND query LIKE '%FROM aw.workspace_clocks%FOR UPDATE%'",
+                )
+                .fetch_one(self.admin)
+                .await
+                .unwrap();
+                if waiting >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both scanners must wait for the workspace clock");
+        clock.commit().await.unwrap();
+        for scan in scans {
+            assert_eq!(timeout(WAIT, scan).await.unwrap().unwrap().unwrap(), 0);
+        }
+        let active: bool = sqlx::query_scalar(
+            "SELECT state = 'active' FROM aw.task_leases WHERE workspace_id = $1 AND task_id = $2",
+        )
+        .bind(self.workspace)
+        .bind(self.task)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert!(active);
+    }
+
     async fn wait_for_reader(&self, blocker: i32, statement: &str) -> i32 {
         timeout(WAIT, async {
             loop {
