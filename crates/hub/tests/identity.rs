@@ -1048,6 +1048,22 @@ impl GrantCheck<'_> {
             .await;
             self.sql(restore, agent).await;
         }
+        // A credential cut to the lifetime ends with it, and then rotates like any expired one.
+        self.sql(EXPIRE, &child).await;
+        self.sql(
+            "UPDATE aw.api_tokens SET expires_at = created_at + interval '1 microsecond'
+             WHERE api_token_id = $1::uuid",
+            &credential(&rotated),
+        )
+        .await;
+        check(
+            "rotation after the lifetime".to_owned(),
+            rotate(credential(&rotated)),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+        self.sql(DAY, &child).await;
         // A child registered under the agent of another member has no authority.
         sqlx::query(
             "UPDATE aw.principals SET owner_principal_id = $2::uuid WHERE principal_id = $1::uuid",
@@ -1100,6 +1116,33 @@ impl GrantCheck<'_> {
             .status();
         self.sql(START, &child).await;
 
+        // A child that may no longer act frees its slot, although its row stays `active`.
+        const LEGACY_EXPIRE: &str = "UPDATE aw.agents
+            SET created_at = created_at - interval '25 hours', lifetime_ends_at = NULL
+            WHERE agent_id = $1::uuid";
+        let refused = (StatusCode::BAD_REQUEST, "invalid_request");
+        let crowded = self.agent(owner, None).await;
+        let mut children = Vec::new();
+        for _ in 0..10 {
+            children.push(self.agent(owner, Some(&crowded)).await);
+        }
+        for (label, end, ended) in [
+            ("expired", EXPIRE, &children[0]),
+            (
+                "expired without a stored lifetime",
+                LEGACY_EXPIRE,
+                &children[1],
+            ),
+            ("disabled", DISABLE, &children[2]),
+        ] {
+            let next = || self.register(owner, Some(&crowded));
+            let full = format!("eleventh child before one is {label}");
+            check(full, next(), refused.0, refused.1).await;
+            self.sql(end, ended).await;
+            let freed = format!("child in the slot of one {label}");
+            check(freed, next(), created, "").await;
+        }
+
         // The descendant caps count the whole tree, not the subtree of the parent.
         let sibling = self.agent(owner, Some(&root)).await;
         let fill = async |count: i32, lifecycle: &str| {
@@ -1134,19 +1177,31 @@ impl GrantCheck<'_> {
         // The root already has two children.
         fill(47, "active").await;
         check("fiftieth active".to_owned(), under(), created, "").await;
-        let refused = (StatusCode::BAD_REQUEST, "invalid_request");
-        check(
-            "fifty-first active".to_owned(),
-            under(),
-            refused.0,
-            refused.1,
-        )
-        .await;
+        const EXPIRE_ONE: &str = "UPDATE aw.agents
+            SET lifetime_ends_at = created_at + interval '1 microsecond'
+            WHERE agent_id = (SELECT agent_id FROM aw.agents WHERE parent_agent_id = $1::uuid
+                AND lifetime_ends_at > clock_timestamp() LIMIT 1)";
+        const LEGACY_EXPIRE_ONE: &str = "UPDATE aw.agents
+            SET created_at = created_at - interval '25 hours', lifetime_ends_at = NULL
+            WHERE agent_id = (SELECT agent_id FROM aw.agents WHERE parent_agent_id = $1::uuid
+                AND lifetime_ends_at > clock_timestamp() LIMIT 1)";
+        for (label, end) in [
+            ("expired", EXPIRE_ONE),
+            ("expired without a stored lifetime", LEGACY_EXPIRE_ONE),
+            // Its fillers keep their own lifetime, but cannot outlive it.
+            ("under an expired agent", EXPIRE),
+        ] {
+            let full = format!("fifty-first active before one is {label}");
+            check(full, under(), refused.0, refused.1).await;
+            self.sql(end, &sibling).await;
+            let freed = format!("descendant in the slot of one {label}");
+            check(freed, under(), created, "").await;
+        }
         sqlx::query("UPDATE aw.agents SET lifecycle = 'stopped' WHERE display_name = 'Filler'")
             .execute(self.admin)
             .await
             .unwrap();
-        fill(49, "stopped").await;
+        fill(46, "stopped").await;
         check("hundredth registered".to_owned(), under(), created, "").await;
         check(
             "hundred and first registered".to_owned(),

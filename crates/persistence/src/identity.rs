@@ -1706,33 +1706,42 @@ impl RegistryStore for IdentityAdapter {
             None => None,
         };
         if let (Some(id), Some(parent)) = (parent_agent_id, &parent) {
-            let children: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM aw.agents WHERE workspace_id = $1 AND parent_agent_id = $2
-                 AND lifecycle = 'active'",
-            )
-            .bind(uuid_of(workspace_id))
-            .bind(uuid_of(id))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(err_sql)?;
-            let descendants: (i64, i64) = sqlx::query_as(
+            // No job moves an ended agent out of `active`, so its slot is freed here, by the
+            // lifetime rule of `live_agent`: the earliest end from the agent up to the root.
+            let (children, active, registered): (i64, i64, i64) = sqlx::query_as(
                 "WITH RECURSIVE tree AS (
-                    SELECT agent_id, lifecycle FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2
+                    SELECT agent_id, parent_agent_id, lifecycle, lifetime_ends_at AS ends_at
+                    FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2
                     UNION ALL
-                    SELECT a.agent_id, a.lifecycle FROM aw.agents a
-                    JOIN tree t ON a.parent_agent_id = t.agent_id WHERE a.workspace_id = $1
-                 ) SELECT count(*) FILTER (WHERE lifecycle = 'active'), count(*) FROM tree WHERE agent_id <> $2",
+                    SELECT a.agent_id, a.parent_agent_id, a.lifecycle,
+                           LEAST(t.ends_at, a.lifetime_ends_at, a.created_at + $4 * interval '1 hour')
+                    FROM aw.agents a JOIN tree t ON a.parent_agent_id = t.agent_id
+                    WHERE a.workspace_id = $1
+                 ), descendants AS (
+                    SELECT t.parent_agent_id,
+                           t.lifecycle = 'active' AND t.ends_at > clock_timestamp()
+                               AND p.disabled_at IS NULL AS active
+                    FROM tree t
+                    JOIN aw.principals p ON p.workspace_id = $1 AND p.principal_id = t.agent_id
+                    WHERE t.agent_id <> $2
+                 )
+                 SELECT count(*) FILTER (WHERE active AND parent_agent_id = $3),
+                        count(*) FILTER (WHERE active), count(*)
+                 FROM descendants",
             )
             .bind(uuid_of(workspace_id))
             .bind(parent.root)
+            .bind(uuid_of(id))
+            .bind(registry::CHILD_LIFETIME_HOURS)
             .fetch_one(&mut *tx)
             .await
             .map_err(err_sql)?;
-            registry::check_child_slot(parent.depth, children, descendants.0, descendants.1)
-                .map_err(|error| match error {
+            registry::check_child_slot(parent.depth, children, active, registered).map_err(
+                |error| match error {
                     LineageError::Cycle => IdentityError::Conflict,
                     _ => IdentityError::InvalidRequest,
-                })?;
+                },
+            )?;
         }
         let at = now(&mut tx).await?;
         let lifetime = parent.map(|parent| {
