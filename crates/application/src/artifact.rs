@@ -39,6 +39,26 @@ pub struct ArchiveFolder {
     pub reason: String,
 }
 
+pub struct UpdateArtifact {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub artifact_id: [u8; 16],
+    pub expected_revision: i64,
+    pub name: Option<String>,
+    /// `None` keeps the folder. `Some(None)` takes the artifact out of its folder.
+    pub folder_id: Option<Option<[u8; 16]>>,
+}
+
+pub struct ArchiveArtifact {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub artifact_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 pub struct CreateUpload {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -109,6 +129,16 @@ pub trait ArtifactStore: Clone + Send + Sync + 'static {
     fn archive_folder(
         &self,
         command: ArchiveFolder,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn update_artifact(
+        &self,
+        command: UpdateArtifact,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn archive_artifact(
+        &self,
+        command: ArchiveArtifact,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn create_upload(

@@ -1095,6 +1095,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     verify_update_folder(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_upload_readback(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_archive_folder(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_artifact_lifecycle(&hub, &admin, &root.0, &workspace, &cookie, &csrf).await;
 }
 
 #[tokio::test]
@@ -6623,6 +6624,858 @@ async fn verify_archive_folder(
             .await
             .unwrap();
             assert!(consistent, "{what}");
+        }
+    }
+}
+
+async fn verify_artifact_lifecycle(
+    hub: &Hub,
+    admin: &PgPool,
+    root: &std::path::Path,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    use reqwest::Method;
+
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let uuid = |id: &str| Uuid::parse_str(id).unwrap();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let human = |path: String, body: Value| async move {
+        mutate(hub, cookie, csrf, &path, body, StatusCode::CREATED).await
+    };
+    // Uploads left open by the earlier scenarios would use up the workspace quota.
+    sqlx::query(
+        "UPDATE aw.artifact_uploads
+         SET state = 'failed', failure_code = 'test', finished_at = clock_timestamp()
+         WHERE workspace_id = $1 AND state IN ('pending', 'staged')",
+    )
+    .bind(ws_uuid)
+    .execute(admin)
+    .await
+    .unwrap();
+    let mut projects = Vec::new();
+    for (name, visibility) in [
+        ("AL Open", "workspace"),
+        ("AL Other", "workspace"),
+        ("AL Restricted", "restricted"),
+        ("AL Archived", "workspace"),
+    ] {
+        let created = human(
+            format!("{prefix}/projects"),
+            json!({ "name": name, "visibility": visibility, "review_policy": {} }),
+        )
+        .await;
+        projects.push(text(&created["project_id"]));
+    }
+    let [open, other, restricted, gone] = [&projects[0], &projects[1], &projects[2], &projects[3]];
+    let owner_id: String = sqlx::query_scalar(
+        "SELECT principal_id::text FROM aw.principals p
+         JOIN aw.human_users u USING (user_id)
+         WHERE p.workspace_id = $1 AND u.login_key = 'owner@example.test'",
+    )
+    .bind(ws_uuid)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let agent = human(
+        format!("{prefix}/agents"),
+        json!({ "display_name": "al-agent" }),
+    )
+    .await;
+    let agent_id = text(&agent["agent_id"]);
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let mut tokens = Vec::new();
+    for (principal, scopes) in [
+        (
+            &owner_id,
+            json!([
+                "artifacts.write",
+                "artifacts.delete",
+                "artifacts.read",
+                "workspace.read"
+            ]),
+        ),
+        (&owner_id, json!(["artifacts.write"])),
+        (&owner_id, json!(["artifacts.delete"])),
+        (&owner_id, json!(["artifacts.read"])),
+        (&agent_id, json!(["artifacts.write", "artifacts.read"])),
+    ] {
+        let token = human(
+            format!("{prefix}/credentials"),
+            json!({
+                "principal_id": principal,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }),
+        )
+        .await;
+        tokens.push(text(&token["token"]));
+    }
+    let [full, writer, remover, reader, agent] =
+        [&tokens[0], &tokens[1], &tokens[2], &tokens[3], &tokens[4]];
+
+    let send = |method: Method, token: &str, path: String, key: Uuid, body: String| {
+        hub.client
+            .request(method, format!("{}{prefix}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", key.to_string())
+            .body(body)
+            .send()
+    };
+    let get = |token: &str, path: String, status: StatusCode| {
+        let request = hub
+            .client
+            .get(format!("{}{prefix}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {token}"))
+            .send();
+        async move { json_at(request.await.unwrap(), status).await }
+    };
+    let edit = |token: &str, id: &str, body: Value, status: StatusCode| {
+        let path = format!("/artifacts/{id}");
+        let request = send(Method::PATCH, token, path, Uuid::new_v4(), body.to_string());
+        async move { json_at(request.await.unwrap(), status).await }
+    };
+    let at = |revision: &str| json!({ "expected_revision": revision, "reason": "al-reason" });
+    let archive = |token: &str, id: &str, revision: &str, status: StatusCode| {
+        let path = format!("/artifacts/{id}/archive");
+        let body = at(revision).to_string();
+        let request = send(Method::POST, token, path, Uuid::new_v4(), body);
+        async move { json_at(request.await.unwrap(), status).await }
+    };
+    let folder = |name: &'static str, project: Option<&String>| {
+        let mut body = json!({ "name": name });
+        if let Some(project) = project {
+            body["project_id"] = json!(project);
+        }
+        let created = human(format!("{prefix}/folders"), body);
+        async move { text(&created.await["folder_id"]) }
+    };
+    // Every upload declares the same four bytes.
+    let sha = hex(&Sha256::digest(b"body"));
+    let intent = |name: &str, extra: Value| {
+        let mut body = json!({
+            "name": name,
+            "media_type": "text/plain",
+            "size_bytes": "4",
+            "sha256": sha
+        });
+        for (field, value) in extra.as_object().unwrap() {
+            body[field] = value.clone();
+        }
+        body.to_string()
+    };
+    let upload = |token: &str, name: &str, extra: Value| {
+        let path = "/artifact-uploads".to_owned();
+        let request = send(
+            Method::POST,
+            token,
+            path,
+            Uuid::new_v4(),
+            intent(name, extra),
+        );
+        async move {
+            let made = json_at(request.await.unwrap(), StatusCode::CREATED).await;
+            text(&made["upload_id"])
+        }
+    };
+    let stage = |token: &str, upload: &str, status: StatusCode| {
+        let request = hub
+            .client
+            .put(format!(
+                "{}{prefix}/artifact-uploads/{upload}/content",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/octet-stream")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .body("body")
+            .send();
+        async move { json_at(request.await.unwrap(), status).await }
+    };
+    let publish = |token: &str, upload: &str| {
+        let path = format!("/artifact-uploads/{upload}/publish");
+        send(Method::POST, token, path, Uuid::new_v4(), "{}".to_owned())
+    };
+    // A published artifact at revision 2, as its ID and version ID.
+    let file = |name: &'static str, extra: Value| async move {
+        let made = upload(full, name, extra).await;
+        stage(full, &made, StatusCode::OK).await;
+        let version = json_at(publish(full, &made).await.unwrap(), StatusCode::CREATED).await;
+        assert_eq!(version["revision"], "2");
+        (
+            text(&version["artifact_id"]),
+            text(&version["artifact_version_id"]),
+        )
+    };
+    let owner_of = |upload: String| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT artifact_id::text FROM aw.artifact_uploads WHERE upload_id = $1",
+        )
+        .bind(uuid(&upload))
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    // Everything a refused request could have touched.
+    let state = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT concat(
+                (SELECT string_agg(a::text, ';' ORDER BY a.artifact_id)
+                 FROM aw.artifacts a WHERE a.workspace_id = $1),
+                (SELECT string_agg(u::text, ';' ORDER BY u.upload_id)
+                 FROM aw.artifact_uploads u WHERE u.workspace_id = $1),
+                (SELECT string_agg(v::text, ';' ORDER BY v.artifact_version_id)
+                 FROM aw.artifact_versions v WHERE v.workspace_id = $1),
+                (SELECT string_agg(o::text, ';' ORDER BY o.object_id)
+                 FROM aw.workspace_objects o WHERE o.workspace_id = $1),
+                (SELECT count(*) FROM aw.audit_records WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.outbox_events WHERE workspace_id = $1), ' ',
+                (SELECT count(*) FROM aw.operations WHERE workspace_id = $1))",
+        )
+        .bind(ws_uuid)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+    let run = |sql: &'static str, id: String| async move {
+        sqlx::query(sql)
+            .bind(uuid(&id))
+            .execute(admin)
+            .await
+            .unwrap();
+    };
+    let bare = |mut failed: Value| {
+        failed["error"]
+            .as_object_mut()
+            .unwrap()
+            .remove("request_id")
+            .unwrap();
+        failed
+    };
+    // The event, the audit record and the lookup row that one change leaves behind.
+    let recorded = |id: String, project: Option<String>, revision: i64, action: &'static str| async move {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT
+               (SELECT count(*) FROM aw.outbox_events
+                WHERE workspace_id = $1 AND aggregate_type = 'artifact' AND aggregate_id = $2
+                  AND event_type = 'artifact.changed' AND aggregate_version = $4
+                  AND payload = '{\"change\": \"updated\"}'::jsonb
+                  AND project_id IS NOT DISTINCT FROM $3),
+               (SELECT count(*) FROM aw.audit_records
+                WHERE workspace_id = $1 AND target_type = 'artifact' AND target_id = $2
+                  AND target_version = $4 AND action = $5 AND result = 'succeeded'
+                  AND reason IS NOT DISTINCT FROM
+                      CASE WHEN $5 = 'artifacts.delete' THEN 'al-reason' END
+                  AND project_id IS NOT DISTINCT FROM $3),
+               (SELECT count(*) FROM aw.artifacts a
+                JOIN aw.workspace_objects o
+                  ON o.workspace_id = a.workspace_id AND o.object_id = a.artifact_id
+                 AND o.object_type = 'artifact'
+                 AND o.archived_at IS NOT DISTINCT FROM a.archived_at
+                WHERE a.workspace_id = $1 AND a.artifact_id = $2 AND a.revision = $4
+                  AND a.project_id IS NOT DISTINCT FROM $3
+                  AND (a.archived_at IS NOT NULL) = ($5 = 'artifacts.delete'))",
+        )
+        .bind(ws_uuid)
+        .bind(uuid(&id))
+        .bind(project.map(|id| uuid(&id)))
+        .bind(revision)
+        .bind(action)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+    };
+
+    // Rename and move in both scopes, then archive. No version or byte changes.
+    for project in [Some(open), None] {
+        let scope = project.map_or(json!({}), |id| json!({ "project_id": id }));
+        let place = folder("al-place", project).await;
+        let (id, version) = file("al-sentinel.txt", scope).await;
+        let bytes = format!("/artifacts/{id}/versions/{version}/content");
+        let mut current = get(full, format!("/artifacts/{id}"), StatusCode::OK).await;
+        for (revision, change) in [
+            ("3", json!({ "name": "al-sentinel-renamed.txt" })),
+            ("4", json!({ "folder_id": place })),
+            // An edit that names no field is valid and still counts as a revision.
+            ("5", json!({})),
+            ("6", json!({ "name": "al-sentinel.txt", "folder_id": null })),
+            ("7", json!({ "folder_id": place })),
+        ] {
+            let number: i64 = revision.parse().unwrap();
+            let mut body = change.clone();
+            body["expected_revision"] = json!((number - 1).to_string());
+            let changed = edit(full, &id, body, StatusCode::OK).await;
+            current["revision"] = json!(revision);
+            for (field, value) in change.as_object().unwrap() {
+                current[field] = value.clone();
+            }
+            assert_eq!(changed, current);
+            assert_eq!(changed["current_version_id"], json!(version));
+            let read = get(full, format!("/artifacts/{id}"), StatusCode::OK).await;
+            assert_eq!(read, changed);
+            let left = recorded(id.clone(), project.cloned(), number, "artifacts.write").await;
+            assert_eq!(left, (1, 1, 1));
+        }
+
+        let archived = archive(full, &id, "7", StatusCode::OK).await;
+        current["revision"] = json!("8");
+        current["status"] = json!("archived");
+        assert_eq!(archived, current);
+        let left = recorded(id.clone(), project.cloned(), 8, "artifacts.delete").await;
+        assert_eq!(left, (1, 1, 1));
+        for path in [
+            format!("/artifacts/{id}"),
+            format!("/artifacts/{id}/versions"),
+            format!("/artifacts/{id}/versions/{version}"),
+            bytes.clone(),
+        ] {
+            let failed = get(full, path, StatusCode::NOT_FOUND).await;
+            assert_eq!(failed["error"]["code"], "not_found");
+        }
+        let items = get(full, "/artifacts?limit=200".to_owned(), StatusCode::OK).await;
+        let items = items["items"].as_array().unwrap().clone();
+        assert!(items.iter().all(|item| item["artifact_id"] != json!(id)));
+        let search = "/search?q=al-sentinel&kind=artifact&limit=40".to_owned();
+        let hits = get(full, search, StatusCode::OK).await;
+        assert_eq!(hits["items"], json!([]));
+        // The version, its reference and its bytes are all retained.
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.artifact_versions v
+             JOIN aw.artifact_blob_refs r USING (workspace_id, artifact_version_id)
+             JOIN aw.artifact_blobs b ON b.workspace_id = v.workspace_id AND b.sha256 = r.sha256
+             WHERE v.artifact_version_id = $1 AND v.withdrawn_at IS NULL
+               AND b.state = 'available'",
+        )
+        .bind(uuid(&version))
+        .fetch_one(admin)
+        .await
+        .unwrap();
+        assert_eq!(kept, 1);
+        let stored = root.join(format!("blobs/{workspace}/sha256/{}/{sha}", &sha[..2]));
+        assert_eq!(fs::read(stored).unwrap(), b"body");
+        // The folder is free once its only artifact is archived.
+        let path = format!("/folders/{place}/archive");
+        let closed = send(
+            Method::POST,
+            full,
+            path,
+            Uuid::new_v4(),
+            at("1").to_string(),
+        );
+        json_at(closed.await.unwrap(), StatusCode::OK).await;
+    }
+
+    // Artifacts and folders that do not resolve.
+    let in_project = |id: &String| json!({ "project_id": id });
+    let (target, target_version) = file("al-target.txt", in_project(open)).await;
+    let (loose, _) = file("al-loose.txt", json!({})).await;
+    let (hidden, _) = file("al-hidden.txt", in_project(restricted)).await;
+    let (in_gone, _) = file("al-in-gone.txt", in_project(gone)).await;
+    let (closed, _) = file("al-closed.txt", in_project(open)).await;
+    archive(full, &closed, "2", StatusCode::OK).await;
+    let (withdrawn, only) = file("al-withdrawn.txt", in_project(open)).await;
+    let path = format!("/artifacts/{withdrawn}/versions/{only}/tombstone");
+    let body = at("2").to_string();
+    let request = send(Method::POST, full, path, Uuid::new_v4(), body);
+    json_at(request.await.unwrap(), StatusCode::OK).await;
+    let holder = folder("al-holder", Some(open)).await;
+    let draft = upload(
+        full,
+        "al-draft.txt",
+        json!({ "project_id": open, "folder_id": holder }),
+    )
+    .await;
+    let unpublished = owner_of(draft).await;
+    let place = folder("al-in-open", Some(open)).await;
+    let place_other = folder("al-in-other", Some(other)).await;
+    let place_loose = folder("al-in-none", None).await;
+    let place_hidden = folder("al-in-hidden", Some(restricted)).await;
+    let place_gone = folder("al-in-gone", Some(gone)).await;
+    let place_closed = folder("al-in-closed", Some(open)).await;
+    let hidden_key = Uuid::new_v4();
+    let hidden_edit = json!({ "expected_revision": "2", "name": "al-hidden-2.txt" }).to_string();
+    let hidden_path = format!("/artifacts/{hidden}");
+    let first = send(
+        Method::PATCH,
+        full,
+        hidden_path.clone(),
+        hidden_key,
+        hidden_edit.clone(),
+    );
+    json_at(first.await.unwrap(), StatusCode::OK).await;
+    let close_folder = "UPDATE aw.folders SET archived_at = clock_timestamp() WHERE folder_id = $1";
+    run(close_folder, place_closed.clone()).await;
+    run(
+        "UPDATE aw.projects SET archived_at = clock_timestamp() WHERE project_id = $1",
+        gone.clone(),
+    )
+    .await;
+    run(
+        "UPDATE aw.project_grants SET revoked_at = clock_timestamp() WHERE project_id = $1",
+        restricted.clone(),
+    )
+    .await;
+    let before = state().await;
+    // Once the project is hidden, so is the first result.
+    let lost = send(Method::PATCH, full, hidden_path, hidden_key, hidden_edit);
+    json_at(lost.await.unwrap(), StatusCode::NOT_FOUND).await;
+    let unknown = Uuid::new_v4().to_string();
+    let mut failures = Vec::new();
+    for id in [
+        &unknown,
+        &hidden,
+        &in_gone,
+        &closed,
+        // Neither has a current version, so there is no artifact to show.
+        &withdrawn,
+        &unpublished,
+    ] {
+        for revision in ["1", "2", "3", "9"] {
+            for body in [
+                json!({ "expected_revision": revision, "name": "al-no.txt" }),
+                json!({ "expected_revision": revision, "folder_id": unknown }),
+            ] {
+                failures.push(bare(edit(full, id, body, StatusCode::NOT_FOUND).await));
+            }
+            failures.push(bare(
+                archive(full, id, revision, StatusCode::NOT_FOUND).await,
+            ));
+        }
+        // A missing permission is refused before the artifact is looked at.
+        let body = json!({ "expected_revision": "2", "name": "al-no.txt" });
+        for denied in [
+            edit(reader, id, body.clone(), StatusCode::FORBIDDEN).await,
+            edit(remover, id, body, StatusCode::FORBIDDEN).await,
+            archive(reader, id, "2", StatusCode::FORBIDDEN).await,
+            archive(writer, id, "2", StatusCode::FORBIDDEN).await,
+        ] {
+            assert_eq!(denied["error"]["code"], "permission_denied");
+        }
+    }
+    failures.dedup();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["error"]["code"], "not_found");
+
+    let mut failures = Vec::new();
+    for (token, id, folder) in [
+        (full, &target, &unknown),
+        (full, &target, &place_closed),
+        (full, &target, &place_hidden),
+        (full, &target, &place_gone),
+        // Another scope is refused even where the caller may write to both.
+        (full, &target, &place_other),
+        (full, &target, &place_loose),
+        (full, &loose, &place),
+        (full, &loose, &place_hidden),
+        // A folder must be readable, which takes the read scope.
+        (writer, &target, &place),
+        (writer, &loose, &unknown),
+    ] {
+        let body = json!({ "expected_revision": "2", "folder_id": folder });
+        failures.push(bare(
+            edit(token, id, body, StatusCode::UNPROCESSABLE_ENTITY).await,
+        ));
+        // A stale revision is refused before the folder is looked at.
+        let body = json!({ "expected_revision": "1", "folder_id": folder });
+        let stale = edit(token, id, body, StatusCode::CONFLICT).await;
+        assert_eq!(stale["error"]["code"], "revision_conflict");
+    }
+    failures.dedup();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["error"]["code"], "invalid_reference");
+    let stale = archive(full, &target, "3", StatusCode::CONFLICT).await;
+    assert_eq!(stale["error"]["code"], "revision_conflict");
+
+    let edit_path = format!("/artifacts/{target}");
+    let archive_path = format!("/artifacts/{target}/archive");
+    let mut bad = vec![
+        (Method::PATCH, json!({ "name": "al" }).to_string()),
+        (
+            Method::PATCH,
+            json!({ "expected_revision": "2", "folder_id": place.to_uppercase() }).to_string(),
+        ),
+        (
+            Method::PATCH,
+            json!({ "expected_revision": "2", "project_id": other }).to_string(),
+        ),
+        (Method::POST, json!({ "reason": "al" }).to_string()),
+        (
+            Method::POST,
+            json!({ "expected_revision": "2" }).to_string(),
+        ),
+        (
+            Method::POST,
+            json!({ "expected_revision": "2", "reason": "al", "force": true }).to_string(),
+        ),
+    ];
+    for name in [
+        json!(null),
+        json!(""),
+        json!("x".repeat(201)),
+        json!("al/a"),
+        json!("al\\a"),
+        json!("al\u{0}a"),
+        json!("al\na"),
+    ] {
+        let body = json!({ "expected_revision": "2", "name": name });
+        bad.push((Method::PATCH, body.to_string()));
+    }
+    for reason in [json!(null), json!(""), json!("x".repeat(1001))] {
+        let body = json!({ "expected_revision": "2", "reason": reason });
+        bad.push((Method::POST, body.to_string()));
+    }
+    for revision in [json!(2), json!("0"), json!("02"), json!(null)] {
+        let mut body = json!({ "expected_revision": revision });
+        bad.push((Method::PATCH, body.to_string()));
+        body["reason"] = json!("al");
+        bad.push((Method::POST, body.to_string()));
+    }
+    for method in [Method::PATCH, Method::POST] {
+        for body in ["", "null", r#"["2"]"#] {
+            bad.push((method.clone(), body.to_owned()));
+        }
+    }
+    for (method, body) in bad {
+        let path = if method == Method::PATCH {
+            edit_path.clone()
+        } else {
+            archive_path.clone()
+        };
+        let response = send(method, full, path, Uuid::new_v4(), body.clone()).await;
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let failed = json_at(response, StatusCode::BAD_REQUEST).await;
+        assert_eq!(failed["error"]["code"], "invalid_request", "{body}");
+    }
+    // The browser path needs the CSRF proof.
+    let browser = |method: Method, path: &str, body: Value, proof: String| {
+        hub.client
+            .request(method, format!("{}{prefix}{path}", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", proof)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+    };
+    let rename = json!({ "expected_revision": "2", "name": "al-browser.txt" });
+    for (method, path, body) in [
+        (Method::PATCH, &edit_path, rename.clone()),
+        (Method::POST, &archive_path, at("2")),
+    ] {
+        let failed = browser(method, path, body, "0".repeat(64)).await.unwrap();
+        let failed = json_at(failed, StatusCode::FORBIDDEN).await;
+        assert_eq!(failed["error"]["code"], "csrf_failed");
+    }
+    assert_eq!(state().await, before);
+    let changed = browser(Method::PATCH, &edit_path, rename, csrf.to_owned()).await;
+    let changed = json_at(changed.unwrap(), StatusCode::OK).await;
+    assert_eq!(changed["name"], "al-browser.txt");
+
+    // An artifact that was never published has no representation in the contract, so it
+    // cannot be archived and still holds its folder.
+    let path = format!("/folders/{holder}/archive");
+    let held = send(
+        Method::POST,
+        full,
+        path,
+        Uuid::new_v4(),
+        at("1").to_string(),
+    );
+    let held = json_at(held.await.unwrap(), StatusCode::CONFLICT).await;
+    assert_eq!(held["error"]["code"], "invalid_transition");
+
+    // A retry returns the first result, and the key is bound to its body and artifact.
+    let key = Uuid::new_v4();
+    let wanted = json!({ "expected_revision": "3", "folder_id": place }).to_string();
+    let patch = |token: &str, id: &str, body: String| {
+        send(Method::PATCH, token, format!("/artifacts/{id}"), key, body)
+    };
+    let first = patch(full, &target, wanted.clone()).await.unwrap();
+    assert!(first.headers().get("idempotent-replay").is_none());
+    let first = json_at(first, StatusCode::OK).await;
+    assert_eq!(first["folder_id"], json!(place));
+    let before = state().await;
+    let again = patch(full, &target, wanted.clone()).await.unwrap();
+    assert_eq!(again.headers()["idempotent-replay"], "true");
+    assert_eq!(json_at(again, StatusCode::OK).await, first);
+    // Without the read scope the folder is reported as absent.
+    let mut unseen = first.clone();
+    unseen["folder_id"] = Value::Null;
+    let blind = patch(writer, &target, wanted.clone()).await.unwrap();
+    assert_eq!(json_at(blind, StatusCode::OK).await, unseen);
+    let refused = patch(remover, &target, wanted.clone()).await.unwrap();
+    json_at(refused, StatusCode::FORBIDDEN).await;
+    let to_root = json!({ "expected_revision": "3", "folder_id": null }).to_string();
+    let no_folder = json!({ "expected_revision": "3" }).to_string();
+    for (id, body) in [(&loose, wanted), (&target, to_root), (&target, no_folder)] {
+        let reused = patch(full, id, body).await.unwrap();
+        let reused = json_at(reused, StatusCode::CONFLICT).await;
+        assert_eq!(reused["error"]["code"], "idempotency_conflict");
+    }
+    assert_eq!(state().await, before);
+    // A caller without the read scope may still rename, and the artifact stays in place.
+    let body = json!({ "expected_revision": "4", "name": "al-target.txt" });
+    let blind = edit(writer, &target, body, StatusCode::OK).await;
+    assert_eq!(blind["folder_id"], Value::Null);
+    let read = get(full, format!("/artifacts/{target}"), StatusCode::OK).await;
+    assert_eq!(read["folder_id"], json!(place));
+
+    // Archiving closes every open upload of the artifact, whoever started it, and so
+    // gives back the quota. The staged bytes are left to the storage cleanup.
+    let next = || json!({ "artifact_id": target, "expected_artifact_revision": "5" });
+    let mut open_uploads = Vec::new();
+    for index in 0..4 {
+        let made = upload(agent, "al-next.txt", next()).await;
+        if index < 2 {
+            stage(agent, &made, StatusCode::OK).await;
+        }
+        open_uploads.push(made);
+    }
+    let elsewhere = || intent("al-elsewhere.txt", json!({ "project_id": open }));
+    let start = || {
+        let path = "/artifact-uploads".to_owned();
+        send(Method::POST, agent, path, Uuid::new_v4(), elsewhere())
+    };
+    let refused = json_at(start().await.unwrap(), StatusCode::CONFLICT).await;
+    assert_eq!(refused["error"]["code"], "quota_blocked");
+    // An unreleased pin keeps the artifact, and the refusal leaves the key free.
+    sqlx::query(
+        "INSERT INTO aw.artifact_pins (workspace_id, pin_id, artifact_version_id,
+            owner_principal_id, purpose, purpose_reference, created_at)
+         VALUES ($1, $2, $2, $3, 'evidence', $2, clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(uuid(&target_version))
+    .bind(uuid(&owner_id))
+    .execute(admin)
+    .await
+    .unwrap();
+    let key = Uuid::new_v4();
+    let close = |token: &str, id: &str, reason: &str| {
+        let body = json!({ "expected_revision": "5", "reason": reason }).to_string();
+        let path = format!("/artifacts/{id}/archive");
+        send(Method::POST, token, path, key, body)
+    };
+    let before = state().await;
+    let pinned = close(full, &target, "al-reason").await.unwrap();
+    let pinned = json_at(pinned, StatusCode::CONFLICT).await;
+    assert_eq!(pinned["error"]["code"], "invalid_transition");
+    assert_eq!(state().await, before);
+    run(
+        "UPDATE aw.artifact_pins SET released_at = clock_timestamp() WHERE pin_id = $1",
+        target_version.clone(),
+    )
+    .await;
+    // Bytes are refused for an archived artifact even while its upload is still open.
+    let set_archived =
+        "UPDATE aw.artifacts SET archived_at = clock_timestamp() WHERE artifact_id = $1";
+    run(set_archived, target.clone()).await;
+    let before = state().await;
+    for made in &open_uploads {
+        let failed = stage(agent, made, StatusCode::CONFLICT).await;
+        assert_eq!(failed["error"]["code"], "upload_state_conflict");
+    }
+    assert_eq!(state().await, before);
+    let staged_file = |upload: &str| root.join(format!("staging/{workspace}/{upload}.part"));
+    assert!(!staged_file(&open_uploads[2]).exists());
+    run(
+        "UPDATE aw.artifacts SET archived_at = NULL WHERE artifact_id = $1",
+        target.clone(),
+    )
+    .await;
+
+    let done = close(full, &target, "al-reason").await.unwrap();
+    assert!(done.headers().get("idempotent-replay").is_none());
+    let done = json_at(done, StatusCode::OK).await;
+    assert_eq!(done["status"], "archived");
+    assert_eq!(done["revision"], "6");
+    assert_eq!(done["folder_id"], json!(place));
+    let finished: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM aw.artifact_uploads u
+         JOIN aw.artifacts a USING (workspace_id, artifact_id)
+         WHERE a.artifact_id = $1 AND u.state = 'failed'
+           AND u.failure_code = 'artifact_archived' AND u.finished_at = a.archived_at",
+    )
+    .bind(uuid(&target))
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    assert_eq!(finished, 4);
+    let before = state().await;
+    for (index, made) in open_uploads.iter().enumerate() {
+        assert_eq!(staged_file(made).exists(), index < 2);
+        let failed = stage(agent, made, StatusCode::CONFLICT).await;
+        assert_eq!(failed["error"]["code"], "upload_state_conflict");
+        let late = json_at(publish(agent, made).await.unwrap(), StatusCode::CONFLICT).await;
+        assert_eq!(late["error"]["code"], "upload_state_conflict");
+        let path = format!("/artifact-uploads/{made}");
+        get(agent, path, StatusCode::NOT_FOUND).await;
+    }
+    let again = close(full, &target, "al-reason").await.unwrap();
+    assert_eq!(again.headers()["idempotent-replay"], "true");
+    assert_eq!(json_at(again, StatusCode::OK).await, done);
+    let blind = close(remover, &target, "al-reason").await.unwrap();
+    let mut unseen = done.clone();
+    unseen["folder_id"] = Value::Null;
+    assert_eq!(json_at(blind, StatusCode::OK).await, unseen);
+    let refused = close(writer, &target, "al-reason").await.unwrap();
+    json_at(refused, StatusCode::FORBIDDEN).await;
+    for (id, reason) in [(&loose, "al-reason"), (&target, "al-other")] {
+        let reused = close(full, id, reason).await.unwrap();
+        let reused = json_at(reused, StatusCode::CONFLICT).await;
+        assert_eq!(reused["error"]["code"], "idempotency_conflict");
+    }
+    assert_eq!(state().await, before);
+    let started = json_at(start().await.unwrap(), StatusCode::CREATED).await;
+    // An upload of another artifact is left alone.
+    let path = format!("/artifact-uploads/{}", text(&started["upload_id"]));
+    let started = get(agent, path, StatusCode::OK).await;
+    assert_eq!(started["status"], "awaiting_bytes");
+
+    // Requests that wait for the workspace clock together are decided in turn.
+    let queued = |wanted: i64| async move {
+        let waiting = async {
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND query LIKE '%aw.workspace_clocks%'",
+                )
+                .fetch_one(admin)
+                .await
+                .unwrap();
+                if blocked >= wanted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), waiting).await.unwrap();
+    };
+    for (rival, archive_first, status, code) in [
+        ("stage", true, StatusCode::OK, "upload_state_conflict"),
+        ("stage", false, StatusCode::OK, ""),
+        ("publish", true, StatusCode::OK, "upload_state_conflict"),
+        // The publication moves the revision, so the archive has seen an older state.
+        ("publish", false, StatusCode::CONFLICT, ""),
+        ("move", true, StatusCode::OK, "not_found"),
+        ("move", false, StatusCode::CONFLICT, ""),
+        ("folder", true, StatusCode::OK, ""),
+        ("folder", false, StatusCode::OK, "invalid_transition"),
+    ] {
+        let raced_folder = folder("al-raced", Some(open)).await;
+        let (raced, _) = file(
+            "al-raced.txt",
+            json!({ "project_id": open, "folder_id": raced_folder }),
+        )
+        .await;
+        let extra = json!({ "artifact_id": raced, "expected_artifact_revision": "2" });
+        let made = upload(full, "al-raced.txt", extra).await;
+        if rival == "publish" {
+            stage(full, &made, StatusCode::OK).await;
+        }
+        let mut held = admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE")
+            .bind(ws_uuid)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let answer = |response: reqwest::Response| async move {
+            let status = response.status();
+            (status, json_at(response, status).await)
+        };
+        // The second request is sent only once the first one waits.
+        let closing = async {
+            if !archive_first {
+                queued(1).await;
+            }
+            let path = format!("/artifacts/{raced}/archive");
+            let body = at("2").to_string();
+            let response = send(Method::POST, full, path, Uuid::new_v4(), body);
+            answer(response.await.unwrap()).await
+        };
+        let acting = async {
+            if archive_first {
+                queued(1).await;
+            }
+            let response = match rival {
+                "stage" => {
+                    hub.client
+                        .put(format!(
+                            "{}{prefix}/artifact-uploads/{made}/content",
+                            hub.base
+                        ))
+                        .header("X-AW-Version", "1.0")
+                        .header("Content-Type", "application/octet-stream")
+                        .header("Authorization", format!("Bearer {full}"))
+                        .header("Idempotency-Key", Uuid::new_v4().to_string())
+                        .body("body")
+                        .send()
+                        .await
+                }
+                "publish" => publish(full, &made).await,
+                "move" => {
+                    let body = json!({ "expected_revision": "2", "folder_id": null }).to_string();
+                    let path = format!("/artifacts/{raced}");
+                    send(Method::PATCH, full, path, Uuid::new_v4(), body).await
+                }
+                _ => {
+                    let path = format!("/folders/{raced_folder}/archive");
+                    let body = at("1").to_string();
+                    send(Method::POST, full, path, Uuid::new_v4(), body).await
+                }
+            };
+            answer(response.unwrap()).await
+        };
+        let release = async {
+            queued(2).await;
+            held.commit().await.unwrap();
+        };
+        let (done, acted, ()) = tokio::join!(closing, acting, release);
+        let what = format!("{rival} {archive_first}: {} {}", done.1, acted.1);
+        assert_eq!(done.0, status, "{what}");
+        if status == StatusCode::CONFLICT {
+            assert_eq!(done.1["error"]["code"], "revision_conflict", "{what}");
+        }
+        if code.is_empty() {
+            assert!(acted.0.is_success(), "{what}");
+        } else {
+            assert_eq!(acted.1["error"]["code"], code, "{what}");
+        }
+        // No order leaves an open upload behind an archived artifact.
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.artifact_uploads u
+             JOIN aw.artifacts a USING (workspace_id, artifact_id)
+             WHERE a.artifact_id = $1 AND a.archived_at IS NOT NULL
+               AND u.state IN ('pending', 'staged')",
+        )
+        .bind(uuid(&raced))
+        .fetch_one(admin)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "{what}");
+        if status == StatusCode::CONFLICT {
+            let read = get(full, format!("/artifacts/{raced}"), StatusCode::OK).await;
+            archive(
+                full,
+                &raced,
+                read["revision"].as_str().unwrap(),
+                StatusCode::OK,
+            )
+            .await;
         }
     }
 }
