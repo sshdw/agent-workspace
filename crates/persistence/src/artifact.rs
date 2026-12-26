@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use aw_application::{
     artifact::{
-        ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload, Download, PublishUpload,
-        ReadArtifact, StageBytes, TombstoneVersion, UpdateFolder,
+        ArchiveArtifact, ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload, Download,
+        PublishUpload, ReadArtifact, StageBytes, TombstoneVersion, UpdateArtifact, UpdateFolder,
     },
     operation::OperationKind,
     task::{ProofClass, TaskConflict, TaskFailure, TaskOutcome},
@@ -173,7 +173,7 @@ impl ArtifactStore for ArtifactAdapter {
         if !access.allows(Action::ArtifactsWrite) {
             return Err(TaskFailure::PermissionDenied);
         }
-        if let Some(prior) = replay_folder(
+        if let Some(prior) = replay_edit(
             &mut tx,
             &access,
             workspace_id,
@@ -293,7 +293,7 @@ impl ArtifactStore for ArtifactAdapter {
         if !access.allows(Action::ArtifactsDelete) {
             return Err(TaskFailure::PermissionDenied);
         }
-        if let Some(prior) = replay_folder(
+        if let Some(prior) = replay_edit(
             &mut tx,
             &access,
             workspace_id,
@@ -385,6 +385,235 @@ impl ArtifactStore for ArtifactAdapter {
                 version: revision,
                 reason: Some(command.reason.as_str()),
                 event_type: Some("folder.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn update_artifact(&self, command: UpdateArtifact) -> Result<TaskOutcome, TaskFailure> {
+        let name = command.name.as_deref().map(checked_name).transpose()?;
+        // The edit schema allows shorter names than the artifact schema does.
+        if command.expected_revision < 1
+            || name.as_ref().is_some_and(|name| name.chars().count() > 200)
+        {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let artifact_id = task::uuid_of(command.artifact_id);
+        let target = command.folder_id.map(|folder| folder.map(task::uuid_of));
+        let mut wanted = json!({
+            "artifact_id": artifact_id.to_string(),
+            "expected_revision": command.expected_revision,
+            "name": name,
+        });
+        // Leaving the folder out and leaving the folder are different requests.
+        if let Some(target) = target {
+            wanted["folder_id"] = json!(target.map(|id| id.to_string()));
+        }
+        let digest = task::fingerprint(OperationKind::UpdateArtifact.as_str(), &wanted)?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        // Depends on the caller alone, so it says nothing about the artifact.
+        if !access.allows(Action::ArtifactsWrite) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(prior) = replay_edit(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            Action::ArtifactsWrite,
+        )
+        .await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let (mut artifact, version_id) = lock_published(
+            &mut tx,
+            &access,
+            workspace_id,
+            artifact_id,
+            command.expected_revision,
+            Action::ArtifactsWrite,
+            at,
+        )
+        .await?;
+        let project_id = artifact.project_id;
+        if let Some(Some(folder_id)) = target {
+            require_parent(&mut tx, &access, workspace_id, project_id, folder_id, at).await?;
+        }
+        if let Some(name) = name {
+            artifact.name = name;
+        }
+        if let Some(target) = target {
+            artifact.folder_id = target;
+        }
+        artifact.revision = sqlx::query_scalar(
+            "UPDATE aw.artifacts SET name = $4, folder_id = $5, revision = revision + 1
+             WHERE workspace_id = $1 AND artifact_id = $2 AND revision = $3
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(artifact_id)
+        .bind(artifact.revision)
+        .bind(&artifact.name)
+        .bind(artifact.folder_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let revision = artifact.revision;
+        let body =
+            written_artifact(&mut tx, &access, workspace_id, artifact, version_id, at).await?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::UpdateArtifact,
+                fingerprint: &digest,
+                target_type: "artifact",
+                target_id: artifact_id,
+                project_id,
+                status: 200,
+                body,
+                succeeded: true,
+                action: "artifacts.write",
+                version: revision,
+                reason: None,
+                event_type: Some("artifact.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn archive_artifact(&self, command: ArchiveArtifact) -> Result<TaskOutcome, TaskFailure> {
+        checked_reason(&command.reason)?;
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let artifact_id = task::uuid_of(command.artifact_id);
+        let digest = task::fingerprint(
+            OperationKind::ArchiveArtifact.as_str(),
+            &json!({
+                "artifact_id": artifact_id.to_string(),
+                "expected_revision": command.expected_revision,
+                "reason": command.reason,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        // Depends on the caller alone, so it says nothing about the artifact.
+        if !access.allows(Action::ArtifactsDelete) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(prior) = replay_edit(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            Action::ArtifactsDelete,
+        )
+        .await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let (mut artifact, version_id) = lock_published(
+            &mut tx,
+            &access,
+            workspace_id,
+            artifact_id,
+            command.expected_revision,
+            Action::ArtifactsDelete,
+            at,
+        )
+        .await?;
+        let project_id = artifact.project_id;
+        // A pin keeps a version in use until it is released, as for a tombstone.
+        let pinned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM aw.artifact_pins p
+                JOIN aw.artifact_versions v USING (workspace_id, artifact_version_id)
+                WHERE p.workspace_id = $1 AND v.artifact_id = $2 AND p.released_at IS NULL)",
+        )
+        .bind(workspace_id)
+        .bind(artifact_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if pinned {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        artifact.revision = sqlx::query_scalar(
+            "UPDATE aw.artifacts SET archived_at = $4, revision = revision + 1
+             WHERE workspace_id = $1 AND artifact_id = $2 AND revision = $3
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(artifact_id)
+        .bind(artifact.revision)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "UPDATE aw.workspace_objects SET archived_at = $3
+             WHERE workspace_id = $1 AND object_id = $2 AND object_type = 'artifact'",
+        )
+        .bind(workspace_id)
+        .bind(artifact_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        // No open upload can be published any more, so none keeps a quota slot. Staged
+        // bytes stay for the storage cleanup.
+        sqlx::query(
+            "UPDATE aw.artifact_uploads
+             SET state = 'failed', failure_code = 'artifact_archived', finished_at = $3
+             WHERE workspace_id = $1 AND artifact_id = $2 AND state IN ('pending', 'staged')",
+        )
+        .bind(workspace_id)
+        .bind(artifact_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let revision = artifact.revision;
+        let mut body =
+            written_artifact(&mut tx, &access, workspace_id, artifact, version_id, at).await?;
+        body["status"] = json!("archived");
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::ArchiveArtifact,
+                fingerprint: &digest,
+                target_type: "artifact",
+                target_id: artifact_id,
+                project_id,
+                status: 200,
+                body,
+                succeeded: true,
+                action: "artifacts.delete",
+                version: revision,
+                reason: Some(command.reason.as_str()),
+                event_type: Some("artifact.changed"),
                 change: "updated",
             },
             at,
@@ -657,7 +886,8 @@ impl ArtifactStore for ArtifactAdapter {
             at,
         )
         .await?;
-        if upload.expires <= at
+        if artifact.archived
+            || upload.expires <= at
             || matches!(upload.state.as_str(), "failed" | "expired" | "published")
         {
             return Err(TaskFailure::Conflict(TaskConflict::UploadState));
@@ -1291,9 +1521,59 @@ async fn bump_artifact(
     .map_err(task::unavailable)
 }
 
-/// The first result of a folder edit, for a caller who may still make it. A parent the
-/// caller can no longer read is reported as absent.
-async fn replay_folder(
+/// Locks a live artifact the caller may act on, at the revision the caller saw, with its
+/// current version. An unknown, archived or hidden artifact is one and the same failure.
+/// So is one without a current version: the contract has no way to show it.
+async fn lock_published(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    artifact_id: Uuid,
+    expected_revision: i64,
+    action: Action,
+    at: time::OffsetDateTime,
+) -> Result<(ArtifactTarget, Uuid), TaskFailure> {
+    lock_artifact(tx, workspace_id, artifact_id).await?;
+    let artifact = artifact_target(tx, workspace_id, artifact_id).await?;
+    require_artifact(tx, access, workspace_id, artifact.project_id, action, at).await?;
+    let version_id = current_version(tx, workspace_id, artifact_id).await?;
+    if artifact.revision != expected_revision {
+        return Err(TaskFailure::Conflict(TaskConflict::Revision));
+    }
+    Ok((artifact, version_id))
+}
+
+/// The artifact as its reader sees it, without a folder that this caller cannot read.
+async fn written_artifact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    mut artifact: ArtifactTarget,
+    version_id: Uuid,
+    at: time::OffsetDateTime,
+) -> Result<Value, TaskFailure> {
+    if let Some(folder_id) = artifact.folder_id
+        && !folder_readable(tx, access, workspace_id, folder_id, at).await?
+    {
+        artifact.folder_id = None;
+    }
+    // The deadline limits how long a paged read stays valid; a write has no use for it.
+    let mut deadline = at;
+    render_artifact(
+        tx,
+        access,
+        workspace_id,
+        &artifact,
+        version_id,
+        at,
+        &mut deadline,
+    )
+    .await
+}
+
+/// The first result of a folder or artifact edit, for a caller who may still make it. A
+/// containing folder the caller can no longer read is reported as absent.
+async fn replay_edit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     access: &task::Access,
     workspace_id: Uuid,
@@ -1310,13 +1590,17 @@ async fn replay_folder(
     };
     let mut body: Value =
         serde_json::from_str(&prior.body_json).map_err(|_| TaskFailure::Unavailable)?;
-    let parent = body["parent_folder_id"]
-        .as_str()
-        .and_then(|id| Uuid::parse_str(id).ok());
+    // A folder body names the folder itself in `folder_id`.
+    let link = if body.get("artifact_id").is_some() {
+        "folder_id"
+    } else {
+        "parent_folder_id"
+    };
+    let parent = body[link].as_str().and_then(|id| Uuid::parse_str(id).ok());
     if let Some(parent) = parent
         && !folder_readable(tx, access, workspace_id, parent, at).await?
     {
-        body["parent_folder_id"] = Value::Null;
+        body[link] = Value::Null;
         prior.body_json = body.to_string();
     }
     Ok(Some(prior))
@@ -1684,6 +1968,26 @@ pub(crate) async fn artifact_target(
     })
 }
 
+async fn current_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<Uuid, TaskFailure> {
+    sqlx::query_scalar(
+        "SELECT artifact_version_id
+         FROM aw.artifact_versions
+         WHERE workspace_id = $1 AND artifact_id = $2 AND withdrawn_at IS NULL
+         ORDER BY version DESC
+         LIMIT 1",
+    )
+    .bind(workspace_id)
+    .bind(artifact_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)
+}
+
 pub(crate) async fn artifact_detail(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     access: &task::Access,
@@ -1692,20 +1996,7 @@ pub(crate) async fn artifact_detail(
     at: time::OffsetDateTime,
     deadline: &mut time::OffsetDateTime,
 ) -> Result<String, TaskFailure> {
-    let current_version_id: Uuid = sqlx::query_scalar(
-        "SELECT artifact_version_id
-         FROM aw.artifact_versions
-         WHERE workspace_id = $1 AND artifact_id = $2 AND withdrawn_at IS NULL
-         ORDER BY version DESC
-         LIMIT 1",
-    )
-    .bind(workspace_id)
-    .bind(artifact.id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(task::unavailable)?
-    .ok_or(TaskFailure::NotFound)?;
-
+    let current_version_id = current_version(tx, workspace_id, artifact.id).await?;
     let body = render_artifact(
         tx,
         access,

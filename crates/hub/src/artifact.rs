@@ -1,8 +1,8 @@
 //! Artifact version history, upload, publish, download, and tombstone routes.
 
 use aw_application::artifact::{
-    ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload, PublishUpload, ReadArtifact,
-    StageBytes, TombstoneVersion, UpdateFolder,
+    ArchiveArtifact, ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload, PublishUpload,
+    ReadArtifact, StageBytes, TombstoneVersion, UpdateArtifact, UpdateFolder,
 };
 use aw_application::task::TaskFailure;
 use axum::{
@@ -61,7 +61,11 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}",
-            get(task::get_artifact),
+            get(task::get_artifact).patch(update_artifact),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/archive",
+            post(archive_artifact),
         )
         .route(
             "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions",
@@ -99,13 +103,25 @@ struct FolderEditBody {
     #[serde(default, deserialize_with = "present_name")]
     name: Option<String>,
     /// Null moves the folder to the root; leaving the field out keeps its parent.
-    #[serde(default, deserialize_with = "present_parent")]
+    #[serde(default, deserialize_with = "present_folder")]
     parent_folder_id: Option<Option<Uuid>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FolderArchiveBody {
+struct ArtifactEditBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    #[serde(default, deserialize_with = "present_name")]
+    name: Option<String>,
+    /// Null takes the artifact out of its folder; leaving the field out keeps it there.
+    #[serde(default, deserialize_with = "present_folder")]
+    folder_id: Option<Option<Uuid>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveBody {
     #[serde(deserialize_with = "revision")]
     expected_revision: i64,
     reason: String,
@@ -123,7 +139,7 @@ fn present_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>
     canonical_id(&String::deserialize(deserializer)?).map(Some)
 }
 
-fn present_parent<'de, D: Deserializer<'de>>(
+fn present_folder<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<Uuid>>, D::Error> {
     Option::<String>::deserialize(deserializer)?
@@ -225,7 +241,7 @@ async fn archive_folder(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let body: FolderArchiveBody = match object_body(&bytes) {
+    let body: ArchiveBody = match object_body(&bytes) {
         Ok(body) => body,
         Err(error) => return task::task_fail(&request_id, error),
     };
@@ -238,6 +254,67 @@ async fn archive_folder(
                 workspace_id: *workspace_id.as_bytes(),
                 operation_id,
                 folder_id: *folder_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
+            })
+            .await,
+    )
+}
+
+async fn update_artifact(
+    State(state): State<health::HubState>,
+    Path((workspace_id, artifact_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: ArtifactEditBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .update_artifact(UpdateArtifact {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                artifact_id: *artifact_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                name: body.name,
+                folder_id: body.folder_id.map(|folder| folder.map(|id| *id.as_bytes())),
+            })
+            .await,
+    )
+}
+
+async fn archive_artifact(
+    State(state): State<health::HubState>,
+    Path((workspace_id, artifact_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: ArchiveBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .archive_artifact(ArchiveArtifact {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                artifact_id: *artifact_id.as_bytes(),
                 expected_revision: body.expected_revision,
                 reason: body.reason,
             })
