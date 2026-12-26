@@ -220,6 +220,21 @@ pub struct CreateTask {
 /// The only protocol version the Hub selects when it opens an agent session.
 pub const SESSION_VERSION: &str = "1.0";
 
+/// Judge the contract versions a client offers in a `Negotiation`.
+pub fn check_versions(versions: &[String]) -> Result<(), TaskFailure> {
+    if versions.is_empty()
+        || versions
+            .iter()
+            .any(|version| !version.starts_with("1.") || version.len() > 8)
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    if !versions.iter().any(|version| version == SESSION_VERSION) {
+        return Err(TaskFailure::VersionUnsupported);
+    }
+    Ok(())
+}
+
 /// These reads share the same disclosure fence.
 pub enum TaskCollection {
     Inbox,

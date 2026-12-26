@@ -13,6 +13,7 @@ use aw_application::{
         ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
         ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask, ReviewPolicy,
         SaveCheckpoint, StartTask, TaskConflict, TaskFailure, TaskOutcome, TaskStore,
+        check_versions,
     },
 };
 use aw_domain::{
@@ -314,6 +315,8 @@ async fn load_access(
     }
 }
 
+/// Load a live bearer. A disabled account ends the tokens of its human and of every
+/// agent that human owns; a service principal belongs to no account.
 #[allow(clippy::type_complexity)]
 async fn load_bearer(
     tx: &mut Transaction<'_, Postgres>,
@@ -329,7 +332,13 @@ async fn load_bearer(
     };
     let sql = format!(
         "SELECT t.workspace_id, t.api_token_id, t.principal_id, t.permission_ceiling,
-                (t.expires_at > $2 AND t.revoked_at IS NULL AND p.disabled_at IS NULL),
+                (t.expires_at > $2 AND t.revoked_at IS NULL AND p.disabled_at IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM aw.principals h
+                        JOIN aw.human_users u ON u.user_id = h.user_id
+                        WHERE h.workspace_id = p.workspace_id
+                          AND h.principal_id = COALESCE(p.owner_principal_id, p.principal_id)
+                          AND u.disabled_at IS NOT NULL)),
                 p.kind, p.user_id, p.owner_principal_id
          FROM aw.api_tokens t
          JOIN aw.principals p ON p.workspace_id = t.workspace_id AND p.principal_id = t.principal_id
@@ -1349,18 +1358,10 @@ impl TaskStore for TaskAdapter {
         &self,
         command: Negotiate,
     ) -> Result<(Vec<CapabilityReport>, String), TaskFailure> {
-        if command.versions.is_empty()
-            || command.capabilities.len() > 100
-            || command
-                .versions
-                .iter()
-                .any(|version| !version.starts_with("1.") || version.len() > 8)
-        {
+        if command.capabilities.len() > 100 {
             return Err(TaskFailure::InvalidRequest);
         }
-        if !command.versions.iter().any(|version| version == "1.0") {
-            return Err(TaskFailure::VersionUnsupported);
-        }
+        check_versions(&command.versions)?;
         let workspace_id = uuid_of(command.workspace_id);
         let (tx, access, at, _) = begin(&self.pool, &command.proof, workspace_id, false).await?;
         if !access.allows(Action::WorkspaceRead) {
