@@ -5,7 +5,7 @@ use aw_application::{
     },
     registry::RegistryStore,
     task::Proof,
-    workspace::{CreateGroup, WorkspaceStore},
+    workspace::{ArchiveGroup, CreateGroup, UpdateGroup, WorkspaceStore},
 };
 use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
 use aw_domain::workspace::Role;
@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::{
-    artifact::{canonical_id, object_body},
+    artifact::{ArchiveBody, canonical_id, object_body, present_name, revision},
     config::IdentitySettings,
     health::{self, REQUEST_ID_HEADER, VERSION, VERSION_HEADER, with_headers},
 };
@@ -1217,6 +1217,22 @@ struct GroupBody {
     member_principal_ids: Vec<Uuid>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupEditBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    #[serde(default, deserialize_with = "present_name")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "present_ids")]
+    member_principal_ids: Option<Vec<Uuid>>,
+}
+
+/// The set may be left out, but not sent as null.
+fn present_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<Uuid>>, D::Error> {
+    canonical_ids(deserializer).map(Some)
+}
+
 fn canonical_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Uuid>, D::Error> {
     Vec::<String>::deserialize(deserializer)?
         .iter()
@@ -1253,6 +1269,71 @@ pub(crate) async fn create_group(
                     .iter()
                     .map(|id| *id.as_bytes())
                     .collect(),
+            })
+            .await,
+    )
+}
+
+pub(crate) async fn update_group(
+    State(state): State<health::HubState>,
+    Path((workspace_id, group_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: GroupEditBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .update_group(UpdateGroup {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                group_id: *group_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                name: body.name,
+                member_principal_ids: body
+                    .member_principal_ids
+                    .map(|ids| ids.iter().map(|id| *id.as_bytes()).collect()),
+            })
+            .await,
+    )
+}
+
+pub(crate) async fn archive_group(
+    State(state): State<health::HubState>,
+    Path((workspace_id, group_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: ArchiveBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .archive_group(ArchiveGroup {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                group_id: *group_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
             })
             .await,
     )

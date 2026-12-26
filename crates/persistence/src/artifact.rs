@@ -2498,7 +2498,7 @@ fn checked_media(value: &str) -> Result<String, TaskFailure> {
     Ok(value.to_owned())
 }
 
-fn checked_reason(value: &str) -> Result<(), TaskFailure> {
+pub(crate) fn checked_reason(value: &str) -> Result<(), TaskFailure> {
     let count = value.chars().count();
     if count == 0 || count > 1000 || value.chars().any(char::is_control) {
         Err(TaskFailure::InvalidRequest)

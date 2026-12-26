@@ -7,10 +7,10 @@ use aw_application::{
     },
     operation::OperationKind,
     registry::{AgentRow, AgentSessionRow, RegistryStore},
-    task::{Proof, ProofClass, TaskFailure, TaskOutcome},
+    task::{Proof, ProofClass, TaskConflict, TaskFailure, TaskOutcome},
     workspace::{
-        CreateGroup, CreateWorkspace, CredentialRow, GrantRow, InvitationIssued, InvitationRow,
-        IssuedCredential, MemberRow, ProjectRow, WorkspaceStore,
+        ArchiveGroup, CreateGroup, CreateWorkspace, CredentialRow, GrantRow, InvitationIssued,
+        InvitationRow, IssuedCredential, MemberRow, ProjectRow, UpdateGroup, WorkspaceStore,
     },
 };
 use aw_domain::{
@@ -24,6 +24,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
+    artifact::checked_reason,
     credential::{CredentialKind, OpaqueProof, PasswordRecord},
     mutate::{self, Mutation},
     task::{self, disclosure::action_list_only},
@@ -213,6 +214,103 @@ async fn bump_authz(
     .await
     .map_err(err_sql)?;
     Ok(())
+}
+
+/// A set: the order carries no meaning, and a repeated ID is an error.
+fn member_set(ids: Vec<[u8; 16]>) -> Result<Vec<Uuid>, TaskFailure> {
+    let mut members: Vec<Uuid> = ids.into_iter().map(uuid_of).collect();
+    members.sort_unstable();
+    if members.len() > GROUP_MEMBERS_MAX || members.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    Ok(members)
+}
+
+/// Whom the caller may add to a group.
+///
+/// Agents follow the row predicate of `getAgent`: a guessed ID must not reveal
+/// another member's agent. The owner is the caller, so a current member.
+async fn require_members(
+    tx: &mut Transaction<'_, Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    members: &[Uuid],
+    at: OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    let current: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM aw.principals p
+         WHERE p.workspace_id = $1 AND p.principal_id = ANY($2) AND p.disabled_at IS NULL
+           AND CASE p.kind
+             WHEN 'human' THEN EXISTS (
+                SELECT 1 FROM aw.memberships m
+                JOIN aw.human_users u ON u.user_id = m.user_id
+                WHERE m.workspace_id = p.workspace_id AND m.principal_id = p.principal_id
+                  AND m.removed_at IS NULL AND u.disabled_at IS NULL)
+             WHEN 'agent' THEN $3 AND p.owner_principal_id = $4 AND EXISTS (
+                SELECT 1 FROM aw.agents a
+                WHERE a.workspace_id = p.workspace_id AND a.agent_id = p.principal_id
+                  AND a.parent_agent_id IS NULL AND a.lifecycle = 'active'
+                  AND (a.lifetime_ends_at IS NULL OR a.lifetime_ends_at > $5))
+             ELSE p.kind = 'service'
+           END",
+    )
+    .bind(workspace_id)
+    .bind(members)
+    .bind(access.allows(Action::AgentsRead))
+    .bind(access.principal_id)
+    .bind(at)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    if usize::try_from(current) != Ok(members.len()) {
+        return Err(TaskFailure::Unprocessable("invalid_reference"));
+    }
+    Ok(())
+}
+
+async fn add_members(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    group_id: Uuid,
+    members: &[Uuid],
+    at: OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    sqlx::query(
+        "INSERT INTO aw.workspace_group_members (workspace_id, group_id, principal_id, added_at)
+         SELECT $1, $2, member, $4 FROM unnest($3::uuid[]) AS member",
+    )
+    .bind(workspace_id)
+    .bind(group_id)
+    .bind(members)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    Ok(())
+}
+
+/// Locks a live group at the revision the caller saw, and returns its name. An unknown
+/// and an archived group are one and the same failure.
+async fn lock_group(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    group_id: Uuid,
+    expected_revision: i64,
+) -> Result<String, TaskFailure> {
+    let (name, revision): (String, i64) = sqlx::query_as(
+        "SELECT name, revision FROM aw.workspace_groups
+         WHERE workspace_id = $1 AND group_id = $2 AND archived_at IS NULL FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(group_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    if revision != expected_revision {
+        return Err(TaskFailure::Conflict(TaskConflict::Revision));
+    }
+    Ok(name)
 }
 
 async fn lock_clock(
@@ -1292,15 +1390,7 @@ impl WorkspaceStore for IdentityAdapter {
 
     async fn create_group(&self, command: CreateGroup) -> Result<TaskOutcome, TaskFailure> {
         let name = group_name(&command.name).map_err(|_| TaskFailure::InvalidRequest)?;
-        let mut members: Vec<Uuid> = command
-            .member_principal_ids
-            .into_iter()
-            .map(uuid_of)
-            .collect();
-        members.sort_unstable();
-        if members.len() > GROUP_MEMBERS_MAX || members.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(TaskFailure::InvalidRequest);
-        }
+        let members = member_set(command.member_principal_ids)?;
         let workspace_id = uuid_of(command.workspace_id);
         let operation_id = uuid_of(command.operation_id);
         let digest = task::fingerprint(
@@ -1321,36 +1411,7 @@ impl WorkspaceStore for IdentityAdapter {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        // Agents follow the row predicate of `getAgent`: a guessed ID must not reveal
-        // another member's agent. The owner is the caller, so a current member.
-        let current: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM aw.principals p
-             WHERE p.workspace_id = $1 AND p.principal_id = ANY($2) AND p.disabled_at IS NULL
-               AND CASE p.kind
-                 WHEN 'human' THEN EXISTS (
-                    SELECT 1 FROM aw.memberships m
-                    JOIN aw.human_users u ON u.user_id = m.user_id
-                    WHERE m.workspace_id = p.workspace_id AND m.principal_id = p.principal_id
-                      AND m.removed_at IS NULL AND u.disabled_at IS NULL)
-                 WHEN 'agent' THEN $3 AND p.owner_principal_id = $4 AND EXISTS (
-                    SELECT 1 FROM aw.agents a
-                    WHERE a.workspace_id = p.workspace_id AND a.agent_id = p.principal_id
-                      AND a.parent_agent_id IS NULL AND a.lifecycle = 'active'
-                      AND (a.lifetime_ends_at IS NULL OR a.lifetime_ends_at > $5))
-                 ELSE p.kind = 'service'
-               END",
-        )
-        .bind(workspace_id)
-        .bind(&members)
-        .bind(access.allows(Action::AgentsRead))
-        .bind(access.principal_id)
-        .bind(at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(task::unavailable)?;
-        if usize::try_from(current) != Ok(members.len()) {
-            return Err(TaskFailure::Unprocessable("invalid_reference"));
-        }
+        require_members(&mut tx, &access, workspace_id, &members, at).await?;
         let group_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO aw.workspace_groups (workspace_id, group_id, name, revision)
@@ -1362,17 +1423,7 @@ impl WorkspaceStore for IdentityAdapter {
         .execute(&mut *tx)
         .await
         .map_err(task::unavailable)?;
-        sqlx::query(
-            "INSERT INTO aw.workspace_group_members (workspace_id, group_id, principal_id, added_at)
-             SELECT $1, $2, member, $4 FROM unnest($3::uuid[]) AS member",
-        )
-        .bind(workspace_id)
-        .bind(group_id)
-        .bind(&members)
-        .bind(at)
-        .execute(&mut *tx)
-        .await
-        .map_err(task::unavailable)?;
+        add_members(&mut tx, workspace_id, group_id, &members, at).await?;
         sqlx::query(
             "INSERT INTO aw.workspace_objects (workspace_id, object_id, object_type)
              VALUES ($1, $2, 'group')",
@@ -1408,6 +1459,205 @@ impl WorkspaceStore for IdentityAdapter {
                 reason: None,
                 event_type: Some("group.changed"),
                 change: "created",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn update_group(&self, command: UpdateGroup) -> Result<TaskOutcome, TaskFailure> {
+        let name = command
+            .name
+            .as_deref()
+            .map(group_name)
+            .transpose()
+            .map_err(|_| TaskFailure::InvalidRequest)?;
+        let members = command.member_principal_ids.map(member_set).transpose()?;
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let group_id = uuid_of(command.group_id);
+        // Null leaves the members alone, and an empty set removes them all.
+        let digest = task::fingerprint(
+            OperationKind::UpdateGroup.as_str(),
+            &json!({
+                "expected_revision": command.expected_revision,
+                "group_id": group_id,
+                "member_principal_ids": members,
+                "name": name,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if access.kind != PrincipalKind::Human || !access.allows(Action::MembersManage) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        // As for a new group, the result names only the members that the caller named.
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let current =
+            lock_group(&mut tx, workspace_id, group_id, command.expected_revision).await?;
+        let name = name.unwrap_or(&current);
+        let mut body = json!({ "group_id": group_id, "name": name });
+        if let Some(members) = &members {
+            let held: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT principal_id FROM aw.workspace_group_members
+                 WHERE workspace_id = $1 AND group_id = $2",
+            )
+            .bind(workspace_id)
+            .bind(group_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+            // A member who no longer qualifies gains nothing by staying, since every read
+            // checks the reader again. Refusing one would block edits to the others.
+            let added: Vec<Uuid> = members
+                .iter()
+                .copied()
+                .filter(|id| !held.contains(id))
+                .collect();
+            let removed: Vec<Uuid> = held
+                .into_iter()
+                .filter(|id| members.binary_search(id).is_err())
+                .collect();
+            require_members(&mut tx, &access, workspace_id, &added, at).await?;
+            sqlx::query(
+                "DELETE FROM aw.workspace_group_members
+                 WHERE workspace_id = $1 AND group_id = $2 AND principal_id = ANY($3)",
+            )
+            .bind(workspace_id)
+            .bind(group_id)
+            .bind(&removed)
+            .execute(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+            add_members(&mut tx, workspace_id, group_id, &added, at).await?;
+            // Leaving hides the messages sent to the group. Coming back shows them again.
+            if !added.is_empty() || !removed.is_empty() {
+                bump_authz(&mut tx, workspace_id)
+                    .await
+                    .map_err(|_| TaskFailure::Unavailable)?;
+            }
+            body["member_principal_ids"] = json!(members);
+        }
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.workspace_groups SET name = $3, revision = revision + 1
+             WHERE workspace_id = $1 AND group_id = $2 RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(group_id)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        body["revision"] = json!(revision.to_string());
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::UpdateGroup,
+                fingerprint: &digest,
+                target_type: "group",
+                target_id: group_id,
+                project_id: None,
+                status: 200,
+                body,
+                succeeded: true,
+                action: Action::MembersManage.scope(),
+                version: revision,
+                reason: None,
+                event_type: Some("group.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn archive_group(&self, command: ArchiveGroup) -> Result<TaskOutcome, TaskFailure> {
+        checked_reason(&command.reason)?;
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let group_id = uuid_of(command.group_id);
+        let digest = task::fingerprint(
+            OperationKind::ArchiveGroup.as_str(),
+            &json!({
+                "expected_revision": command.expected_revision,
+                "group_id": group_id,
+                "reason": command.reason,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if access.kind != PrincipalKind::Human || !access.allows(Action::MembersManage) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let name = lock_group(&mut tx, workspace_id, group_id, command.expected_revision).await?;
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.workspace_groups SET archived_at = $3, revision = revision + 1
+             WHERE workspace_id = $1 AND group_id = $2 RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(group_id)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "UPDATE aw.workspace_objects SET archived_at = $3
+             WHERE workspace_id = $1 AND object_id = $2 AND object_type = 'group'",
+        )
+        .bind(workspace_id)
+        .bind(group_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        // The member rows stay as history. Every read skips an archived group.
+        bump_authz(&mut tx, workspace_id)
+            .await
+            .map_err(|_| TaskFailure::Unavailable)?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::ArchiveGroup,
+                fingerprint: &digest,
+                target_type: "group",
+                target_id: group_id,
+                project_id: None,
+                status: 200,
+                body: json!({
+                    "group_id": group_id,
+                    "name": name,
+                    "revision": revision.to_string(),
+                    "archived_at": ts(at),
+                }),
+                succeeded: true,
+                action: Action::MembersManage.scope(),
+                version: revision,
+                reason: Some(command.reason.as_str()),
+                event_type: Some("group.changed"),
+                change: "updated",
             },
             at,
         )
