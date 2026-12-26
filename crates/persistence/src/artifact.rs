@@ -5,12 +5,13 @@ use std::path::PathBuf;
 
 use aw_application::{
     artifact::{
-        ArtifactStore, CreateUpload, Download, PublishUpload, ReadArtifact, StageBytes,
-        TombstoneVersion,
+        ArtifactStore, CreateFolder, CreateUpload, Download, PublishUpload, ReadArtifact,
+        StageBytes, TombstoneVersion,
     },
     operation::OperationKind,
     task::{ProofClass, TaskConflict, TaskFailure, TaskOutcome},
 };
+use aw_domain::identity::Action;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
@@ -20,7 +21,7 @@ use uuid::Uuid;
 
 use crate::local_store::{self, StoreError};
 use crate::mutate::{self, Mutation};
-use crate::task;
+use crate::task::{self, Gate};
 
 const MAX_BLOB: i64 = 64 * 1024 * 1024;
 
@@ -41,6 +42,128 @@ impl ArtifactAdapter {
 }
 
 impl ArtifactStore for ArtifactAdapter {
+    async fn create_folder(&self, command: CreateFolder) -> Result<TaskOutcome, TaskFailure> {
+        let name = checked_folder_name(&command.name)?;
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let project_id = command.project_id.map(task::uuid_of);
+        let parent_id = command.parent_folder_id.map(task::uuid_of);
+        let digest = task::fingerprint(
+            OperationKind::CreateFolder.as_str(),
+            &json!({
+                "name": name,
+                "parent_folder_id": parent_id.map(|id| id.to_string()),
+                "project_id": project_id.map(|id| id.to_string()),
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        // Depends on the caller alone, so it says nothing about the references.
+        if !access.allows(Action::ArtifactsWrite) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(prior) = mutate::replay_authorized(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            Action::ArtifactsWrite,
+        )
+        .await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        // An unknown, archived or hidden reference is one and the same failure.
+        let invalid = TaskFailure::Unprocessable("invalid_reference");
+        // The parent shares the scope of its child, so the same gate covers both.
+        let actions: &[Action] = match parent_id {
+            Some(_) => &[Action::ArtifactsWrite, Action::ArtifactsRead],
+            None => &[Action::ArtifactsWrite],
+        };
+        for action in actions {
+            let gate = task::disclosure::gate_scope(
+                &mut tx,
+                &access,
+                workspace_id,
+                project_id,
+                *action,
+                at,
+            )
+            .await?;
+            if gate != Gate::Allowed {
+                return Err(invalid);
+            }
+        }
+        if let Some(parent_id) = parent_id {
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM aw.folders
+                    WHERE workspace_id = $1 AND folder_id = $2 AND archived_at IS NULL
+                      AND project_id IS NOT DISTINCT FROM $3)",
+            )
+            .bind(workspace_id)
+            .bind(parent_id)
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+            if !live {
+                return Err(invalid);
+            }
+        }
+        let folder_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.folders (
+                workspace_id, folder_id, project_id, parent_folder_id, name, revision, created_at
+             ) VALUES ($1, $2, $3, $4, $5, 1, $6)",
+        )
+        .bind(workspace_id)
+        .bind(folder_id)
+        .bind(project_id)
+        .bind(parent_id)
+        .bind(name)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.workspace_objects (workspace_id, object_id, object_type, project_id)
+             VALUES ($1, $2, 'folder', $3)",
+        )
+        .bind(workspace_id)
+        .bind(folder_id)
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::CreateFolder,
+                fingerprint: &digest,
+                target_type: "folder",
+                target_id: folder_id,
+                project_id,
+                status: 201,
+                body: folder_body(folder_id, project_id, parent_id, name, 1, at),
+                succeeded: true,
+                action: "artifacts.write",
+                version: 1,
+                reason: None,
+                event_type: Some("folder.changed"),
+                change: "created",
+            },
+            at,
+        )
+        .await
+    }
+
     async fn create_upload(&self, command: CreateUpload) -> Result<TaskOutcome, TaskFailure> {
         let _ = self.root()?;
         let name = checked_name(&command.name)?;
@@ -1285,6 +1408,27 @@ impl UploadTarget {
     }
 }
 
+fn folder_body(
+    id: Uuid,
+    project_id: Option<Uuid>,
+    parent: Option<Uuid>,
+    name: &str,
+    revision: i64,
+    created_at: time::OffsetDateTime,
+) -> Value {
+    let mut body = json!({
+        "folder_id": id.to_string(),
+        "name": name,
+        "revision": revision.to_string(),
+        "created_at": task::format_ts(created_at),
+        "parent_folder_id": parent.map(|id| id.to_string()),
+    });
+    if let Some(project_id) = project_id {
+        body["project_id"] = json!(project_id.to_string());
+    }
+    body
+}
+
 pub(crate) struct FolderPage<'a> {
     pub workspace: Uuid,
     /// Every project the actor may read, independent of the requested filter.
@@ -1341,16 +1485,7 @@ pub(crate) async fn folder_page_rows(
         let parent: Option<Uuid> = row.try_get("parent_folder_id").map_err(task::unavailable)?;
         let name: String = row.try_get("name").map_err(task::unavailable)?;
         let revision: i64 = row.try_get("revision").map_err(task::unavailable)?;
-        let mut body = json!({
-            "folder_id": id.to_string(),
-            "name": name,
-            "revision": revision.to_string(),
-            "created_at": task::format_ts(created_at),
-            "parent_folder_id": parent.map(|id| id.to_string()),
-        });
-        if let Some(project_id) = project_id {
-            body["project_id"] = json!(project_id.to_string());
-        }
+        let body = folder_body(id, project_id, parent, &name, revision, created_at);
         items.push((created_at, id, body));
     }
     Ok((items, has_more))
@@ -1630,6 +1765,15 @@ fn store_failure(error: StoreError) -> TaskFailure {
         StoreError::Exists => TaskFailure::Conflict(TaskConflict::UploadState),
         StoreError::TooLarge => TaskFailure::PayloadTooLarge,
     }
+}
+
+/// The wire schema bounds only the length. A folder name never becomes a path,
+/// and NUL is refused because PostgreSQL text cannot hold it.
+fn checked_folder_name(value: &str) -> Result<&str, TaskFailure> {
+    if !(1..=200).contains(&value.chars().count()) || value.contains('\0') {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    Ok(value)
 }
 
 fn checked_name(value: &str) -> Result<String, TaskFailure> {

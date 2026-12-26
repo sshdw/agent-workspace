@@ -1091,6 +1091,7 @@ async fn knowledge_versions_context_and_artifact_bytes() {
     verify_get_artifact(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_list_artifacts(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_list_folders(&hub, &admin, &workspace, &cookie, &csrf).await;
+    verify_create_folder(&hub, &admin, &workspace, &cookie, &csrf).await;
     verify_upload_readback(&hub, &admin, &workspace, &cookie, &csrf).await;
 }
 
@@ -4539,8 +4540,8 @@ async fn verify_list_folders(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
     }
     let agent = Some(tokens[0].clone());
 
-    // Folders have no write route yet. Seed rows with fixed creation times older
-    // than any folder left by earlier checks.
+    // Seed rows with fixed creation times, older than any folder left by earlier
+    // checks and with a cross-project parent that the write route refuses.
     let ids: [Uuid; 6] = std::array::from_fn(|_| Uuid::new_v4());
     let [root, hidden, child, loose, archived, in_gone] = ids;
     let uuid = |value: &str| Uuid::parse_str(value).unwrap();
@@ -4725,6 +4726,421 @@ async fn verify_list_folders(hub: &Hub, admin: &PgPool, workspace: &str, cookie:
         .unwrap();
     let orphaned = get(all, agent, StatusCode::OK).await;
     assert!(!orphaned.to_string().contains(&root.to_string()));
+}
+
+async fn verify_create_folder(
+    hub: &Hub,
+    admin: &PgPool,
+    workspace: &str,
+    cookie: &str,
+    csrf: &str,
+) {
+    let prefix = format!("/v1/workspaces/{workspace}");
+    let ws_uuid = Uuid::parse_str(workspace).unwrap();
+    let human = |path: String, body: Value| async move {
+        mutate(hub, cookie, csrf, &path, body, StatusCode::CREATED).await
+    };
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let mut projects = Vec::new();
+    for (name, visibility) in [
+        ("CF Open", "workspace"),
+        ("CF Other", "workspace"),
+        ("CF Restricted", "restricted"),
+        ("CF Archived", "workspace"),
+    ] {
+        let created = human(
+            format!("{prefix}/projects"),
+            json!({ "name": name, "visibility": visibility, "review_policy": {} }),
+        )
+        .await;
+        projects.push(text(&created["project_id"]));
+    }
+    let [open, other, restricted, gone] = [&projects[0], &projects[1], &projects[2], &projects[3]];
+    let agent = human(
+        format!("{prefix}/agents"),
+        json!({ "display_name": "cf-agent" }),
+    )
+    .await;
+    let agent_id = text(&agent["agent_id"]);
+    let expires: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() + interval '7 days') AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let mut tokens = Vec::new();
+    for scopes in [
+        json!(["artifacts.write", "artifacts.read"]),
+        json!(["artifacts.read"]),
+        json!(["artifacts.write"]),
+    ] {
+        let token = human(
+            format!("{prefix}/credentials"),
+            json!({
+                "principal_id": agent_id,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }),
+        )
+        .await;
+        tokens.push(text(&token["token"]));
+    }
+    let [full, reader, writer] = [&tokens[0], &tokens[1], &tokens[2]];
+
+    let url = format!("{}{prefix}/folders", hub.base);
+    let send = |token: &str, key: Uuid, body: String| {
+        hub.client
+            .post(&url)
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", key.to_string())
+            .body(body)
+            .send()
+    };
+    let post = |token: &str, body: Value, status: StatusCode| {
+        let request = send(token, Uuid::new_v4(), body.to_string());
+        async move { json_at(request.await.unwrap(), status).await }
+    };
+    let listed = || async {
+        let response = hub
+            .client
+            .get(format!("{url}?limit=200"))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {full}"))
+            .send()
+            .await
+            .unwrap();
+        json_at(response, StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aw.folders WHERE workspace_id = $1")
+            .bind(ws_uuid)
+            .fetch_one(admin)
+            .await
+            .unwrap()
+    };
+
+    // Project and workspace scope, each with a child. The exact body is listed.
+    let mut made = Vec::new();
+    for project in [Some(open), None] {
+        let mut parent: Option<String> = None;
+        for name in ["cf-root", "cf-child"] {
+            let mut body = json!({ "name": name });
+            if let Some(project) = project {
+                body["project_id"] = json!(project);
+            }
+            if let Some(parent) = &parent {
+                body["parent_folder_id"] = json!(parent);
+            }
+            let folder = post(full, body, StatusCode::CREATED).await;
+            let mut expected = json!({
+                "folder_id": folder["folder_id"],
+                "name": name,
+                "revision": "1",
+                "created_at": folder["created_at"],
+                "parent_folder_id": parent
+            });
+            if let Some(project) = project {
+                expected["project_id"] = json!(project);
+            }
+            assert_eq!(folder, expected);
+            assert!(listed().await.contains(&folder));
+            let id = text(&folder["folder_id"]);
+            let recorded: (i64, i64, i64) = sqlx::query_as(
+                "SELECT
+                   (SELECT count(*) FROM aw.outbox_events
+                    WHERE workspace_id = $1 AND aggregate_type = 'folder' AND aggregate_id = $2
+                      AND event_type = 'folder.changed' AND aggregate_version = 1
+                      AND payload = '{\"change\": \"created\"}'::jsonb
+                      AND project_id IS NOT DISTINCT FROM $3),
+                   (SELECT count(*) FROM aw.audit_records
+                    WHERE workspace_id = $1 AND target_type = 'folder' AND target_id = $2
+                      AND action = 'artifacts.write' AND result = 'succeeded'
+                      AND project_id IS NOT DISTINCT FROM $3),
+                   (SELECT count(*) FROM aw.workspace_objects
+                    WHERE workspace_id = $1 AND object_type = 'folder' AND object_id = $2
+                      AND project_id IS NOT DISTINCT FROM $3)",
+            )
+            .bind(ws_uuid)
+            .bind(Uuid::parse_str(&id).unwrap())
+            .bind(project.map(|id| Uuid::parse_str(id).unwrap()))
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            assert_eq!(recorded, (1, 1, 1));
+            made.push(id.clone());
+            parent = Some(id);
+        }
+    }
+    let [in_open, loose] = [&made[0], &made[2]];
+
+    // A retry returns the first folder; the key is bound to its body.
+    let key = Uuid::new_v4();
+    let wanted = json!({ "name": "cf-retry", "project_id": open, "parent_folder_id": in_open });
+    let first = send(full, key, wanted.to_string()).await.unwrap();
+    assert!(first.headers().get("idempotent-replay").is_none());
+    let first = json_at(first, StatusCode::CREATED).await;
+    let before = count().await;
+    let again = send(full, key, wanted.to_string()).await.unwrap();
+    assert_eq!(again.headers()["idempotent-replay"], "true");
+    assert_eq!(json_at(again, StatusCode::CREATED).await, first);
+    let reused = send(full, key, json!({ "name": "cf-retry" }).to_string());
+    let reused = json_at(reused.await.unwrap(), StatusCode::CONFLICT).await;
+    assert_eq!(reused["error"]["code"], "idempotency_conflict");
+    // The same principal without the write scope gets no receipt.
+    let refused = send(reader, key, wanted.to_string());
+    let refused = json_at(refused.await.unwrap(), StatusCode::FORBIDDEN).await;
+    assert_eq!(refused["error"]["code"], "permission_denied");
+    assert_eq!(count().await, before);
+
+    // References that do not resolve all fail the same way.
+    let in_restricted = human(
+        format!("{prefix}/folders"),
+        json!({ "name": "cf-hidden", "project_id": restricted }),
+    )
+    .await;
+    let hidden = text(&in_restricted["folder_id"]);
+    let archived = post(
+        full,
+        json!({ "name": "cf-archived", "project_id": open }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let archived = text(&archived["folder_id"]);
+    for (sql, id) in [
+        (
+            "UPDATE aw.folders SET archived_at = clock_timestamp() WHERE folder_id = $1",
+            &archived,
+        ),
+        (
+            "UPDATE aw.projects SET archived_at = clock_timestamp() WHERE project_id = $1",
+            gone,
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(Uuid::parse_str(id).unwrap())
+            .execute(admin)
+            .await
+            .unwrap();
+    }
+    let unknown = Uuid::new_v4().to_string();
+    let before = count().await;
+    let mut failures = Vec::new();
+    for (token, project, parent) in [
+        (full, Some(&unknown), None),
+        (full, Some(gone), None),
+        (full, Some(restricted), None),
+        (full, Some(restricted), Some(&hidden)),
+        (full, Some(open), Some(&unknown)),
+        (full, Some(open), Some(&archived)),
+        (full, Some(open), Some(&hidden)),
+        (full, Some(open), Some(loose)),
+        (full, Some(other), Some(in_open)),
+        (full, None, Some(&unknown)),
+        (full, None, Some(&hidden)),
+        (full, None, Some(in_open)),
+        // A parent must be readable, which takes the read scope.
+        (writer, Some(open), Some(in_open)),
+        (writer, None, Some(loose)),
+    ] {
+        let mut body = json!({ "name": "cf-refused" });
+        if let Some(project) = project {
+            body["project_id"] = json!(project);
+        }
+        if let Some(parent) = parent {
+            body["parent_folder_id"] = json!(parent);
+        }
+        let mut failed = post(token, body, StatusCode::UNPROCESSABLE_ENTITY).await;
+        failed["error"]
+            .as_object_mut()
+            .unwrap()
+            .remove("request_id")
+            .unwrap();
+        assert_eq!(failed["error"]["code"], "invalid_reference");
+        failures.push(failed);
+    }
+    failures.dedup();
+    assert_eq!(failures.len(), 1);
+
+    // A missing scope is refused before any reference is looked at.
+    for body in [
+        json!({ "name": "cf-refused" }),
+        json!({ "name": "cf-refused", "project_id": open }),
+        json!({ "name": "cf-refused", "project_id": restricted }),
+        json!({ "name": "cf-refused", "project_id": unknown }),
+    ] {
+        let denied = post(reader, body, StatusCode::FORBIDDEN).await;
+        assert_eq!(denied["error"]["code"], "permission_denied");
+    }
+
+    for bad in [
+        String::new(),
+        "{".to_owned(),
+        "null".to_owned(),
+        r#"["cf-bad"]"#.to_owned(),
+        r#"{"name":"cf-bad","name":"cf-bad"}"#.to_owned(),
+        json!({}).to_string(),
+        json!({ "name": "" }).to_string(),
+        json!({ "name": 1 }).to_string(),
+        json!({ "name": null }).to_string(),
+        json!({ "name": "x".repeat(201) }).to_string(),
+        json!({ "name": "cf\u{0}bad" }).to_string(),
+        json!({ "name": "cf-bad", "color": "red" }).to_string(),
+        json!({ "name": "cf-bad", "project_id": null }).to_string(),
+        json!({ "name": "cf-bad", "project_id": "nope" }).to_string(),
+        json!({ "name": "cf-bad", "project_id": open.replace('-', "") }).to_string(),
+        json!({ "name": "cf-bad", "parent_folder_id": null }).to_string(),
+        json!({ "name": "cf-bad", "parent_folder_id": format!("urn:uuid:{in_open}") }).to_string(),
+    ] {
+        let response = send(full, Uuid::new_v4(), bad.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let failed = json_at(response, StatusCode::BAD_REQUEST).await;
+        assert_eq!(failed["error"]["code"], "invalid_request", "{bad}");
+    }
+
+    // The browser path needs the exact origin and the CSRF proof, and every
+    // caller needs a key and a JSON body.
+    let browser = |origin: &'static str, proof: String, key: Option<Uuid>, media: &'static str| {
+        let mut request = hub
+            .client
+            .post(&url)
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", media)
+            .header("Origin", origin)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", proof);
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key.to_string());
+        }
+        request
+            .body(json!({ "name": "cf-browser" }).to_string())
+            .send()
+    };
+    let json_media = "application/json";
+    let key = Some(Uuid::new_v4());
+    for (request, status, code) in [
+        (
+            browser(
+                "https://evil.example.test",
+                csrf.to_owned(),
+                key,
+                json_media,
+            ),
+            StatusCode::FORBIDDEN,
+            "origin_rejected",
+        ),
+        (
+            browser(ORIGIN, "0".repeat(64), key, json_media),
+            StatusCode::FORBIDDEN,
+            "csrf_failed",
+        ),
+        (
+            browser(ORIGIN, csrf.to_owned(), None, json_media),
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_required",
+        ),
+        (
+            browser(ORIGIN, csrf.to_owned(), key, "text/plain"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "media_type_unsupported",
+        ),
+    ] {
+        let failed = json_at(request.await.unwrap(), status).await;
+        assert_eq!(failed["error"]["code"], code);
+    }
+    assert_eq!(count().await, before);
+
+    // The length limit counts characters, and writing a root needs no read scope.
+    let long = "\u{1F4C1}".repeat(200);
+    for project in [None, Some(open)] {
+        let mut body = json!({ "name": long });
+        if let Some(project) = project {
+            body["project_id"] = json!(project);
+        }
+        let folder = post(writer, body, StatusCode::CREATED).await;
+        assert_eq!(folder["name"], long);
+    }
+
+    // The owner created the restricted project and so manages it; the agent needs
+    // its own grant. A refusal leaves the key free, and a retry stops working once
+    // the grant is gone.
+    let key = Uuid::new_v4();
+    let wanted =
+        json!({ "name": "cf-granted", "project_id": restricted, "parent_folder_id": hidden })
+            .to_string();
+    let early = send(full, key, wanted.clone()).await.unwrap();
+    json_at(early, StatusCode::UNPROCESSABLE_ENTITY).await;
+    human(
+        format!("{prefix}/projects/{restricted}/grants"),
+        json!({
+            "principal_id": agent_id,
+            "authority": { "scopes": ["artifacts.write", "artifacts.read"] }
+        }),
+    )
+    .await;
+    let granted = send(full, key, wanted.clone()).await.unwrap();
+    let granted = json_at(granted, StatusCode::CREATED).await;
+    assert_eq!(granted["parent_folder_id"], hidden);
+    let retried = send(full, key, wanted.clone()).await.unwrap();
+    assert_eq!(json_at(retried, StatusCode::CREATED).await, granted);
+    sqlx::query(
+        "UPDATE aw.project_grants SET revoked_at = clock_timestamp()
+         WHERE project_id = $1 AND principal_id = $2",
+    )
+    .bind(Uuid::parse_str(restricted).unwrap())
+    .bind(Uuid::parse_str(&agent_id).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+    let revoked = send(full, key, wanted).await.unwrap();
+    let revoked = json_at(revoked, StatusCode::NOT_FOUND).await;
+    assert_eq!(revoked["error"]["code"], "not_found");
+
+    // A parent archived while the request waits for the workspace clock is refused.
+    let before = count().await;
+    let mut archive = admin.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE")
+        .bind(ws_uuid)
+        .execute(&mut *archive)
+        .await
+        .unwrap();
+    let raced = post(
+        full,
+        json!({ "name": "cf-raced", "parent_folder_id": loose }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    let finish = async {
+        let waiting = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND query LIKE '%aw.workspace_clocks%')",
+                )
+                .fetch_one(admin)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), waiting).await.unwrap();
+        sqlx::query("UPDATE aw.folders SET archived_at = clock_timestamp() WHERE folder_id = $1")
+            .bind(Uuid::parse_str(loose).unwrap())
+            .execute(&mut *archive)
+            .await
+            .unwrap();
+        archive.commit().await.unwrap();
+    };
+    let (raced, ()) = tokio::join!(raced, finish);
+    assert_eq!(raced["error"]["code"], "invalid_reference");
+    assert_eq!(count().await, before);
 }
 
 async fn verify_upload_readback(

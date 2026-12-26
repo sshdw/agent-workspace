@@ -1,7 +1,8 @@
 //! Artifact version history, upload, publish, download, and tombstone routes.
 
 use aw_application::artifact::{
-    ArtifactStore, CreateUpload, PublishUpload, ReadArtifact, StageBytes, TombstoneVersion,
+    ArtifactStore, CreateFolder, CreateUpload, PublishUpload, ReadArtifact, StageBytes,
+    TombstoneVersion,
 };
 use aw_application::task::TaskFailure;
 use axum::{
@@ -12,6 +13,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post, put},
 };
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -43,7 +45,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/folders",
-            get(task::list_folders),
+            get(task::list_folders).post(create_folder),
         )
         .route(
             "/v1/workspaces/{workspace_id}/artifacts",
@@ -69,6 +71,64 @@ pub fn routes() -> Router<health::HubState> {
             "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}/versions/{artifact_version_id}/tombstone",
             post(tombstone),
         )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderBody {
+    name: String,
+    #[serde(default, deserialize_with = "present_id")]
+    project_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present_id")]
+    parent_folder_id: Option<Uuid>,
+}
+
+/// An optional ID may be left out, but not sent as null or in another spelling.
+fn present_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    Uuid::parse_str(&text)
+        .ok()
+        .filter(|id| id.to_string() == text)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("expected a canonical UUID"))
+}
+
+fn folder_body(bytes: &[u8]) -> Result<FolderBody, TaskFailure> {
+    // Serde would also read the fields from a JSON array.
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    serde_json::from_slice(bytes).map_err(|_| TaskFailure::InvalidRequest)
+}
+
+async fn create_folder(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body = match folder_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .create_folder(CreateFolder {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                name: body.name,
+                project_id: body.project_id.map(|id| *id.as_bytes()),
+                parent_folder_id: body.parent_folder_id.map(|id| *id.as_bytes()),
+            })
+            .await,
+    )
 }
 
 async fn create_upload(

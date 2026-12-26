@@ -950,7 +950,7 @@ async fn commit_effect(
         &mut tx,
         outbox::OutboxWrite {
             workspace_id,
-            project_id: effect.project_id,
+            project_id: Some(effect.project_id),
             actor_id: access.principal_id,
             session_id: effect.session_id,
             operation_id,
