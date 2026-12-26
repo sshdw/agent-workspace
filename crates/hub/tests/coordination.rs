@@ -1418,6 +1418,7 @@ impl OwnedTransitions<'_> {
         self.release_and_fail(&worker).await;
         self.access(&worker).await;
         self.races(&worker, &peer).await;
+        self.decisions(&worker, &peer).await;
     }
 
     async fn block_and_unblock(&self, worker: &Worker, peer: &Worker) {
@@ -1993,4 +1994,943 @@ impl OwnedTransitions<'_> {
             assert_eq!(theirs.1["error"]["code"], "stale_fence");
         }
     }
+}
+
+/// Cancel, reopen and archive: decisions about a task that need no attempt of their own.
+impl OwnedTransitions<'_> {
+    async fn decide(&self, task: &str, verb: &str, revision: i64) -> (Uuid, Value) {
+        let key = Uuid::new_v4();
+        let path = format!("/tasks/{task}/{verb}");
+        let body = ruling(revision);
+        let post = reqwest::Method::POST;
+        let (status, replay, value) = self.call(None, post, &path, key, &body).await;
+        assert_eq!((status, replay), (StatusCode::OK, false), "{path}: {value}");
+        (key, value)
+    }
+
+    async fn state(&self, task: &str) -> (String, i64) {
+        let standing = self.standing(task).await;
+        (standing.0, standing.1)
+    }
+
+    async fn needs(&self, task: &str, revision: i64, predecessors: &[&str]) {
+        let (status, _, value) = self
+            .call(
+                None,
+                reqwest::Method::PUT,
+                &format!("/tasks/{task}/dependencies"),
+                Uuid::new_v4(),
+                &json!({
+                    "expected_revision": revision.to_string(),
+                    "predecessor_task_ids": predecessors,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+
+    /// The workspace owner claims, starts and publishes. Leaves the task `working` at
+    /// revision 4.
+    async fn produced(&self, title: &str) -> (Attempt, Value) {
+        let task = self.task(title).await;
+        let (status, claimed) = self
+            .post(
+                None,
+                &format!("/tasks/{task}/claim"),
+                &json!({"expected_revision": "1"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{claimed}");
+        let ownership = json!({
+            "attempt_id": claimed["lease"]["attempt_id"],
+            "lease_id": claimed["lease"]["lease_id"],
+            "generation": claimed["lease"]["generation"],
+        });
+        let mut body = json!({
+            "ownership": ownership,
+            "expected_revision": "2",
+            "context_version": self.own_context(&task).await,
+        });
+        let (status, value) = self
+            .post(None, &format!("/tasks/{task}/start"), &body)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        body["expected_revision"] = json!("3");
+        body["context_version"] = json!(self.own_context(&task).await);
+        body["summary"] = json!("Finished");
+        let (status, result) = self
+            .post(None, &format!("/tasks/{task}/results"), &body)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        let attempt = Attempt {
+            task,
+            revision: 4,
+            ownership,
+        };
+        (attempt, result["result_id"].clone())
+    }
+
+    /// A task that went all the way to `done`, at revision 5.
+    async fn done(&self, title: &str) -> String {
+        let (attempt, result) = self.produced(title).await;
+        let task = attempt.task;
+        let (status, value) = self
+            .post(
+                None,
+                &format!("/tasks/{task}/complete"),
+                &json!({
+                    "expected_revision": "4",
+                    "result_id": result,
+                    "context_version": self.own_context(&task).await,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["status"], "done");
+        task
+    }
+
+    async fn own_context(&self, task: &str) -> String {
+        let (status, _, context) = self
+            .call(
+                None,
+                reqwest::Method::GET,
+                &format!("/tasks/{task}/context"),
+                Uuid::new_v4(),
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{context}");
+        context["context_version"].as_str().unwrap().to_owned()
+    }
+
+    async fn overdue(&self, task: &str) {
+        sqlx::query(
+            "UPDATE aw.task_leases SET issued_at = clock_timestamp() - interval '2 minutes',
+                 expires_at = clock_timestamp()
+             WHERE workspace_id = $1 AND task_id = $2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(task).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap();
+    }
+
+    /// State and end reason of the only lease of a task.
+    async fn ended(&self, task: &str) -> (String, Option<String>) {
+        sqlx::query_as(
+            "SELECT state, end_reason FROM aw.task_leases WHERE workspace_id = $1 AND task_id = $2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(task).unwrap())
+        .fetch_one(self.admin)
+        .await
+        .unwrap()
+    }
+
+    /// Facts about one object, with their versions, in the order of the stream.
+    async fn facts(&self, operation: Uuid, aggregate: &str) -> Vec<(String, i64)> {
+        sqlx::query_as(
+            "SELECT event_type, aggregate_version::bigint FROM aw.outbox_events
+             WHERE workspace_id = $1 AND operation_id = $2 AND aggregate_id = $3
+             ORDER BY event_position",
+        )
+        .bind(self.id())
+        .bind(operation)
+        .bind(Uuid::parse_str(aggregate).unwrap())
+        .fetch_all(self.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn audited(&self, operation: Uuid, task: &str) -> Vec<(String, i64, Option<String>)> {
+        sqlx::query_as(
+            "SELECT action, target_version::bigint, reason FROM aw.audit_records
+             WHERE workspace_id = $1 AND operation_id = $2 AND target_id = $3",
+        )
+        .bind(self.id())
+        .bind(operation)
+        .bind(Uuid::parse_str(task).unwrap())
+        .fetch_all(self.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn recovery_jobs(&self, task: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT state FROM aw.jobs WHERE workspace_id = $1 AND job_kind = 'task_recovery'
+             AND arguments ->> 'task_id' = $2",
+        )
+        .bind(self.id())
+        .bind(task)
+        .fetch_all(self.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn decisions(&self, worker: &Worker, peer: &Worker) {
+        self.cancel_active(worker).await;
+        self.cancel_elsewhere(worker).await;
+        self.reopen(worker, peer).await;
+        self.reopen_many().await;
+        self.archive(worker).await;
+        self.decision_access(worker).await;
+        self.decision_races(worker).await;
+    }
+
+    /// A lock of the lease on a claim of its own, quarantined or not.
+    async fn lock(&self, attempt: &Attempt, owner: Uuid, quarantined: bool) -> Uuid {
+        let claim = Uuid::new_v4();
+        let task = Uuid::parse_str(&attempt.task).unwrap();
+        sqlx::query(
+            "INSERT INTO aw.resource_claims (workspace_id, resource_claim_id, project_id, task_id,
+                 resource_kind, selector, normalization_profile, access_mode, created_at)
+             VALUES ($1, $2, $3, $4, 'logical', $5, 'v1', 'exclusive', clock_timestamp())",
+        )
+        .bind(self.id())
+        .bind(claim)
+        .bind(Uuid::parse_str(self.project).unwrap())
+        .bind(task)
+        .bind(claim.to_string())
+        .execute(self.admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO aw.resource_locks (workspace_id, resource_lock_id, task_id,
+                 resource_claim_id, lease_id, protection, acquired_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5, 'advisory', clock_timestamp(),
+                 clock_timestamp() + interval '2 minutes')",
+        )
+        .bind(self.id())
+        .bind(Uuid::new_v4())
+        .bind(task)
+        .bind(claim)
+        .bind(Uuid::parse_str(attempt.ownership["lease_id"].as_str().unwrap()).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap();
+        if quarantined {
+            sqlx::query(
+                "INSERT INTO aw.resource_quarantines (workspace_id, quarantine_id, task_id,
+                     resource_claim_id, owner_principal_id, reason, created_at, review_due_at,
+                     escalation_due_at)
+                 VALUES ($1, $2, $3, $4, $5, 'unknown effect', clock_timestamp(),
+                     clock_timestamp() + interval '1 hour', clock_timestamp() + interval '1 hour')",
+            )
+            .bind(self.id())
+            .bind(Uuid::new_v4())
+            .bind(task)
+            .bind(claim)
+            .bind(owner)
+            .execute(self.admin)
+            .await
+            .unwrap();
+        }
+        claim
+    }
+
+    async fn locked(&self, claim: Uuid) -> bool {
+        sqlx::query_scalar(
+            "SELECT released_at IS NULL FROM aw.resource_locks
+             WHERE workspace_id = $1 AND resource_claim_id = $2",
+        )
+        .bind(self.id())
+        .bind(claim)
+        .fetch_one(self.admin)
+        .await
+        .unwrap()
+    }
+
+    async fn cancel_active(&self, worker: &Worker) {
+        let conflict = StatusCode::CONFLICT;
+        let bearer = Some(worker.token.as_str());
+        let attempt = self.attempt(worker, "Cancelled while claimed").await;
+        let task = attempt.task.as_str();
+        let free = self.lock(&attempt, worker.principal, false).await;
+        let quarantined = self.lock(&attempt, worker.principal, true).await;
+        let cancel = format!("/tasks/{task}/cancel");
+        for (field, value) in [
+            ("reason", json!(" ")),
+            ("reason", json!("x".repeat(1001))),
+            ("reason", Value::Null),
+            ("expected_revision", json!(2)),
+            ("expected_revision", json!("02")),
+            ("ownership", attempt.ownership.clone()),
+        ] {
+            let mut malformed = ruling(2);
+            malformed[field] = value;
+            self.refused(
+                None,
+                &cancel,
+                &malformed,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            )
+            .await;
+        }
+        self.refused(None, &cancel, &ruling(1), conflict, "revision_conflict")
+            .await;
+        assert_eq!(self.standing(task).await, ("claimed".to_owned(), 2, 0, 1));
+
+        let (key, cancelled) = self.decide(task, "cancel", 2).await;
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["revision"], "3");
+        assert_eq!(cancelled["active_lease_id"], Value::Null);
+        assert_eq!(
+            self.events(key).await,
+            [
+                "lease.revoked",
+                "recovery.changed",
+                "recovery.changed",
+                "task.changed"
+            ]
+        );
+        assert_eq!(
+            self.audit(key).await,
+            (
+                "tasks.cancel".to_owned(),
+                "succeeded".to_owned(),
+                Some("Decided".to_owned())
+            )
+        );
+        assert_eq!(self.standing(task).await, ("cancelled".to_owned(), 3, 0, 0));
+        assert_eq!(
+            self.ended(task).await,
+            ("revoked".to_owned(), Some("cancelled".to_owned()))
+        );
+        assert!(!self.locked(free).await);
+        assert!(self.locked(quarantined).await, "waits for its disposition");
+        // The evidence is kept, but nobody is asked to recover it.
+        assert_eq!(
+            self.package(task).await,
+            ("closed".to_owned(), "revoked".to_owned(), None, true, 1)
+        );
+        assert_eq!(self.recovery_jobs(task).await, ["cancelled"]);
+
+        // The former owner has nothing left to write with.
+        self.refused(
+            bearer,
+            &format!("/tasks/{task}/fail"),
+            &json!({"ownership": attempt.ownership, "expected_revision": "3", "reason": "Late"}),
+            conflict,
+            "stale_fence",
+        )
+        .await;
+        let post = reqwest::Method::POST;
+        let again = self
+            .call(None, post.clone(), &cancel, key, &ruling(2))
+            .await;
+        assert_eq!(again, (StatusCode::OK, true, cancelled));
+        let (status, _, value) = self.call(None, post, &cancel, key, &ruling(3)).await;
+        assert_eq!(status, conflict);
+        assert_eq!(value["error"]["code"], "idempotency_conflict");
+        self.refused(None, &cancel, &ruling(3), conflict, "invalid_transition")
+            .await;
+        self.refused(
+            bearer,
+            &format!("/tasks/{task}/claim"),
+            &json!({"expected_revision": "3", "session_id": worker.session}),
+            conflict,
+            "invalid_transition",
+        )
+        .await;
+        assert_eq!(self.state(task).await, ("cancelled".to_owned(), 3));
+    }
+
+    async fn cancel_elsewhere(&self, worker: &Worker) {
+        let conflict = StatusCode::CONFLICT;
+        let task = self.task("Cancelled before any work").await;
+        let (key, _) = self.decide(&task, "cancel", 1).await;
+        assert_eq!(self.events(key).await, ["task.changed"]);
+        assert_eq!(self.state(&task).await, ("cancelled".to_owned(), 2));
+
+        // The deadline came first, so the lease expired and was not revoked.
+        let attempt = self.attempt(worker, "Cancelled past its deadline").await;
+        self.overdue(&attempt.task).await;
+        let (key, _) = self.decide(&attempt.task, "cancel", 2).await;
+        assert_eq!(
+            self.events(key).await,
+            [
+                "lease.expired",
+                "task.worker_lost",
+                "recovery.changed",
+                "recovery.changed",
+                "task.changed"
+            ]
+        );
+        assert_eq!(
+            self.facts(key, &attempt.task).await,
+            [
+                ("task.worker_lost".to_owned(), 3),
+                ("task.changed".to_owned(), 4)
+            ]
+        );
+        assert_eq!(self.state(&attempt.task).await, ("cancelled".to_owned(), 4));
+        assert_eq!(self.ended(&attempt.task).await.0, "expired");
+        assert_eq!(self.package(&attempt.task).await.0, "closed");
+
+        // Already lost: the open package is closed with the task.
+        let attempt = self.attempt(worker, "Cancelled in recovery").await;
+        let (status, value) = self
+            .post(
+                Some(&worker.token),
+                &format!("/tasks/{}/block", attempt.task),
+                &json!({
+                    "ownership": attempt.ownership,
+                    "expected_revision": "2",
+                    "reason": "Released",
+                    "release_for_recovery": true,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (key, _) = self.decide(&attempt.task, "cancel", 3).await;
+        assert_eq!(self.events(key).await, ["recovery.changed", "task.changed"]);
+        assert_eq!(self.package(&attempt.task).await.0, "closed");
+        assert_eq!(self.recovery_jobs(&attempt.task).await, ["cancelled"]);
+
+        // In review: the open request goes, and no verdict can be given on it any more.
+        let (attempt, result) = self.produced("Cancelled in review").await;
+        let task = attempt.task.as_str();
+        let (status, review) = self
+            .post(
+                None,
+                &format!("/tasks/{task}/reviews"),
+                &json!({
+                    "expected_revision": attempt.revision.to_string(),
+                    "result_id": result,
+                    "context_version": self.own_context(task).await,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{review}");
+        assert_eq!(self.state(task).await, ("review".to_owned(), 5));
+        let review = review["review_id"].as_str().unwrap();
+        let (key, cancelled) = self.decide(task, "cancel", 5).await;
+        assert_eq!(cancelled["result_id"], result, "the result is history");
+        assert_eq!(self.events(key).await, ["review.changed", "task.changed"]);
+        assert_eq!(
+            self.facts(key, review).await,
+            [("review.changed".to_owned(), 1)]
+        );
+        self.refused(
+            None,
+            &format!("/tasks/{task}/reviews/{review}/submit"),
+            &json!({
+                "expected_revision": "1",
+                "expected_task_revision": "6",
+                "result_id": result,
+                "verdict": "approved",
+                "findings": "Too late",
+                "evidence": [],
+            }),
+            conflict,
+            "invalid_transition",
+        )
+        .await;
+
+        // A hold does not keep a task from being cancelled, and outlives it.
+        let attempt = self.attempt(worker, "Cancelled under a hold").await;
+        let task = attempt.task.as_str();
+        let (status, value) = self
+            .post(
+                None,
+                &format!("/tasks/{task}/hold"),
+                &json!({
+                    "expected_revision": "2",
+                    "reason": "Pause",
+                    "lease_disposition": "retain",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (_, cancelled) = self.decide(task, "cancel", 3).await;
+        assert_eq!(cancelled["hold"]["reason"], "Pause");
+        let (_, reopened) = self.decide(task, "reopen", 4).await;
+        assert_eq!(reopened["status"], "todo");
+        self.refused(
+            Some(&worker.token),
+            &format!("/tasks/{task}/claim"),
+            &json!({"expected_revision": "5", "session_id": worker.session}),
+            conflict,
+            "scheduling_held",
+        )
+        .await;
+    }
+
+    async fn reopen(&self, worker: &Worker, peer: &Worker) {
+        let conflict = StatusCode::CONFLICT;
+        let done = self.done("Reopened").await;
+        let after = [done.as_str()];
+        let ready = self.task("Ready").await;
+        self.needs(&ready, 1, &after).await;
+        assert_eq!(self.state(&ready).await, ("todo".to_owned(), 2));
+        let behind = self.task("Behind the ready one").await;
+        self.needs(&behind, 1, &[&ready]).await;
+        assert_eq!(
+            self.state(&behind).await,
+            ("waiting_dependency".to_owned(), 2)
+        );
+
+        let claimed = self.attempt(worker, "Claimed").await;
+        self.needs(&claimed.task, 2, &after).await;
+        let blocked = self.attempt(peer, "Blocked").await;
+        self.needs(&blocked.task, 2, &after).await;
+        let (status, value) = self
+            .post(
+                Some(&peer.token),
+                &format!("/tasks/{}/block", blocked.task),
+                &json!({
+                    "ownership": blocked.ownership,
+                    "expected_revision": "3",
+                    "reason": "Waiting",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let overdue = self.attempt(worker, "Overdue").await;
+        self.needs(&overdue.task, 2, &after).await;
+        self.overdue(&overdue.task).await;
+        let (working, _) = self.produced("Working").await;
+        self.needs(&working.task, 4, &after).await;
+        assert_eq!(self.state(&working.task).await, ("working".to_owned(), 5));
+        // Finished before, so its history is not rewritten.
+        let finished = self.done("Finished").await;
+        self.link(&finished, &done).await;
+        let unrelated = self.attempt(worker, "Unrelated").await;
+
+        let path = format!("/tasks/{done}/reopen");
+        self.refused(None, &path, &ruling(4), conflict, "revision_conflict")
+            .await;
+        for task in [&ready, &claimed.task] {
+            self.refused(
+                None,
+                &format!("/tasks/{task}/reopen"),
+                &ruling(self.state(task).await.1),
+                conflict,
+                "invalid_transition",
+            )
+            .await;
+        }
+        let (key, reopened) = self.decide(&done, "reopen", 5).await;
+        assert_eq!(reopened["status"], "todo");
+        assert_eq!(reopened["revision"], "6");
+        assert!(reopened["result_id"].is_string(), "results are history");
+        assert_eq!(
+            self.audited(key, &done).await,
+            [("tasks.approve".to_owned(), 6, Some("Decided".to_owned()))]
+        );
+        assert_eq!(
+            self.facts(key, &done).await,
+            [("task.changed".to_owned(), 6)]
+        );
+
+        assert_eq!(
+            self.state(&ready).await,
+            ("waiting_dependency".to_owned(), 3)
+        );
+        assert_eq!(
+            self.facts(key, &ready).await,
+            [("task.changed".to_owned(), 3)]
+        );
+        for (task, revision, lease, cause) in [
+            (&claimed.task, 4, "revoked", "revoked"),
+            (&blocked.task, 5, "revoked", "revoked"),
+            (&working.task, 6, "revoked", "revoked"),
+            (&overdue.task, 4, "expired", "lease_expired"),
+        ] {
+            assert_eq!(
+                self.state(task).await,
+                ("worker_lost".to_owned(), revision),
+                "{task}"
+            );
+            assert_eq!(self.ended(task).await.0, lease);
+            let package = self.package(task).await;
+            assert_eq!(
+                (package.0.as_str(), package.1.as_str()),
+                ("blocked", cause),
+                "recovery is captured and left to do"
+            );
+            assert_eq!(self.recovery_jobs(task).await, ["ready"]);
+            assert_eq!(
+                self.facts(key, task).await,
+                [("task.worker_lost".to_owned(), revision)]
+            );
+        }
+        for task in [&ready, &claimed.task, &overdue.task] {
+            let audited = self.audited(key, task).await;
+            assert_eq!(audited.len(), 1);
+            assert_eq!(audited[0].1, self.state(task).await.1);
+            assert_eq!(audited[0].2.as_deref(), Some("predecessor_reopened"));
+        }
+        assert_eq!(
+            self.state(&behind).await,
+            ("waiting_dependency".to_owned(), 2)
+        );
+        assert_eq!(self.state(&finished).await, ("done".to_owned(), 5));
+        assert_eq!(self.state(&unrelated.task).await, ("claimed".to_owned(), 2));
+        self.refused(
+            Some(&worker.token),
+            &format!("/tasks/{}/fail", claimed.task),
+            &json!({"ownership": claimed.ownership, "expected_revision": "4", "reason": "Late"}),
+            conflict,
+            "stale_fence",
+        )
+        .await;
+        let again = self
+            .call(None, reqwest::Method::POST, &path, key, &ruling(5))
+            .await;
+        assert_eq!(again, (StatusCode::OK, true, reopened));
+        assert_eq!(self.state(&ready).await.1, 3, "a replay walks nowhere");
+
+        // The next execution is a claim with a generation of its own.
+        let (status, value) = self
+            .post(
+                Some(&worker.token),
+                &format!("/tasks/{done}/claim"),
+                &json!({"expected_revision": "6", "session_id": worker.session}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["lease"]["generation"], "2");
+
+        // Its own predecessor decides where a reopened task goes.
+        let waiting = self.task("Waiting again").await;
+        self.needs(&waiting, 1, &[&behind]).await;
+        self.decide(&waiting, "cancel", 2).await;
+        let (_, reopened) = self.decide(&waiting, "reopen", 3).await;
+        assert_eq!(reopened["status"], "waiting_dependency");
+    }
+
+    /// An edge that the API would not add any more, because the task is terminal.
+    async fn link(&self, task: &str, predecessor: &str) {
+        sqlx::query(
+            "INSERT INTO aw.task_dependencies (workspace_id, task_id, predecessor_task_id,
+                 added_by_principal_id, created_at)
+             SELECT workspace_id, $2, $3, created_by_principal_id, clock_timestamp()
+             FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(task).unwrap())
+        .bind(Uuid::parse_str(predecessor).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap();
+    }
+
+    async fn reopen_many(&self) {
+        let done = self.done("Needed by many").await;
+        // More than two batches of the walk, and not a multiple of one.
+        sqlx::query(
+            "WITH dependents AS (
+                 INSERT INTO aw.tasks (workspace_id, task_id, project_id, created_by_principal_id,
+                     title, description, state, created_at, updated_at)
+                 SELECT workspace_id, gen_random_uuid(), project_id, created_by_principal_id,
+                     'One of many', 'Fixture.', 'todo', clock_timestamp(), clock_timestamp()
+                 FROM aw.tasks, generate_series(1, 230)
+                 WHERE workspace_id = $1 AND task_id = $2
+                 RETURNING workspace_id, task_id, created_by_principal_id)
+             INSERT INTO aw.task_dependencies (workspace_id, task_id, predecessor_task_id,
+                 added_by_principal_id, created_at)
+             SELECT workspace_id, task_id, $2, created_by_principal_id, clock_timestamp()
+             FROM dependents",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(&done).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+        let (key, _) = self.decide(&done, "reopen", 5).await;
+        let dependents: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT t.state, t.revision::bigint, count(*) FROM aw.tasks t
+             JOIN aw.task_dependencies d USING (workspace_id, task_id)
+             WHERE t.workspace_id = $1 AND d.predecessor_task_id = $2 GROUP BY 1, 2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(&done).unwrap())
+        .fetch_all(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(dependents, [("waiting_dependency".to_owned(), 2, 230)]);
+        assert_eq!(self.events(key).await.len(), 231);
+    }
+
+    async fn archive(&self, worker: &Worker) {
+        let conflict = StatusCode::CONFLICT;
+        let done = self.done("Archived").await;
+        let dependent = self.task("Needs the archived one").await;
+        self.needs(&dependent, 1, &[&done]).await;
+        let path = format!("/tasks/{done}/archive");
+        self.refused(None, &path, &ruling(4), conflict, "revision_conflict")
+            .await;
+        self.refused(
+            None,
+            &format!("/tasks/{dependent}/archive"),
+            &ruling(2),
+            conflict,
+            "invalid_transition",
+        )
+        .await;
+        let (key, archived) = self.decide(&done, "archive", 5).await;
+        assert_eq!(archived["status"], "done");
+        assert_eq!(archived["revision"], "6");
+        assert_eq!(archived["archived_at"], archived["updated_at"]);
+        assert_eq!(self.events(key).await, ["task.changed"]);
+        assert_eq!(
+            self.audited(key, &done).await,
+            [("tasks.archive".to_owned(), 6, Some("Decided".to_owned()))]
+        );
+        let marked: bool = sqlx::query_scalar(
+            "SELECT t.archived_at = o.archived_at FROM aw.tasks t
+             JOIN aw.workspace_objects o ON o.workspace_id = t.workspace_id
+               AND o.object_type = 'task' AND o.object_id = t.task_id
+             WHERE t.workspace_id = $1 AND t.task_id = $2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(&done).unwrap())
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert!(marked);
+        let post = reqwest::Method::POST;
+        let again = self.call(None, post, &path, key, &ruling(5)).await;
+        assert_eq!(again, (StatusCode::OK, true, archived.clone()));
+        let (status, _, read) = self
+            .call(
+                None,
+                reqwest::Method::GET,
+                &format!("/tasks/{done}"),
+                Uuid::new_v4(),
+                &Value::Null,
+            )
+            .await;
+        assert_eq!((status, read), (StatusCode::OK, archived));
+        for verb in ["archive", "reopen", "cancel"] {
+            self.refused(
+                None,
+                &format!("/tasks/{done}/{verb}"),
+                &ruling(6),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            )
+            .await;
+        }
+        // It still counts as done for whoever depends on it.
+        let (status, value) = self
+            .post(
+                Some(&worker.token),
+                &format!("/tasks/{dependent}/claim"),
+                &json!({"expected_revision": "2", "session_id": worker.session}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+
+        let attempt = self.attempt(worker, "Failed and archived").await;
+        let (status, value) = self
+            .post(
+                Some(&worker.token),
+                &format!("/tasks/{}/fail", attempt.task),
+                &json!({
+                    "ownership": attempt.ownership,
+                    "expected_revision": "2",
+                    "reason": "No way",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        for verb in ["cancel", "reopen"] {
+            self.refused(
+                None,
+                &format!("/tasks/{}/{verb}", attempt.task),
+                &ruling(3),
+                conflict,
+                "invalid_transition",
+            )
+            .await;
+        }
+        self.decide(&attempt.task, "archive", 3).await;
+        assert_eq!(self.state(&attempt.task).await, ("failed".to_owned(), 4));
+        assert_eq!(self.package(&attempt.task).await.0, "closed");
+        assert_eq!(self.recovery_jobs(&attempt.task).await, ["cancelled"]);
+    }
+
+    async fn decision_access(&self, worker: &Worker) {
+        let scopes = [
+            "workspace.read",
+            "agents.session",
+            "tasks.read",
+            "tasks.claim",
+            "tasks.cancel",
+            "tasks.approve",
+            "tasks.archive",
+        ];
+        let outsider = self.worker("Decides elsewhere", &scopes, false).await;
+        let agent = self.worker("Decides here", &scopes, false).await;
+        self.created(
+            &format!("/projects/{}/grants", self.project),
+            &json!({
+                "principal_id": agent.principal,
+                "authority": {"scopes": &scopes[2..]},
+                "reason": "Authorize the decision fixture",
+            }),
+        )
+        .await;
+        let open = self.task("Open to decisions").await;
+        let closed = self.task("Closed by a decision").await;
+        self.decide(&closed, "cancel", 1).await;
+        let absent = Uuid::new_v4().to_string();
+        let denied = StatusCode::FORBIDDEN;
+        for (verb, task, revision) in [
+            ("cancel", &open, 1),
+            ("reopen", &closed, 2),
+            ("archive", &closed, 2),
+        ] {
+            let mut answers = Vec::new();
+            for target in [task, &absent] {
+                let path = format!("/tasks/{target}/{verb}");
+                let (status, mut value) = self
+                    .post(Some(&outsider.token), &path, &ruling(revision))
+                    .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {value}");
+                value["error"]["request_id"] = Value::Null;
+                answers.push(value);
+            }
+            assert_eq!(answers[0], answers[1], "{verb} discloses a hidden task");
+            let path = format!("/tasks/{task}/{verb}");
+            // The grant of a worker does not cover the decision, which conceals the task.
+            let body = ruling(revision);
+            self.refused(
+                Some(&worker.token),
+                &path,
+                &body,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            )
+            .await;
+            if verb != "archive" {
+                // Not even with the scope: these two are for a person.
+                self.refused(
+                    Some(&agent.token),
+                    &path,
+                    &body,
+                    denied,
+                    "permission_denied",
+                )
+                .await;
+            }
+        }
+        assert_eq!(self.state(&open).await, ("todo".to_owned(), 1));
+        assert_eq!(self.state(&closed).await, ("cancelled".to_owned(), 2));
+        // Archiving can be delegated.
+        let (status, value) = self
+            .post(
+                Some(&agent.token),
+                &format!("/tasks/{closed}/archive"),
+                &ruling(2),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+
+    async fn decision_races(&self, worker: &Worker) {
+        let bearer = Some(worker.token.as_str());
+        let post = reqwest::Method::POST;
+        let ok = StatusCode::OK;
+        let claiming = |revision: i64| json!({"expected_revision": revision.to_string(), "session_id": worker.session});
+        for round in 0..6 {
+            // Cancel against claim at one revision: exactly one of them happens.
+            let task = self.task(&format!("Cancel or claim {round}")).await;
+            let (cancel, claim) = (
+                format!("/tasks/{task}/cancel"),
+                format!("/tasks/{task}/claim"),
+            );
+            let (first, second) = (ruling(1), claiming(1));
+            let (cancelled, claimed) = tokio::join!(
+                self.post(None, &cancel, &first),
+                self.post(bearer, &claim, &second)
+            );
+            let (loser, code, standing) = if cancelled.0 == ok {
+                (&claimed, "invalid_transition", ("cancelled", 2, 0))
+            } else {
+                assert_eq!(claimed.0, ok, "{claimed:?} {cancelled:?}");
+                (&cancelled, "revision_conflict", ("claimed", 2, 1))
+            };
+            assert_eq!(loser.0, StatusCode::CONFLICT, "{loser:?}");
+            assert_eq!(loser.1["error"]["code"], code);
+            let now = self.standing(&task).await;
+            assert_eq!((now.0.as_str(), now.1, now.3), standing);
+
+            // Cancel against release: one of them ends the lease, once.
+            let attempt = self
+                .attempt(worker, &format!("Cancel or release {round}"))
+                .await;
+            let task = attempt.task.as_str();
+            let cancel = format!("/tasks/{task}/cancel");
+            let release = format!(
+                "/tasks/{task}/leases/{}/release",
+                attempt.ownership["lease_id"].as_str().unwrap()
+            );
+            let first = ruling(2);
+            let second = json!({
+                "ownership": attempt.ownership,
+                "expected_revision": "2",
+                "reason": "Raced",
+            });
+            let (cancelled, released) = tokio::join!(
+                self.post(None, &cancel, &first),
+                self.post(bearer, &release, &second)
+            );
+            let (loser, code, state, lease) = if cancelled.0 == ok {
+                (&released, "stale_fence", "cancelled", "revoked")
+            } else {
+                assert_eq!(released.0, ok, "{released:?} {cancelled:?}");
+                (&cancelled, "revision_conflict", "worker_lost", "released")
+            };
+            assert_eq!(loser.0, StatusCode::CONFLICT, "{loser:?}");
+            assert_eq!(loser.1["error"]["code"], code);
+            assert_eq!(self.state(task).await, (state.to_owned(), 3));
+            assert_eq!(self.ended(task).await.0, lease);
+
+            // Reopening against a claim of a dependent: nobody works on it afterwards.
+            let done = self.done(&format!("Reopened in a race {round}")).await;
+            let dependent = self.task(&format!("Dependent {round}")).await;
+            self.needs(&dependent, 1, &[&done]).await;
+            let reopen = format!("/tasks/{done}/reopen");
+            let claim = format!("/tasks/{dependent}/claim");
+            let (first, second) = (ruling(5), claiming(2));
+            let (reopened, claimed) = tokio::join!(
+                self.post(None, &reopen, &first),
+                self.post(bearer, &claim, &second)
+            );
+            assert_eq!(reopened.0, ok, "{reopened:?}");
+            let (state, revision) = if claimed.0 == ok {
+                ("worker_lost", 4)
+            } else {
+                assert_eq!(claimed.1["error"]["code"], "dependency_incomplete");
+                ("waiting_dependency", 3)
+            };
+            assert_eq!(
+                self.standing(&dependent).await,
+                (state.to_owned(), revision, 0, 0)
+            );
+
+            // One key sent twice at once cancels once.
+            let task = self.task(&format!("Cancelled twice {round}")).await;
+            let cancel = format!("/tasks/{task}/cancel");
+            let (key, body) = (Uuid::new_v4(), ruling(1));
+            let (one, two) = tokio::join!(
+                self.call(None, post.clone(), &cancel, key, &body),
+                self.call(None, post.clone(), &cancel, key, &body)
+            );
+            assert_eq!((one.0, two.0), (ok, ok));
+            assert_ne!(one.1, two.1, "one of them is the replay");
+            assert_eq!(one.2, two.2);
+            assert_eq!(self.state(&task).await, ("cancelled".to_owned(), 2));
+        }
+    }
+}
+
+fn ruling(revision: i64) -> Value {
+    json!({"expected_revision": revision.to_string(), "reason": "Decided"})
 }
