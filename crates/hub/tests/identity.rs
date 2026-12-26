@@ -618,7 +618,9 @@ impl GrantCheck<'_> {
         )
         .await;
 
-        // What a designated admin issues ends with the designation.
+        // What a designated admin issues inherits the designation's expiry when it has
+        // one. The API cannot set one, so the fixture does. Losing the designation or
+        // the role does not revoke what was already issued.
         self.sql(
             "UPDATE aw.project_grants SET expires_at = clock_timestamp() + interval '1 hour'
              WHERE grant_id = $1::uuid",
@@ -696,6 +698,49 @@ impl GrantCheck<'_> {
             ],
         )
         .await;
+
+        // A live token of a disabled account writes no grants.
+        let owning = self
+            .bearer(owner, &owner.principal, "projects.manage")
+            .await;
+        let owner_token = owning["token"].as_str().unwrap();
+        for (person, token) in [(owner, owner_token), (steward, manager_token)] {
+            let issued = self
+                .granted(self.token(token, &grant_path, body.clone()))
+                .await;
+            let revoke = || {
+                self.token(
+                    token,
+                    &format!("{grant_path}/{issued}/revoke"),
+                    json!({ "expected_revision": "1", "reason": "access" }),
+                )
+            };
+            self.sql(
+                "UPDATE aw.human_users SET disabled_at = clock_timestamp() WHERE user_id =
+                    (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)",
+                &person.principal,
+            )
+            .await;
+            self.refuse(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credential",
+                vec![
+                    (
+                        "grant by a disabled account",
+                        self.token(token, &grant_path, body.clone()),
+                    ),
+                    ("revoke by a disabled account", revoke()),
+                ],
+            )
+            .await;
+            self.sql(
+                "UPDATE aw.human_users SET disabled_at = NULL WHERE user_id =
+                    (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)",
+                &person.principal,
+            )
+            .await;
+            self.revoked(revoke()).await;
+        }
 
         // Creating a project designates its creator. An owner needs no grant on it.
         let created = self.project(peer, "restricted").await;
