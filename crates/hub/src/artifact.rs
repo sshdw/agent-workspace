@@ -1,8 +1,8 @@
 //! Artifact version history, upload, publish, download, and tombstone routes.
 
 use aw_application::artifact::{
-    ArtifactStore, CreateFolder, CreateUpload, PublishUpload, ReadArtifact, StageBytes,
-    TombstoneVersion, UpdateFolder,
+    ArchiveFolder, ArtifactStore, CreateFolder, CreateUpload, PublishUpload, ReadArtifact,
+    StageBytes, TombstoneVersion, UpdateFolder,
 };
 use aw_application::task::TaskFailure;
 use axum::{
@@ -52,6 +52,10 @@ pub fn routes() -> Router<health::HubState> {
             patch(update_folder),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/folders/{folder_id}/archive",
+            post(archive_folder),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/artifacts",
             get(task::list_artifacts),
         )
@@ -97,6 +101,14 @@ struct FolderEditBody {
     /// Null moves the folder to the root; leaving the field out keeps its parent.
     #[serde(default, deserialize_with = "present_parent")]
     parent_folder_id: Option<Option<Uuid>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderArchiveBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    reason: String,
 }
 
 fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
@@ -198,6 +210,36 @@ async fn update_folder(
                 parent_folder_id: body
                     .parent_folder_id
                     .map(|parent| parent.map(|id| *id.as_bytes())),
+            })
+            .await,
+    )
+}
+
+async fn archive_folder(
+    State(state): State<health::HubState>,
+    Path((workspace_id, folder_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: FolderArchiveBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .archive_folder(ArchiveFolder {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                folder_id: *folder_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
             })
             .await,
     )
