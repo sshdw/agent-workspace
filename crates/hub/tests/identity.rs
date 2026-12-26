@@ -3323,6 +3323,365 @@ async fn identity_auth_acl_and_revocation() {
     )
     .await;
 
+    // Messages have no write route yet, so the rows are inserted directly.
+    let messages_url = format!("/v1/workspaces/{workspace_a}/messages");
+    let message = |ordinal: u128| Uuid::from_u128(0x5000 + ordinal);
+    // The member stayed in `current`, left `left` and joined `late` after its send.
+    let current = Uuid::from_u128(0x6001);
+    let left = Uuid::from_u128(0x6002);
+    let late = Uuid::from_u128(0x6003);
+    for (group, joined) in [(current, true), (left, false), (late, true)] {
+        sqlx::query(
+            "INSERT INTO aw.workspace_groups (workspace_id,group_id,name)
+             VALUES ($1::uuid,$2,$2::text)",
+        )
+        .bind(workspace_a.as_str())
+        .bind(group)
+        .execute(&admin)
+        .await
+        .unwrap();
+        if joined {
+            sqlx::query(
+                "INSERT INTO aw.workspace_group_members (workspace_id,group_id,principal_id,added_at)
+                 VALUES ($1::uuid,$2,$3::uuid,now())",
+            )
+            .bind(workspace_a.as_str())
+            .bind(group)
+            .bind(member)
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+    }
+    // (ordinal, author, project, task, parent, addressed). The second of
+    // creation is the ordinal, except that 2 ties with 1.
+    type Row<'a> = (
+        u128,
+        &'a str,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<u128>,
+        bool,
+    );
+    let owner = owner_principal.as_str();
+    let rows: [Row<'_>; 18] = [
+        (1, owner, None, None, None, false),
+        (2, owner, Some(open_project), None, None, false),
+        (3, owner, Some(closed_project), None, None, false),
+        (4, owner, Some(open_project), Some(open_task), None, false),
+        (5, owner, Some(open_project), Some(scoped_task), None, false),
+        (6, owner, None, None, None, false),
+        (7, owner, None, None, None, false),
+        (8, owner, None, None, None, false),
+        (9, owner, None, None, Some(7), false),
+        (10, owner, None, None, Some(1), false),
+        (11, owner, None, None, None, false),
+        (12, owner, None, None, None, true),
+        (13, owner, None, None, None, true),
+        (14, owner, None, None, None, true),
+        (15, owner, None, None, None, true),
+        (16, owner, None, None, None, true),
+        (17, member, None, None, None, true),
+        (18, member, None, None, None, true),
+    ];
+    for (ordinal, author, project, task, parent, addressed) in rows {
+        let second = if ordinal == 2 { 1 } else { ordinal };
+        sqlx::query(
+            "INSERT INTO aw.messages (workspace_id,message_id,project_id,task_id,author_principal_id,
+                                      parent_message_id,audience,kind,body,created_at,redacted_at)
+             VALUES ($1::uuid,$2,$3,$4,$5::uuid,$6,$7,'text','hello',
+                     $8::timestamptz, CASE WHEN $9 THEN now() END)",
+        )
+        .bind(workspace_a.as_str())
+        .bind(message(ordinal))
+        .bind(project)
+        .bind(task)
+        .bind(author)
+        .bind(parent.map(message))
+        .bind(if addressed { "addressed" } else { "scope" })
+        .bind(format!("2026-01-01T00:00:{second:02}Z"))
+        .bind(ordinal == 11)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    for (ordinal, recipient) in [(12, owner), (13, owner), (13, member), (17, owner)] {
+        sqlx::query(
+            "INSERT INTO aw.message_recipients (workspace_id,message_id,recipient_principal_id)
+             VALUES ($1::uuid,$2,$3::uuid)",
+        )
+        .bind(workspace_a.as_str())
+        .bind(message(ordinal))
+        .bind(recipient)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    for (ordinal, group, snapshot) in [
+        (14, current, member),
+        (15, left, member),
+        (16, late, owner),
+        (18, left, owner),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.message_recipient_groups (workspace_id,message_id,group_id)
+             VALUES ($1::uuid,$2,$3)",
+        )
+        .bind(workspace_a.as_str())
+        .bind(message(ordinal))
+        .bind(group)
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO aw.message_group_recipient_snapshots
+                 (workspace_id,message_id,group_id,recipient_principal_id)
+             VALUES ($1::uuid,$2,$3,$4::uuid)",
+        )
+        .bind(workspace_a.as_str())
+        .bind(message(ordinal))
+        .bind(group)
+        .bind(snapshot)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    for (ordinal, table, kind, target) in [
+        (6, "message_links", "task", open_task),
+        (6, "message_mentions", "project", open_project),
+        (7, "message_links", "task", scoped_task),
+        (8, "message_mentions", "artifact", unsupported_target),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO aw.{table} (workspace_id,message_id,target_type,target_id)
+             VALUES ($1::uuid,$2,$3,$4)"
+        )))
+        .bind(workspace_a.as_str())
+        .bind(message(ordinal))
+        .bind(kind)
+        .bind(target)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    let message_ids = |page: &Value| -> Vec<u128> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                Uuid::parse_str(item["message_id"].as_str().unwrap())
+                    .unwrap()
+                    .as_u128()
+                    - 0x5000
+            })
+            .collect()
+    };
+    let history = |suffix: String, session: &str| {
+        let request = hub
+            .get(&format!("{messages_url}{suffix}"))
+            .header("Cookie", session);
+        async move { request.send().await.unwrap() }
+    };
+    let single = |ordinal: u128| format!("/{}", message(ordinal));
+    let visible = [18, 17, 14, 13, 10, 6, 4, 1, 2];
+    let all = json_ok(history(String::new(), &member_cookie).await, StatusCode::OK).await;
+    assert_eq!(message_ids(&all), visible);
+    assert_eq!(all["next_cursor"], Value::Null);
+    for ordinal in 1..=19 {
+        let response = history(single(ordinal), &member_cookie).await;
+        if visible.contains(&ordinal) {
+            let item = json_ok(response, StatusCode::OK).await;
+            let listed = visible.iter().position(|id| *id == ordinal).unwrap();
+            assert_eq!(item, all["items"][listed]);
+        } else {
+            // 19 is unknown; hidden messages answer the same way.
+            json_error(response, StatusCode::NOT_FOUND, "not_found").await;
+        }
+    }
+    let author = json!({"principal_id":owner_principal,"kind":"human"});
+    assert_eq!(
+        json_ok(history(single(6), &member_cookie).await, StatusCode::OK).await,
+        json!({"message_id":message(6),"scope":{"kind":"workspace"},"kind":"text","body":"hello",
+            "created_at":"2026-01-01T00:00:06.000000Z","author":author,
+            "mentions":[{"kind":"project","id":open_project}],
+            "related":[{"kind":"task","id":open_task}]})
+    );
+    assert_eq!(all["items"][4]["reply_to_id"], json!(message(1)));
+    assert_eq!(
+        all["items"][6]["scope"],
+        json!({"kind":"task","project_id":open_project,"task_id":open_task})
+    );
+    // A recipient sees only their own route to the message; the author sees all.
+    assert_eq!(
+        all["items"][3]["scope"],
+        json!({"kind":"direct","recipient_ids":[member]})
+    );
+    assert_eq!(
+        all["items"][2]["scope"],
+        json!({"kind":"direct","group_ids":[current]})
+    );
+    assert_eq!(
+        all["items"][0]["scope"],
+        json!({"kind":"direct","group_ids":[left]})
+    );
+    let as_author = json_ok(history(single(13), &cookie).await, StatusCode::OK).await;
+    let mut both = [owner, member];
+    both.sort_unstable();
+    assert_eq!(as_author["scope"]["recipient_ids"], json!(both));
+    // Hidden rows are filtered before the limit, in both directions.
+    for (sort, expected) in [
+        ("default", visible.to_vec()),
+        ("oldest", vec![1, 2, 4, 6, 10, 13, 14, 17, 18]),
+    ] {
+        let mut walked = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let page = json_ok(
+                history(format!("?limit=1&sort={sort}{cursor}"), &member_cookie).await,
+                StatusCode::OK,
+            )
+            .await;
+            walked.extend(message_ids(&page));
+            let Some(next) = page["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = format!("&page_cursor={next}");
+        }
+        assert_eq!(walked, expected);
+    }
+    for (query, expected) in [
+        (format!("?project_id={open_project}"), vec![4, 2]),
+        (format!("?task_id={open_task}"), vec![4]),
+        (
+            "?after=2026-01-01T00:00:06Z&before=2026-01-01T00%3A00%3A13Z".to_owned(),
+            vec![10, 6],
+        ),
+    ] {
+        let page = json_ok(history(query, &member_cookie).await, StatusCode::OK).await;
+        assert_eq!(message_ids(&page), expected);
+    }
+    for query in [
+        format!("?project_id={closed_project}"),
+        format!("?task_id={scoped_task}"),
+        format!("?project_id={closed_project}&task_id={open_task}"),
+    ] {
+        json_error(
+            history(query, &member_cookie).await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    for query in [
+        "?limit=0",
+        "?limit=201",
+        "?limit=1&limit=1",
+        "?sort=newest",
+        "?project_id=nope",
+        "?before=2026-01-01",
+        "?after=2026-01-01T00:00:00%2B00:00",
+        "?status=done",
+        "/not-an-id",
+    ] {
+        json_error(
+            history(query.to_owned(), &member_cookie).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    json_error(
+        history(format!("{}?limit=1", single(1)), &member_cookie).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    json_error(
+        history("?page_cursor=not-a-real-cursor".to_owned(), &member_cookie).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    // Leaving a group hides its messages and retires the earlier cursor.
+    let first = json_ok(
+        history("?limit=1".to_owned(), &member_cookie).await,
+        StatusCode::OK,
+    )
+    .await;
+    let first = first["next_cursor"].as_str().unwrap();
+    sqlx::query(
+        "DELETE FROM aw.workspace_group_members
+         WHERE workspace_id=$1::uuid AND group_id=$2 AND principal_id=$3::uuid",
+    )
+    .bind(workspace_a.as_str())
+    .bind(current)
+    .bind(member)
+    .execute(&admin)
+    .await
+    .unwrap();
+    json_error(
+        history(format!("?limit=1&page_cursor={first}"), &member_cookie).await,
+        StatusCode::CONFLICT,
+        "scope_changed",
+    )
+    .await;
+    json_error(
+        history(single(14), &member_cookie).await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
+    // A workspace message also needs workspace.read; without messages.read there
+    // is no history at all.
+    let reader = json_ok(
+        hub.post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({"principal_id":owner_principal,
+                "authority":{"scopes":["messages.read"]},"expires_at":expires}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let reader = reader["token"].as_str().unwrap();
+    let bearer = |url: String, token: &str| {
+        let request = hub.get(&url).bearer_auth(token);
+        async move { request.send().await.unwrap() }
+    };
+    let narrowed = json_ok(bearer(messages_url.clone(), reader).await, StatusCode::OK).await;
+    assert!(message_ids(&narrowed).contains(&12));
+    assert!(!message_ids(&narrowed).contains(&1));
+    json_error(
+        bearer(format!("{messages_url}{}", single(1)), reader).await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
+    for url in [messages_url.clone(), format!("{messages_url}{}", single(1))] {
+        json_error(
+            bearer(url, narrow).await,
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+    }
+    for suffix in [String::new(), single(1)] {
+        json_error(
+            bearer(
+                format!("/v1/workspaces/{workspace_b}/messages{suffix}"),
+                reader,
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+
     // Credential metadata: the caller's own and directly owned agents' only.
     let credentials_url = format!("/v1/workspaces/{workspace_a}/credentials");
     let member_agent = hub
