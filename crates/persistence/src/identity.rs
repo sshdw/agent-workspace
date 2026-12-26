@@ -89,6 +89,21 @@ fn may_issue_for(actor: Uuid, principal_id: Uuid, kind: &str, owner: Option<Uuid
     principal_id == actor || (kind == "agent" && owner == Some(actor))
 }
 
+/// Cut a credential to the lifetime of the agent it is for. An agent that may no
+/// longer act reads as unknown, like a disabled principal.
+async fn within_lifetime(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: [u8; 16],
+    agent_id: [u8; 16],
+    expires: OffsetDateTime,
+) -> Result<OffsetDateTime, IdentityError> {
+    let agent = task::live_agent(tx, uuid_of(workspace_id), uuid_of(agent_id))
+        .await
+        .map_err(err_sql)?
+        .ok_or(IdentityError::NotFound)?;
+    Ok(agent.until.map_or(expires, |until| until.min(expires)))
+}
+
 fn read_scopes(value: Value) -> Vec<String> {
     value
         .get("scopes")
@@ -1232,7 +1247,7 @@ impl WorkspaceStore for IdentityAdapter {
         expires_at: String,
         previous_token: Option<[u8; 16]>,
     ) -> Result<IssuedCredential, IdentityError> {
-        let expires = parse_time(&expires_at)?;
+        let mut expires = parse_time(&expires_at)?;
         let secret = proof(CredentialKind::Bearer)?;
         let mut tx = self.pool.begin().await.map_err(err_sql)?;
         lock_clock(&mut tx, uuid_of(workspace_id)).await?;
@@ -1255,6 +1270,9 @@ impl WorkspaceStore for IdentityAdapter {
         };
         if !may_issue_for(uuid_of(issued_by), uuid_of(principal_id), &kind, owner) {
             return Err(IdentityError::PermissionDenied);
+        }
+        if kind == "agent" {
+            expires = within_lifetime(&mut tx, workspace_id, principal_id, expires).await?;
         }
         if let Some(previous) = previous_token {
             let revoked_rows = sqlx::query(
@@ -1423,6 +1441,11 @@ impl WorkspaceStore for IdentityAdapter {
         if expires > at + TOKEN_MAX {
             return Err(IdentityError::InvalidRequest);
         }
+        let expires = if kind == "agent" {
+            within_lifetime(&mut tx, workspace_id, bytes(principal_id), expires).await?
+        } else {
+            expires
+        };
         let revoked_rows = sqlx::query(
             "UPDATE aw.api_tokens SET revoked_at = $3
              WHERE workspace_id = $1 AND api_token_id = $2 AND revoked_at IS NULL",
@@ -1671,28 +1694,24 @@ impl RegistryStore for IdentityAdapter {
             .to_owned();
         let mut tx = self.pool.begin().await.map_err(err_sql)?;
         lock_clock(&mut tx, uuid_of(workspace_id)).await?;
-        if let Some(parent) = parent_agent_id {
-            let depth: i64 = sqlx::query_scalar(
-                "WITH RECURSIVE lineage AS (
-                    SELECT agent_id, parent_agent_id, 1::bigint AS depth
-                    FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2
-                    UNION ALL
-                    SELECT a.agent_id, a.parent_agent_id, l.depth + 1::bigint
-                    FROM aw.agents a JOIN lineage l ON a.agent_id = l.parent_agent_id
-                    WHERE a.workspace_id = $1 AND l.depth < 8
-                 ) SELECT COALESCE(max(depth), 0::bigint) FROM lineage",
-            )
-            .bind(uuid_of(workspace_id))
-            .bind(uuid_of(parent))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(err_sql)?;
+        // A parent of another member, or one that may no longer act, reads as unknown.
+        let parent = match parent_agent_id {
+            Some(parent) => Some(
+                task::live_agent(&mut tx, uuid_of(workspace_id), uuid_of(parent))
+                    .await
+                    .map_err(err_sql)?
+                    .filter(|parent| parent.owner == uuid_of(owner_principal))
+                    .ok_or(IdentityError::NotFound)?,
+            ),
+            None => None,
+        };
+        if let (Some(id), Some(parent)) = (parent_agent_id, &parent) {
             let children: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM aw.agents WHERE workspace_id = $1 AND parent_agent_id = $2
                  AND lifecycle = 'active'",
             )
             .bind(uuid_of(workspace_id))
-            .bind(uuid_of(parent))
+            .bind(uuid_of(id))
             .fetch_one(&mut *tx)
             .await
             .map_err(err_sql)?;
@@ -1705,18 +1724,21 @@ impl RegistryStore for IdentityAdapter {
                  ) SELECT count(*) FILTER (WHERE lifecycle = 'active'), count(*) FROM tree WHERE agent_id <> $2",
             )
             .bind(uuid_of(workspace_id))
-            .bind(uuid_of(parent))
+            .bind(parent.root)
             .fetch_one(&mut *tx)
             .await
             .map_err(err_sql)?;
-            registry::check_child_slot(depth, children, descendants.0, descendants.1).map_err(
-                |error| match error {
+            registry::check_child_slot(parent.depth, children, descendants.0, descendants.1)
+                .map_err(|error| match error {
                     LineageError::Cycle => IdentityError::Conflict,
                     _ => IdentityError::InvalidRequest,
-                },
-            )?;
+                })?;
         }
         let at = now(&mut tx).await?;
+        let lifetime = parent.map(|parent| {
+            let day = at + Duration::hours(registry::CHILD_LIFETIME_HOURS);
+            parent.until.map_or(day, |until| until.min(day))
+        });
         let agent_id = new_id()?;
         sqlx::query(
             "INSERT INTO aw.principals (workspace_id, principal_id, kind, owner_principal_id, created_at)
@@ -1731,14 +1753,16 @@ impl RegistryStore for IdentityAdapter {
         .map_err(err_sql)?;
         sqlx::query(
             "INSERT INTO aw.agents (
-                workspace_id, agent_id, parent_agent_id, display_name, lifecycle, revision, created_at
-             ) VALUES ($1, $2, $3, $4, 'active', 1, $5)",
+                workspace_id, agent_id, parent_agent_id, display_name, lifecycle, revision, created_at,
+                lifetime_ends_at
+             ) VALUES ($1, $2, $3, $4, 'active', 1, $5, $6)",
         )
         .bind(uuid_of(workspace_id))
         .bind(agent_id)
         .bind(parent_agent_id.map(uuid_of))
         .bind(&display)
         .bind(at)
+        .bind(lifetime)
         .execute(&mut *tx)
         .await
         .map_err(err_sql)?;
@@ -1777,6 +1801,10 @@ impl RegistryStore for IdentityAdapter {
         if bound.is_none() {
             return Err(IdentityError::PermissionDenied);
         }
+        task::live_agent(&mut tx, uuid_of(workspace_id), uuid_of(agent_id))
+            .await
+            .map_err(err_sql)?
+            .ok_or(IdentityError::InvalidCredential)?;
         let at = now(&mut tx).await?;
         let session_id = new_id()?;
         let manifest: Value = serde_json::from_str(&capabilities).unwrap_or_else(|_| json!({}));

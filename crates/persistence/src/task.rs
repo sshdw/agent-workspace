@@ -18,6 +18,7 @@ use aw_application::{
 use aw_domain::{
     graph,
     identity::{Action, CredentialClass, PrincipalKind},
+    registry::CHILD_LIFETIME_HOURS,
     resource::OVERRIDE_SECONDS,
     task::{self, LEASE_SECONDS, RenewIdle},
     workspace::Role,
@@ -226,6 +227,69 @@ async fn membership_role(
     Ok(role.as_deref().and_then(Role::parse))
 }
 
+/// An agent whose own record and lineage currently carry authority.
+pub(crate) struct LiveAgent {
+    pub owner: Uuid,
+    pub root: Uuid,
+    /// Agents from this one up to the root, both included.
+    pub depth: i64,
+    /// Earliest lifetime end in the lineage.
+    pub until: Option<OffsetDateTime>,
+}
+
+/// Load an agent that may act now. Call it under the workspace clock lock.
+///
+/// The agent itself must be active. It and every ancestor must be enabled, unexpired
+/// and of one owner. A child lasts at most `CHILD_LIFETIME_HOURS`, also when its row
+/// stores no lifetime. The lifecycle of an ancestor does not cascade: the
+/// specification lets independent children continue after a parent fails.
+pub(crate) async fn live_agent(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+) -> Result<Option<LiveAgent>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, i64, Option<OffsetDateTime>)> = sqlx::query_as(
+        "WITH RECURSIVE lineage AS (
+            SELECT agent_id, parent_agent_id, lifecycle, lifetime_ends_at, created_at,
+                   1::bigint AS depth
+            FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2
+            UNION ALL
+            SELECT a.agent_id, a.parent_agent_id, a.lifecycle, a.lifetime_ends_at, a.created_at,
+                   l.depth + 1
+            FROM aw.agents a JOIN lineage l ON a.agent_id = l.parent_agent_id
+            WHERE a.workspace_id = $1 AND l.depth < 8
+         ), bounded AS (
+            SELECT l.agent_id, l.parent_agent_id, l.lifecycle, l.depth,
+                   p.owner_principal_id, p.disabled_at,
+                   CASE WHEN l.parent_agent_id IS NULL THEN l.lifetime_ends_at
+                        ELSE LEAST(l.lifetime_ends_at, l.created_at + $3 * interval '1 hour')
+                   END AS ends_at
+            FROM lineage l
+            JOIN aw.principals p ON p.workspace_id = $1 AND p.principal_id = l.agent_id
+         )
+         SELECT (array_agg(owner_principal_id ORDER BY depth))[1] AS owner,
+                (array_agg(agent_id ORDER BY depth DESC))[1] AS root,
+                max(depth) AS depth, min(ends_at) AS until
+         FROM bounded
+         HAVING bool_or(parent_agent_id IS NULL)
+            AND bool_and(depth > 1 OR lifecycle = 'active')
+            AND bool_and(disabled_at IS NULL AND owner_principal_id IS NOT NULL)
+            AND count(DISTINCT owner_principal_id) = 1
+            AND bool_and(ends_at IS NULL OR ends_at > clock_timestamp())",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .bind(CHILD_LIFETIME_HOURS)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|(owner, root, depth, until)| LiveAgent {
+        owner,
+        root,
+        depth,
+        until,
+    }))
+}
+
 fn proof_digest(proof: &Proof) -> Result<CredentialDigest, TaskFailure> {
     let kind = match proof.class {
         ProofClass::Bearer => CredentialKind::Bearer,
@@ -316,6 +380,10 @@ async fn load_bearer(
             if owner_role.is_none() {
                 return Err(TaskFailure::PermissionDenied);
             }
+            live_agent(tx, workspace_id, principal_id)
+                .await
+                .map_err(unavailable)?
+                .ok_or(TaskFailure::InvalidCredential)?;
             (None, owner_role)
         }
         PrincipalKind::Service => (None, None),
