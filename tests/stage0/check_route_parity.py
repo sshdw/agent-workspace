@@ -207,7 +207,6 @@ KNOWN_MISSING = {
     ("unsubscribe", "POST", "/v1/workspaces/{workspace_id}/subscriptions/{subscription_id}/revoke"): 'TASK-05-RELIABILITY',
     ("updateAgent", "PATCH", "/v1/workspaces/{workspace_id}/agents/{agent_id}"): 'TASK-02-IDENTITY',
     ("updateArtifact", "PATCH", "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
-    ("updateFolder", "PATCH", "/v1/workspaces/{workspace_id}/folders/{folder_id}"): 'TASK-06-KNOWLEDGE-ARTIFACTS',
     ("updateGroup", "PATCH", "/v1/workspaces/{workspace_id}/groups/{group_id}"): 'TASK-02-IDENTITY',
     ("updateIntegration", "PATCH", "/v1/workspaces/{workspace_id}/integrations/{integration_id}"): 'P3.1',
     ("updateMember", "PATCH", "/v1/workspaces/{workspace_id}/members/{membership_id}"): 'TASK-02-IDENTITY',

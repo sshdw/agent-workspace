@@ -2,7 +2,7 @@
 
 use aw_application::artifact::{
     ArtifactStore, CreateFolder, CreateUpload, PublishUpload, ReadArtifact, StageBytes,
-    TombstoneVersion,
+    TombstoneVersion, UpdateFolder,
 };
 use aw_application::task::TaskFailure;
 use axum::{
@@ -11,9 +11,9 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
 };
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -46,6 +46,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/folders",
             get(task::list_folders).post(create_folder),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/folders/{folder_id}",
+            patch(update_folder),
         )
         .route(
             "/v1/workspaces/{workspace_id}/artifacts",
@@ -83,17 +87,52 @@ struct FolderBody {
     parent_folder_id: Option<Uuid>,
 }
 
-/// An optional ID may be left out, but not sent as null or in another spelling.
-fn present_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    Uuid::parse_str(&text)
-        .ok()
-        .filter(|id| id.to_string() == text)
-        .map(Some)
-        .ok_or_else(|| serde::de::Error::custom("expected a canonical UUID"))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderEditBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    #[serde(default, deserialize_with = "present_name")]
+    name: Option<String>,
+    /// Null moves the folder to the root; leaving the field out keeps its parent.
+    #[serde(default, deserialize_with = "present_parent")]
+    parent_folder_id: Option<Option<Uuid>>,
 }
 
-fn folder_body(bytes: &[u8]) -> Result<FolderBody, TaskFailure> {
+fn canonical_id<E: serde::de::Error>(text: &str) -> Result<Uuid, E> {
+    Uuid::parse_str(text)
+        .ok()
+        .filter(|id| id.to_string() == text)
+        .ok_or_else(|| E::custom("expected a canonical UUID"))
+}
+
+/// An optional ID may be left out, but not sent as null or in another spelling.
+fn present_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
+    canonical_id(&String::deserialize(deserializer)?).map(Some)
+}
+
+fn present_parent<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Uuid>>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|text| canonical_id(&text))
+        .transpose()
+        .map(Some)
+}
+
+fn present_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_revision(&text)
+        .ok()
+        .filter(|value| value.to_string() == text)
+        .ok_or_else(|| serde::de::Error::custom("expected a canonical revision"))
+}
+
+fn object_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TaskFailure> {
     // Serde would also read the fields from a JSON array.
     if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err(TaskFailure::InvalidRequest);
@@ -111,7 +150,7 @@ async fn create_folder(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let body = match folder_body(&bytes) {
+    let body: FolderBody = match object_body(&bytes) {
         Ok(body) => body,
         Err(error) => return task::task_fail(&request_id, error),
     };
@@ -126,6 +165,39 @@ async fn create_folder(
                 name: body.name,
                 project_id: body.project_id.map(|id| *id.as_bytes()),
                 parent_folder_id: body.parent_folder_id.map(|id| *id.as_bytes()),
+            })
+            .await,
+    )
+}
+
+async fn update_folder(
+    State(state): State<health::HubState>,
+    Path((workspace_id, folder_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: FolderEditBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task::task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .artifacts
+            .update_folder(UpdateFolder {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                folder_id: *folder_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                name: body.name,
+                parent_folder_id: body
+                    .parent_folder_id
+                    .map(|parent| parent.map(|id| *id.as_bytes())),
             })
             .await,
     )

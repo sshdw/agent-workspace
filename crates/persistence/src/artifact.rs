@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use aw_application::{
     artifact::{
         ArtifactStore, CreateFolder, CreateUpload, Download, PublishUpload, ReadArtifact,
-        StageBytes, TombstoneVersion,
+        StageBytes, TombstoneVersion, UpdateFolder,
     },
     operation::OperationKind,
     task::{ProofClass, TaskConflict, TaskFailure, TaskOutcome},
@@ -76,43 +76,21 @@ impl ArtifactStore for ArtifactAdapter {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        // An unknown, archived or hidden reference is one and the same failure.
-        let invalid = TaskFailure::Unprocessable("invalid_reference");
-        // The parent shares the scope of its child, so the same gate covers both.
-        let actions: &[Action] = match parent_id {
-            Some(_) => &[Action::ArtifactsWrite, Action::ArtifactsRead],
-            None => &[Action::ArtifactsWrite],
-        };
-        for action in actions {
-            let gate = task::disclosure::gate_scope(
-                &mut tx,
-                &access,
-                workspace_id,
-                project_id,
-                *action,
-                at,
-            )
-            .await?;
-            if gate != Gate::Allowed {
-                return Err(invalid);
-            }
+        // The parent shares the scope of its child, so this gate covers both.
+        let gate = task::disclosure::gate_scope(
+            &mut tx,
+            &access,
+            workspace_id,
+            project_id,
+            Action::ArtifactsWrite,
+            at,
+        )
+        .await?;
+        if gate != Gate::Allowed {
+            return Err(TaskFailure::Unprocessable("invalid_reference"));
         }
         if let Some(parent_id) = parent_id {
-            let live: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT FROM aw.folders
-                    WHERE workspace_id = $1 AND folder_id = $2 AND archived_at IS NULL
-                      AND project_id IS NOT DISTINCT FROM $3)",
-            )
-            .bind(workspace_id)
-            .bind(parent_id)
-            .bind(project_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(task::unavailable)?;
-            if !live {
-                return Err(invalid);
-            }
+            require_parent(&mut tx, &access, workspace_id, project_id, parent_id, at).await?;
         }
         let folder_id = Uuid::new_v4();
         sqlx::query(
@@ -158,6 +136,171 @@ impl ArtifactStore for ArtifactAdapter {
                 reason: None,
                 event_type: Some("folder.changed"),
                 change: "created",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn update_folder(&self, command: UpdateFolder) -> Result<TaskOutcome, TaskFailure> {
+        let name = command
+            .name
+            .as_deref()
+            .map(checked_folder_name)
+            .transpose()?;
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = task::uuid_of(command.workspace_id);
+        let operation_id = task::uuid_of(command.operation_id);
+        let folder_id = task::uuid_of(command.folder_id);
+        let target = command
+            .parent_folder_id
+            .map(|parent| parent.map(task::uuid_of));
+        let mut wanted = json!({
+            "expected_revision": command.expected_revision,
+            "folder_id": folder_id.to_string(),
+            "name": name,
+        });
+        // Leaving the parent out and moving to the root are different requests.
+        if let Some(target) = target {
+            wanted["parent_folder_id"] = json!(target.map(|id| id.to_string()));
+        }
+        let digest = task::fingerprint(OperationKind::UpdateFolder.as_str(), &wanted)?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        // Depends on the caller alone, so it says nothing about the folder.
+        if !access.allows(Action::ArtifactsWrite) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(mut prior) = mutate::replay_authorized(
+            &mut tx,
+            &access,
+            workspace_id,
+            operation_id,
+            &digest,
+            at,
+            Action::ArtifactsWrite,
+        )
+        .await?
+        {
+            let mut body: Value =
+                serde_json::from_str(&prior.body_json).map_err(|_| TaskFailure::Unavailable)?;
+            let parent = body["parent_folder_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if let Some(parent) = parent
+                && !folder_readable(&mut tx, &access, workspace_id, parent, at).await?
+            {
+                body["parent_folder_id"] = Value::Null;
+                prior.body_json = body.to_string();
+            }
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let row = sqlx::query(
+            "SELECT f.project_id, f.name, f.revision, f.created_at, parent.folder_id AS parent_id
+             FROM aw.folders f
+             LEFT JOIN aw.folders parent
+               ON parent.workspace_id = f.workspace_id
+              AND parent.folder_id = f.parent_folder_id
+              AND parent.archived_at IS NULL
+             WHERE f.workspace_id = $1 AND f.folder_id = $2 AND f.archived_at IS NULL
+             FOR UPDATE OF f",
+        )
+        .bind(workspace_id)
+        .bind(folder_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?
+        .ok_or(TaskFailure::NotFound)?;
+        let project_id: Option<Uuid> = row.try_get("project_id").map_err(task::unavailable)?;
+        require_artifact(
+            &mut tx,
+            &access,
+            workspace_id,
+            project_id,
+            Action::ArtifactsWrite,
+            at,
+        )
+        .await?;
+        let revision: i64 = row.try_get("revision").map_err(task::unavailable)?;
+        if revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        if let Some(Some(parent_id)) = target {
+            require_parent(&mut tx, &access, workspace_id, project_id, parent_id, at).await?;
+            // UNION drops repeated rows, so the walk visits each folder at most once and
+            // ends even on damaged data. The workspace clock keeps the chain still.
+            let cycle: bool = sqlx::query_scalar(
+                "WITH RECURSIVE up (folder_id) AS (
+                    SELECT $2::uuid
+                    UNION
+                    SELECT f.parent_folder_id
+                    FROM up
+                    JOIN aw.folders f ON f.workspace_id = $1 AND f.folder_id = up.folder_id
+                    WHERE f.parent_folder_id IS NOT NULL AND up.folder_id <> $3
+                 )
+                 SELECT EXISTS (SELECT FROM up WHERE folder_id = $3)",
+            )
+            .bind(workspace_id)
+            .bind(parent_id)
+            .bind(folder_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+            if cycle {
+                return Err(TaskFailure::Conflict(TaskConflict::DependencyCycle));
+            }
+        }
+        let parent = match target {
+            Some(target) => target,
+            None => match row.try_get("parent_id").map_err(task::unavailable)? {
+                Some(id) if folder_readable(&mut tx, &access, workspace_id, id, at).await? => {
+                    Some(id)
+                }
+                _ => None,
+            },
+        };
+        let stored: String = row.try_get("name").map_err(task::unavailable)?;
+        let name = name.unwrap_or(&stored);
+        let created_at = row.try_get("created_at").map_err(task::unavailable)?;
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.folders
+             SET name = $4,
+                 parent_folder_id = CASE WHEN $5 THEN $6 ELSE parent_folder_id END,
+                 revision = revision + 1
+             WHERE workspace_id = $1 AND folder_id = $2 AND revision = $3
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(folder_id)
+        .bind(revision)
+        .bind(name)
+        .bind(target.is_some())
+        .bind(target.flatten())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::UpdateFolder,
+                fingerprint: &digest,
+                target_type: "folder",
+                target_id: folder_id,
+                project_id,
+                status: 200,
+                body: folder_body(folder_id, project_id, parent, name, revision, created_at),
+                succeeded: true,
+                action: "artifacts.write",
+                version: revision,
+                reason: None,
+                event_type: Some("folder.changed"),
+                change: "updated",
             },
             at,
         )
@@ -1045,6 +1188,75 @@ async fn bump_artifact(
     .fetch_one(&mut **tx)
     .await
     .map_err(task::unavailable)
+}
+
+/// A parent must be live, readable and in the scope of its child. An unknown,
+/// archived, hidden or cross-scope parent is one and the same failure.
+async fn require_parent(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    parent_id: Uuid,
+    at: time::OffsetDateTime,
+) -> Result<(), TaskFailure> {
+    let gate = task::disclosure::gate_scope(
+        tx,
+        access,
+        workspace_id,
+        project_id,
+        Action::ArtifactsRead,
+        at,
+    )
+    .await?;
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM aw.folders
+            WHERE workspace_id = $1 AND folder_id = $2 AND archived_at IS NULL
+              AND project_id IS NOT DISTINCT FROM $3)",
+    )
+    .bind(workspace_id)
+    .bind(parent_id)
+    .bind(project_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    if gate == Gate::Allowed && live {
+        Ok(())
+    } else {
+        Err(TaskFailure::Unprocessable("invalid_reference"))
+    }
+}
+
+/// Whether the caller may see this folder ID, by the scope the folder belongs to.
+async fn folder_readable(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &task::Access,
+    workspace_id: Uuid,
+    folder_id: Uuid,
+    at: time::OffsetDateTime,
+) -> Result<bool, TaskFailure> {
+    let scope: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT project_id FROM aw.folders WHERE workspace_id = $1 AND folder_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(folder_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some(project_id) = scope else {
+        return Ok(false);
+    };
+    let gate = task::disclosure::gate_scope(
+        tx,
+        access,
+        workspace_id,
+        project_id,
+        Action::ArtifactsRead,
+        at,
+    )
+    .await?;
+    Ok(gate == Gate::Allowed)
 }
 
 async fn require_artifact(
