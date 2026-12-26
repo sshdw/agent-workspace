@@ -172,7 +172,7 @@ pub(crate) async fn insert_lease_expiry(
     append_facts(
         tx,
         workspace_id,
-        project_id,
+        Some(project_id),
         None,
         correlation_id,
         at,
@@ -184,7 +184,7 @@ pub(crate) async fn insert_lease_expiry(
 async fn append_facts(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
     actor: Option<(Uuid, Option<Uuid>)>,
     correlation_id: Uuid,
     at: OffsetDateTime,
