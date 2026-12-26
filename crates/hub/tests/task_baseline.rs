@@ -417,8 +417,8 @@ async fn task_claim_fence_receipt_and_two_clients() {
         .json(&json!({
             "principal_id": agent_id,
             "authority": { "scopes": [
-                "workspace.read", "tasks.read", "tasks.update", "tasks.claim",
-                "tasks.result", "operations.read"
+                "workspace.read", "agents.session", "tasks.read", "tasks.update",
+                "tasks.claim", "tasks.result", "operations.read"
             ] },
             "expires_at": expires
         }))

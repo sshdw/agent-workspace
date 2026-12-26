@@ -1317,6 +1317,24 @@ pub(crate) async fn begin(
     Ok((tx, access, at, epoch))
 }
 
+/// Lock and check the browser session behind a command that belongs to no workspace.
+pub(crate) async fn begin_account(
+    pool: &PgPool,
+    proof: &Proof,
+) -> Result<(Transaction<'static, Postgres>, Uuid, OffsetDateTime), TaskFailure> {
+    if proof.class != ProofClass::WebSession {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    let digest = proof_digest(proof)?;
+    let mut tx = pool.begin().await.map_err(unavailable)?;
+    let (account, deadline) = lock_browser_authority(&mut tx, &digest, true).await?;
+    let at = decision_time(&mut tx).await?;
+    if deadline <= at {
+        return Err(TaskFailure::InvalidCredential);
+    }
+    Ok((tx, account, at))
+}
+
 impl TaskStore for TaskAdapter {
     type PageDisclosure = disclosure::Disclosure;
 

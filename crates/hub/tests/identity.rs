@@ -410,7 +410,29 @@ impl GrantCheck<'_> {
         request: reqwest::RequestBuilder,
         change: Option<(&'static str, &str)>,
     ) -> Response {
+        self.race_account(request, change, None).await
+    }
+
+    /// `race` that first locks the account of the principal `account`. A write holds
+    /// its browser session before it waits for the clock, so a change of the session
+    /// or the account can only come first by holding the account.
+    async fn race_account(
+        &self,
+        request: reqwest::RequestBuilder,
+        change: Option<(&'static str, &str)>,
+        account: Option<&str>,
+    ) -> Response {
         let mut managing = self.admin.begin().await.unwrap();
+        if let Some(principal) = account {
+            sqlx::query(
+                "SELECT 1 FROM aw.human_users WHERE user_id = (SELECT user_id
+                    FROM aw.principals WHERE principal_id = $1::uuid) FOR UPDATE",
+            )
+            .bind(principal)
+            .execute(&mut *managing)
+            .await
+            .unwrap();
+        }
         sqlx::query("SELECT 1 FROM aw.workspace_clocks WHERE workspace_id = $1::uuid FOR UPDATE")
             .bind(self.workspace)
             .execute(&mut *managing)
@@ -431,7 +453,7 @@ impl GrantCheck<'_> {
             }
         })
         .await
-        .expect("a grant write waits for the workspace clock");
+        .expect("the write waits for the held locks");
         if let Some((sql, id)) = change {
             let done = sqlx::query(sql)
                 .bind(id)
@@ -1217,6 +1239,278 @@ impl GrantCheck<'_> {
         assert!(within, "a child outlives its parent");
         assert!(bounded, "a child credential outlives the child");
         assert_eq!(late, unauthorized, "child stopped while its write waited");
+    }
+
+    /// Everything a refused identity write must leave alone.
+    async fn records(&self) -> String {
+        sqlx::query_scalar(
+            "SELECT concat_ws(' ',
+                (SELECT concat(count(*), '/', count(revoked_at)) FROM aw.api_tokens),
+                (SELECT concat(count(*), '/', count(revoked_at)) FROM aw.invitations),
+                (SELECT concat(count(*), '/', count(removed_at)) FROM aw.memberships),
+                (SELECT count(*) FROM aw.projects), (SELECT count(*) FROM aw.project_grants),
+                (SELECT count(*) FROM aw.agents), (SELECT count(*) FROM aw.agent_sessions),
+                (SELECT concat(count(*), '/', sum(revision)) FROM aw.workspaces),
+                (SELECT authz_epoch FROM aw.workspace_clocks WHERE workspace_id = $1::uuid))",
+        )
+        .bind(self.workspace)
+        .fetch_one(self.admin)
+        .await
+        .unwrap()
+    }
+
+    /// An identity write that waited for the workspace clock decides on the authority
+    /// its actor holds then. Mismatches are collected, so one run shows every open path.
+    async fn rechecks(&self) {
+        const ROLE_OWNER: &str =
+            "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
+        const VIEWER: &str =
+            "UPDATE aw.memberships SET role = 'viewer' WHERE principal_id = $1::uuid";
+        const REMOVE: &str = "UPDATE aw.memberships SET removed_at = clock_timestamp()
+            WHERE principal_id = $1::uuid";
+        const REJOIN: &str =
+            "UPDATE aw.memberships SET removed_at = NULL WHERE principal_id = $1::uuid";
+        const LOG_OUT: &str = "UPDATE aw.web_sessions SET revoked_at = clock_timestamp()
+            WHERE revoked_at IS NULL AND user_id =
+                (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const LOG_IN: &str = "UPDATE aw.web_sessions SET revoked_at = NULL WHERE user_id =
+                (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const DISABLE: &str = "UPDATE aw.human_users SET disabled_at = clock_timestamp()
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const ENABLE: &str = "UPDATE aw.human_users SET disabled_at = NULL
+            WHERE user_id = (SELECT user_id FROM aw.principals WHERE principal_id = $1::uuid)";
+        const REVOKE: &str = "UPDATE aw.api_tokens SET revoked_at = clock_timestamp()
+            WHERE api_token_id = $1::uuid";
+        const RESTORE: &str =
+            "UPDATE aw.api_tokens SET revoked_at = NULL WHERE api_token_id = $1::uuid";
+
+        let actor = &self.steward;
+        let who = actor.principal.as_str();
+        self.sql(ROLE_OWNER, who).await;
+        let field = |body: &Value, name: &str| body[name].as_str().unwrap().to_owned();
+        let credential = |body: &Value| field(&body["credential"], "credential_id");
+        let rotated = credential(&self.bearer(actor, who, "workspace.read").await);
+        let revoked = credential(&self.bearer(actor, who, "workspace.read").await);
+        let parent = self.agent(actor, None).await;
+        let invitation = json!({ "email": "raced@example.test", "role": "viewer" });
+        let pending = json_ok(
+            self.signed(actor, "/invitations", invitation.clone())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let pending = field(&pending["invitation"], "invitation_id");
+        let revision: String = sqlx::query_scalar(
+            "SELECT revision::text FROM aw.workspaces WHERE workspace_id = $1::uuid",
+        )
+        .bind(self.workspace)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        let reason = json!({ "expected_revision": "1", "reason": "raced" });
+        let agent = json!({ "display_name": "Raced", "authority": { "scopes": [] } });
+        // The web-session operations come first; a bearer may call the others.
+        let writes = [
+            (
+                "issue credential",
+                "/credentials".to_owned(),
+                json!({ "principal_id": who, "authority": { "scopes": ["workspace.read"] },
+                    "expires_at": self.expires }),
+            ),
+            ("create invitation", "/invitations".to_owned(), invitation),
+            (
+                "rotate credential",
+                format!("/credentials/{rotated}/rotate"),
+                reason.clone(),
+            ),
+            (
+                "revoke credential",
+                format!("/credentials/{revoked}/revoke"),
+                reason.clone(),
+            ),
+            (
+                "revoke invitation",
+                format!("/invitations/{pending}/revoke"),
+                reason.clone(),
+            ),
+            (
+                "create project",
+                "/projects".to_owned(),
+                json!({ "name": "Raced", "review_policy": {} }),
+            ),
+            (
+                "patch workspace",
+                String::new(),
+                json!({ "expected_revision": revision, "name": "Raced" }),
+            ),
+            ("register agent", "/agents".to_owned(), agent.clone()),
+            (
+                "register child",
+                format!("/agents/{parent}/children"),
+                agent,
+            ),
+            (
+                "revoke member",
+                format!("/members/{}/revoke", self.peer.principal),
+                reason,
+            ),
+        ];
+        let request = |path: &str, body: &Value| {
+            let url = format!("{}/v1/workspaces/{}{path}", self.hub.base, self.workspace);
+            let method = if path.is_empty() {
+                reqwest::Method::PATCH
+            } else {
+                reqwest::Method::POST
+            };
+            self.hub
+                .client
+                .request(method, url)
+                .header("X-AW-Version", "1.0")
+                .json(body)
+        };
+        let sign = |request: reqwest::RequestBuilder| {
+            request
+                .header("Origin", ORIGIN)
+                .header("Cookie", &actor.cookie)
+                .header("X-AW-CSRF", &actor.csrf)
+        };
+        let manager = json_ok(
+            self.signed(
+                actor,
+                "/credentials",
+                json!({ "principal_id": who, "expires_at": self.expires,
+                    "authority": { "scopes": ["workspace.manage", "members.manage",
+                        "projects.manage", "agents.register", "agents.spawn"] } }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let (manager_id, manager) = (credential(&manager), field(&manager, "token"));
+
+        let unauthorized = (StatusCode::UNAUTHORIZED, "invalid_credential");
+        let denied = (StatusCode::FORBIDDEN, "permission_denied");
+        let missing = (StatusCode::NOT_FOUND, "not_found");
+        let mut wrong = Vec::new();
+        let mut check = async |label: String, response: Response, before: String, expected| {
+            let status = response.status();
+            let body = response.json::<Value>().await.unwrap();
+            let code = body["error"]["code"].as_str().unwrap_or("").to_owned();
+            if (status, code.as_str()) != expected || self.records().await != before {
+                wrong.push(format!("{label}: {status} {code}"));
+            }
+        };
+        for (label, lose, restore, account, refused) in [
+            ("removed", REMOVE, REJOIN, None, missing),
+            ("demoted", VIEWER, ROLE_OWNER, None, denied),
+            ("logged out", LOG_OUT, LOG_IN, Some(who), unauthorized),
+            ("disabled", DISABLE, ENABLE, Some(who), unauthorized),
+        ] {
+            for (name, path, body) in &writes {
+                let before = self.records().await;
+                let raced = sign(request(path, body));
+                let response = self.race_account(raced, Some((lose, who)), account).await;
+                self.sql(restore, who).await;
+                check(format!("{name}, {label}"), response, before, refused).await;
+            }
+        }
+        for (label, lose, restore, id, account, refused) in [
+            (
+                "revoked",
+                REVOKE,
+                RESTORE,
+                manager_id.as_str(),
+                None,
+                unauthorized,
+            ),
+            ("removed", REMOVE, REJOIN, who, None, missing),
+            ("demoted", VIEWER, ROLE_OWNER, who, None, denied),
+            ("disabled", DISABLE, ENABLE, who, Some(who), unauthorized),
+        ] {
+            for (name, path, body) in &writes[4..] {
+                let before = self.records().await;
+                let raced = request(path, body).bearer_auth(&manager);
+                let response = self.race_account(raced, Some((lose, id)), account).await;
+                self.sql(restore, id).await;
+                check(format!("{name}, token, {label}"), response, before, refused).await;
+            }
+        }
+
+        // Creating a workspace has no clock to wait for, only the account.
+        let create = || sign(self.hub.post("/v1/workspaces")).json(&json!({ "name": "Raced" }));
+        for (label, lose, restore) in [
+            ("logged out", LOG_OUT, LOG_IN),
+            ("disabled", DISABLE, ENABLE),
+        ] {
+            let before = self.records().await;
+            let response = self
+                .race_account(create(), Some((lose, who)), Some(who))
+                .await;
+            self.sql(restore, who).await;
+            check(
+                format!("create workspace, {label}"),
+                response,
+                before,
+                unauthorized,
+            )
+            .await;
+        }
+
+        // An agent session needs the scope and the current membership of the owner.
+        let worker = self.bearer(actor, &parent, "agents.session").await;
+        let unscoped = self.bearer(actor, &parent, "workspace.read").await;
+        let open = |issued: &Value| {
+            self.token(
+                issued["token"].as_str().unwrap(),
+                &format!("/agents/{parent}/sessions"),
+                json!({ "negotiation": { "client_kind": "cli", "client_version": "raced",
+                    "versions": ["1.0"], "capabilities": [] } }),
+            )
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+        };
+        let before = self.records().await;
+        let response = open(&unscoped).send().await.unwrap();
+        check(
+            "open session without the scope".to_owned(),
+            response,
+            before,
+            denied,
+        )
+        .await;
+        let worker_id = credential(&worker);
+        for (label, lose, restore, id, refused) in [
+            (
+                "token revoked",
+                REVOKE,
+                RESTORE,
+                worker_id.as_str(),
+                unauthorized,
+            ),
+            ("owner removed", REMOVE, REJOIN, who, denied),
+            ("owner demoted", VIEWER, ROLE_OWNER, who, denied),
+        ] {
+            let before = self.records().await;
+            let response = self.race(open(&worker), Some((lose, id))).await;
+            self.sql(restore, id).await;
+            check(format!("open session, {label}"), response, before, refused).await;
+        }
+        assert!(wrong.is_empty(), "stale authority: {wrong:#?}");
+
+        // The same writes succeed after the wait when nothing changed.
+        json_ok(self.race(open(&worker), None).await, StatusCode::CREATED).await;
+        json_ok(create().send().await.unwrap(), StatusCode::CREATED).await;
+        for (name, path, body) in &writes {
+            let response = self.race(sign(request(path, body)), None).await;
+            assert!(
+                response.status().is_success(),
+                "{name}: {}",
+                response.status()
+            );
+        }
     }
 }
 
@@ -3197,6 +3491,7 @@ async fn identity_auth_acl_and_revocation() {
     };
     check.run().await;
     check.lineage().await;
+    check.rechecks().await;
 
     let _ = member_id;
     let _ = proof_from_cookie(&cookie);

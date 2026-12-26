@@ -12,7 +12,7 @@ use std::{
 };
 
 use aw_application::{
-    identity::IdentityStore,
+    identity::{IdentityStore, Login},
     operation::OperationKind,
     task::{
         ClaimTask, EventPoll, EventSnapshot, ListTaskPage, Proof, ProofClass, TaskCollection,
@@ -1327,7 +1327,9 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         .await;
     unavailable_db.close().await;
     rejected(pending).await;
-    fixture.abandoned_body(&db, credential_id).await;
+    fixture
+        .abandoned_body(&db, credential_id, owner_password)
+        .await;
     db.close().await;
 }
 
@@ -1389,7 +1391,15 @@ impl Transport<'_> {
         .expect("independent connection did not reach the expected lock")
     }
 
-    async fn abandoned_body(&self, db: &PgPool, credential_id: Uuid) {
+    async fn abandoned_body(&self, db: &PgPool, credential_id: Uuid, password: String) {
+        let identity = IdentityAdapter::new(db.clone());
+        let session = identity
+            .login(Login {
+                login_key: "owner@example.test".into(),
+                password,
+            })
+            .await
+            .unwrap();
         let mut body = self.json().await;
         let mut pause = self.admin.begin().await.unwrap();
         sqlx::query("LOCK TABLE aw.projects IN ACCESS EXCLUSIVE MODE")
@@ -1408,18 +1418,14 @@ impl Transport<'_> {
         // Drop only the caller's waiter. The body retains the pending check
         // and is not polled or dropped while the independent revoke waits.
         drop(demand);
-        let identity = IdentityAdapter::new(db.clone());
         let workspace = *self.workspace.as_bytes();
-        let owner: Uuid = sqlx::query_scalar(
-            "SELECT principal_id FROM aw.memberships WHERE workspace_id = $1 AND role = 'owner'",
-        )
-        .bind(self.workspace)
-        .fetch_one(self.admin)
-        .await
-        .unwrap();
         let revoke = tokio::spawn(async move {
             identity
-                .revoke_credential(workspace, *owner.as_bytes(), *credential_id.as_bytes())
+                .revoke_credential(
+                    browser(&session.proof_hex),
+                    workspace,
+                    *credential_id.as_bytes(),
+                )
                 .await
         });
         self.wait_for_reader(reader, "%workspace_clocks%FOR UPDATE%")

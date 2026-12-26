@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use crate::identity::IdentityError;
+use crate::{identity::IdentityError, task::Proof};
 
 #[derive(Clone, Debug)]
 pub struct AgentRow {
@@ -24,19 +24,22 @@ pub struct AgentSessionRow {
 }
 
 pub trait RegistryStore: Clone + Send + Sync + 'static {
+    /// The caller becomes the owner. Their proof is checked under the workspace clock.
     fn register_agent(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
-        owner_principal: [u8; 16],
         display_name: String,
         parent_agent_id: Option<[u8; 16]>,
     ) -> impl Future<Output = Result<AgentRow, IdentityError>> + Send;
 
+    /// Requires a live bearer of this agent with `agents.session`, and an owner whose
+    /// current role allows it. The session is bound to that bearer.
     fn open_session(
         &self,
+        proof: Proof,
         workspace_id: [u8; 16],
         agent_id: [u8; 16],
-        token_id: [u8; 16],
         capabilities: String,
     ) -> impl Future<Output = Result<AgentSessionRow, IdentityError>> + Send;
 }
