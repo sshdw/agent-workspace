@@ -5,13 +5,13 @@ mod lifecycle;
 use aw_application::{
     context::CheckContext,
     task::{
-        AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll, EventScope,
-        EventSnapshot, HoldTask, InboxMark, ListConflicts, ListReady, ListTaskPage, MarkInbox,
-        Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
-        ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease,
-        ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint,
-        StartTask, Subscribe, SubscriptionTarget, TaskCollection, TaskFailure, TaskOutcome,
-        TaskStore, Unsubscribe,
+        AcquireTaskLocks, AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask,
+        EventPoll, EventScope, EventSnapshot, HoldTask, InboxMark, ListConflicts, ListReady,
+        ListTaskLocks, ListTaskPage, MarkInbox, Negotiate, OverrideConflict, Proof, ProofClass,
+        PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease,
+        ReleaseLock, RenewLease, ReplaceDependencies, ResourceDeclaration, ResumeTask,
+        ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, SubscriptionTarget, TaskCollection,
+        TaskFailure, TaskOutcome, TaskStore, Unsubscribe,
     },
 };
 use aw_domain::ownership::Ownership;
@@ -183,6 +183,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/conflicts",
             get(list_conflicts),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks",
+            get(list_task_locks).post(acquire_task_locks),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks/{resource_lock_id}/release",
@@ -2316,6 +2320,90 @@ struct ReleaseBody {
     reason: String,
     #[serde(default)]
     ownership: Option<OwnershipBody>,
+}
+
+async fn list_task_locks(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let (request_id, proof) = match authorized_read(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let limit = match query_param(&uri, "limit")
+        .map(|value| value.parse())
+        .transpose()
+    {
+        Ok(value) => match page_limit(value) {
+            Ok(value) => value,
+            Err(error) => return task_fail(&request_id, error),
+        },
+        Err(_) => return task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .list_task_locks(ListTaskLocks {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                task_id: *task_id.as_bytes(),
+                limit,
+                cursor: query_param(&uri, "page_cursor"),
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcquireBody {
+    ownership: OwnershipBody,
+    expected_revision: String,
+    resources: Vec<ResourceBody>,
+    #[serde(default)]
+    override_id: Option<Uuid>,
+}
+
+async fn acquire_task_locks(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<AcquireBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let ownership = match ownership_of(&body.ownership) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    if body.resources.is_empty() || body.resources.len() > 100 {
+        return task_fail(&request_id, TaskFailure::InvalidRequest);
+    }
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .acquire_task_locks(AcquireTaskLocks {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                ownership,
+                resources: declarations(body.resources),
+                override_id: body.override_id.map(|id| *id.as_bytes()),
+            })
+            .await,
+    )
 }
 
 async fn release_lock(

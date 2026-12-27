@@ -967,6 +967,392 @@ async fn coordination_graph_readiness_and_advisory_locks() {
     .unwrap();
     assert_eq!(still, 0);
 
+    let acquire_owner = task(
+        &hub,
+        &cookie,
+        &csrf,
+        &workspace,
+        &project_id,
+        "Acquire owner",
+        0,
+    )
+    .await;
+    let acquire_rival = task(
+        &hub,
+        &cookie,
+        &csrf,
+        &workspace,
+        &project_id,
+        "Acquire rival",
+        0,
+    )
+    .await;
+    let claimed_owner = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/claim",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": "1",
+            "session_id": session_a
+        }))
+        .send()
+        .await
+        .unwrap();
+    let claimed_owner = json_at(claimed_owner, StatusCode::OK).await;
+    let owner_revision = claimed_owner["task"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner_attempt = claimed_owner["lease"]["attempt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner_lease = claimed_owner["lease"]["lease_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner_generation = claimed_owner["lease"]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let listed_empty = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .unwrap();
+    let listed_empty = json_at(listed_empty, StatusCode::OK).await;
+    assert_eq!(listed_empty["items"].as_array().unwrap().len(), 0);
+    let acquire_resource = json!({
+        "repository_id": repository_id.to_string(),
+        "kind": "file",
+        "path": "src/acquire.rs",
+        "access": "exclusive"
+    });
+    let acquire_key = Uuid::new_v4().to_string();
+    let acquire_body = json!({
+        "expected_revision": owner_revision,
+        "ownership": {
+            "attempt_id": owner_attempt,
+            "lease_id": owner_lease,
+            "generation": owner_generation
+        },
+        "resources": [acquire_resource]
+    });
+    let acquired = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", &acquire_key)
+        .json(&acquire_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acquired.status(), StatusCode::CREATED);
+    let acquired = acquired.json::<Value>().await.unwrap();
+    assert_eq!(acquired["locks"].as_array().unwrap().len(), 1);
+    assert_eq!(acquired["locks"][0]["protection"], "advisory");
+    assert_eq!(acquired["locks"][0]["status"], "active");
+    assert_eq!(acquired["warnings"].as_array().unwrap().len(), 0);
+    let acquired_lock = acquired["locks"][0]["resource_lock_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replayed = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", &acquire_key)
+        .json(&acquire_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed.headers()["idempotent-replay"].to_str().unwrap(),
+        "true"
+    );
+    let replayed = json_at(replayed, StatusCode::CREATED).await;
+    assert_eq!(replayed["locks"][0]["resource_lock_id"], acquired_lock);
+    let conflicted_key = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", &acquire_key)
+        .json(&json!({
+            "expected_revision": owner_revision,
+            "ownership": {
+                "attempt_id": owner_attempt,
+                "lease_id": owner_lease,
+                "generation": owner_generation
+            },
+            "resources": [{
+                "repository_id": repository_id.to_string(),
+                "kind": "file",
+                "path": "src/other.rs",
+                "access": "exclusive"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(conflicted_key, StatusCode::CONFLICT).await["error"]["code"],
+        "idempotency_conflict"
+    );
+    let listed = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let listed = json_at(listed, StatusCode::OK).await;
+    assert_eq!(listed["items"][0]["resource_lock_id"], acquired_lock);
+    assert_eq!(listed["items"][0]["status"], "active");
+    let stale = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": owner_revision,
+            "ownership": {
+                "attempt_id": owner_attempt,
+                "lease_id": owner_lease,
+                "generation": owner_generation
+            },
+            "resources": [{
+                "repository_id": repository_id.to_string(),
+                "kind": "file",
+                "path": "src/stale.rs",
+                "access": "exclusive"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(stale, StatusCode::CONFLICT).await["error"]["code"],
+        "revision_conflict"
+    );
+    let claimed_rival = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_rival}/claim",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": "1",
+            "session_id": session_b
+        }))
+        .send()
+        .await
+        .unwrap();
+    let claimed_rival = json_at(claimed_rival, StatusCode::OK).await;
+    let stolen = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": claimed_owner["task"]["revision"],
+            "ownership": {
+                "attempt_id": owner_attempt,
+                "lease_id": owner_lease,
+                "generation": owner_generation
+            },
+            "resources": [{
+                "repository_id": repository_id.to_string(),
+                "kind": "file",
+                "path": "src/stolen.rs",
+                "access": "exclusive"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(stolen, StatusCode::CONFLICT).await["error"]["code"],
+        "stale_fence"
+    );
+    let overlapped = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_rival}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": claimed_rival["task"]["revision"],
+            "ownership": {
+                "attempt_id": claimed_rival["lease"]["attempt_id"],
+                "lease_id": claimed_rival["lease"]["lease_id"],
+                "generation": claimed_rival["lease"]["generation"]
+            },
+            "resources": [acquire_resource]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(overlapped, StatusCode::CONFLICT).await["error"]["code"],
+        "resource_conflict"
+    );
+    let anonymous = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(anonymous, StatusCode::UNAUTHORIZED).await["error"]["code"],
+        "authentication_required"
+    );
+    let missing_key = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .json(&acquire_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(missing_key, StatusCode::PRECONDITION_FAILED).await["error"]["code"],
+        "precondition_required"
+    );
+    let current = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .unwrap();
+    let current = json_at(current, StatusCode::OK).await;
+    let held_acquire = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/hold",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": current["revision"],
+            "reason": "hold before another lock set",
+            "lease_disposition": "retain"
+        }))
+        .send()
+        .await
+        .unwrap();
+    json_at(held_acquire, StatusCode::OK).await;
+    let after_hold = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .unwrap();
+    let after_hold = json_at(after_hold, StatusCode::OK).await;
+    let blocked_hold = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": after_hold["revision"],
+            "ownership": {
+                "attempt_id": owner_attempt,
+                "lease_id": owner_lease,
+                "generation": owner_generation
+            },
+            "resources": [{
+                "repository_id": repository_id.to_string(),
+                "kind": "file",
+                "path": "src/held.rs",
+                "access": "exclusive"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(blocked_hold, StatusCode::CONFLICT).await["error"]["code"],
+        "scheduling_held"
+    );
+
     let fenced_left = task(
         &hub,
         &cookie,
