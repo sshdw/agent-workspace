@@ -1,6 +1,7 @@
 //! PostgreSQL identity, ACL and registry adapters.
 
 use aw_application::{
+    access,
     identity::{
         AcceptInvite, BearerPrincipal, Bootstrap, BootstrapOutcome, IdentityError, IdentityStore,
         Login, MembershipRow, SessionOutcome, SessionRow, WorkspaceRow,
@@ -9,12 +10,15 @@ use aw_application::{
     registry::{AgentRow, AgentSessionRow, RegistryStore},
     task::{Proof, ProofClass, TaskConflict, TaskFailure, TaskOutcome},
     workspace::{
-        ArchiveGroup, CreateGroup, CreateWorkspace, CredentialRow, GrantRow, InvitationIssued,
-        InvitationRow, IssuedCredential, MemberRow, ProjectRow, UpdateGroup, WorkspaceStore,
+        ArchiveGroup, CreateGroup, CreateServicePrincipal, CreateWorkspace, CredentialRow,
+        GrantRow, InvitationIssued, InvitationRow, IssuedCredential, MemberRow, ProjectRow,
+        RevokeServicePrincipal, UpdateGroup, WorkspaceStore,
     },
 };
 use aw_domain::{
-    identity::{Action, PrincipalKind, display_name, group_name, login_key, workspace_name},
+    identity::{
+        Action, PrincipalKind, display_name, group_name, login_key, service_name, workspace_name,
+    },
     registry::{self, LineageError},
     workspace::{self, Role},
 };
@@ -86,6 +90,26 @@ fn parse_time(value: &str) -> Result<OffsetDateTime, IdentityError> {
 
 fn scopes_json(scopes: &[String]) -> Value {
     json!({ "scopes": scopes })
+}
+
+fn validate_scopes(scopes: &[String]) -> Result<(), TaskFailure> {
+    let well_formed = |scope: &String| {
+        scope.len() <= 100
+            && scope.starts_with(|c: char| c.is_ascii_lowercase())
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+    };
+    let mut seen = std::collections::HashSet::with_capacity(scopes.len());
+    if scopes.len() <= 100
+        && scopes
+            .iter()
+            .all(|scope| well_formed(scope) && seen.insert(scope.as_str()))
+    {
+        Ok(())
+    } else {
+        Err(TaskFailure::InvalidRequest)
+    }
 }
 
 /// A human may mint a credential only for their own principal or an agent they own.
@@ -1806,6 +1830,243 @@ impl WorkspaceStore for IdentityAdapter {
                 reason: Some(command.reason.as_str()),
                 event_type: Some("group.changed"),
                 change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn create_service_principal(
+        &self,
+        command: CreateServicePrincipal,
+    ) -> Result<TaskOutcome, TaskFailure> {
+        let name = service_name(&command.name).map_err(|_| TaskFailure::InvalidRequest)?;
+        validate_scopes(&command.scopes)?;
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let digest = task::fingerprint(
+            OperationKind::CreateServicePrincipal.as_str(),
+            &json!({
+                "name": name,
+                "scopes": command.scopes,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if access.kind != PrincipalKind::Human
+            || !access.allows(Action::CredentialsManage)
+            || access.role != Some(Role::Owner)
+        {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        let role = access.role.ok_or(TaskFailure::PermissionDenied)?;
+        if !access::may_grant_service_scopes(role, &command.scopes) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let principal_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.principals (workspace_id, principal_id, kind, created_at)
+             VALUES ($1, $2, 'service', $3)",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.service_principals (
+                workspace_id, principal_id, name, permission_ceiling, revision, created_at
+             ) VALUES ($1, $2, $3, $4, 1, $5)",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(name)
+        .bind(sqlx::types::Json(scopes_json(&command.scopes)))
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::CreateServicePrincipal,
+                fingerprint: &digest,
+                target_type: "credential",
+                target_id: principal_id,
+                project_id: None,
+                status: 201,
+                body: json!({
+                    "principal_id": principal_id,
+                    "name": name,
+                    "revision": "1",
+                    "status": "active",
+                    "authority": { "scopes": command.scopes },
+                }),
+                succeeded: true,
+                action: Action::CredentialsManage.scope(),
+                version: 1,
+                reason: None,
+                event_type: Some("credential.changed"),
+                change: "created",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn revoke_service_principal(
+        &self,
+        command: RevokeServicePrincipal,
+    ) -> Result<TaskOutcome, TaskFailure> {
+        checked_reason(&command.reason)?;
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let principal_id = uuid_of(command.principal_id);
+        let digest = task::fingerprint(
+            OperationKind::RevokeServicePrincipal.as_str(),
+            &json!({
+                "expected_revision": command.expected_revision,
+                "principal_id": principal_id,
+                "reason": command.reason,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        if access.kind != PrincipalKind::Human
+            || !access.allows(Action::CredentialsManage)
+            || access.role != Some(Role::Owner)
+        {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let row: Option<(
+            String,
+            sqlx::types::Json<Value>,
+            i64,
+            Option<OffsetDateTime>,
+        )> = sqlx::query_as(
+            "SELECT sp.name, sp.permission_ceiling, sp.revision, p.disabled_at
+                 FROM aw.service_principals sp
+                 JOIN aw.principals p
+                   ON p.workspace_id = sp.workspace_id AND p.principal_id = sp.principal_id
+                 WHERE sp.workspace_id = $1 AND sp.principal_id = $2 AND p.kind = 'service'
+                 FOR UPDATE OF sp, p",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let Some((name, ceiling, revision, disabled_at)) = row else {
+            return Err(TaskFailure::NotFound);
+        };
+        if !action_list_only(&ceiling.0) {
+            return Err(TaskFailure::Unavailable);
+        }
+        if revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        if disabled_at.is_some() {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        sqlx::query(
+            "UPDATE aw.principals SET disabled_at = $3
+             WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let next_revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.service_principals SET revision = revision + 1
+             WHERE workspace_id = $1 AND principal_id = $2 RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "UPDATE aw.api_tokens SET revoked_at = GREATEST(created_at, $3)
+             WHERE workspace_id = $1 AND principal_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "UPDATE aw.project_grants
+             SET revoked_at = GREATEST(created_at, $3), revision = revision + 1
+             WHERE workspace_id = $1 AND principal_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "UPDATE aw.subscriptions
+             SET ended_at = GREATEST(created_at, $3), revision = revision + 1
+             WHERE workspace_id = $1 AND subscriber_principal_id = $2 AND ended_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        bump_authz(&mut tx, workspace_id)
+            .await
+            .map_err(|_| TaskFailure::Unavailable)?;
+        let scopes = read_scopes(ceiling.0);
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::RevokeServicePrincipal,
+                fingerprint: &digest,
+                target_type: "credential",
+                target_id: principal_id,
+                project_id: None,
+                status: 200,
+                body: json!({
+                    "principal_id": principal_id,
+                    "name": name,
+                    "revision": next_revision.to_string(),
+                    "status": "revoked",
+                    "authority": { "scopes": scopes },
+                }),
+                succeeded: true,
+                action: Action::CredentialsManage.scope(),
+                version: next_revision,
+                reason: Some(command.reason.as_str()),
+                event_type: Some("credential.changed"),
+                change: "invalidated",
             },
             at,
         )

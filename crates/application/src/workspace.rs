@@ -44,6 +44,23 @@ pub struct ArchiveGroup {
     pub reason: String,
 }
 
+pub struct CreateServicePrincipal {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub name: String,
+    pub scopes: Vec<String>,
+}
+
+pub struct RevokeServicePrincipal {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub principal_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct InvitationIssued {
     pub invitation_id: [u8; 16],
@@ -146,6 +163,20 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
     fn archive_group(
         &self,
         command: ArchiveGroup,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Create an explicitly scoped service identity. Requires a current workspace
+    /// owner on a web session and scopes within the v1 service ceiling.
+    fn create_service_principal(
+        &self,
+        command: CreateServicePrincipal,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Revoke a service principal and dependent active tokens, grants, and
+    /// subscriptions. Requires a current workspace owner on a web session.
+    fn revoke_service_principal(
+        &self,
+        command: RevokeServicePrincipal,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn issue_credential(

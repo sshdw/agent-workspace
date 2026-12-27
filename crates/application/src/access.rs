@@ -166,6 +166,69 @@ pub fn grant_covers(scopes: &[String], action: Action) -> bool {
     })
 }
 
+/// Whether `caller_role` may create a service principal with `scopes`.
+///
+/// Only a workspace owner holds workspace-level service authority without a
+/// separate delegation table. Every requested scope must be allowed for a
+/// service identity in v1 and within the caller's own role ceiling; human-only,
+/// administrative, credential-management, agent-lifecycle, review/approval,
+/// audit/DLQ, and unrecognized scopes are denied.
+pub fn may_grant_service_scopes(caller_role: Role, scopes: &[String]) -> bool {
+    if caller_role != Role::Owner {
+        return false;
+    }
+    scopes
+        .iter()
+        .all(|scope| service_scope_allowed(caller_role, scope))
+}
+
+fn service_scope_allowed(caller_role: Role, scope: &str) -> bool {
+    if let Some(action) = Action::from_scope(scope) {
+        if !caller_role.allows(action) {
+            return false;
+        }
+        return matches!(
+            action,
+            Action::WorkspaceRead
+                | Action::ProjectsRead
+                | Action::AgentsRead
+                | Action::TasksRead
+                | Action::TasksCreate
+                | Action::TasksUpdate
+                | Action::TasksAssign
+                | Action::TasksArchive
+                | Action::TasksClaim
+                | Action::TasksRenew
+                | Action::TasksCheckpoint
+                | Action::TasksHandoff
+                | Action::TasksResult
+                | Action::RecoveryRead
+                | Action::EventsRead
+                | Action::InboxRead
+                | Action::InboxAck
+                | Action::MessagesRead
+                | Action::SubscriptionsManage
+                | Action::ResourcesRead
+                | Action::ResourcesDeclare
+                | Action::OperationsRead
+                | Action::KnowledgeRead
+                | Action::KnowledgePublish
+                | Action::ArtifactsRead
+                | Action::ArtifactsWrite
+                | Action::QuotaRead
+                | Action::QuotaReport
+                | Action::GitRead
+                | Action::GitReport
+                | Action::GitManage
+        );
+    }
+    // Contracted service-eligible scopes whose routes are not yet represented in `Action`.
+    matches!(
+        scope,
+        "integrations.report" | "messages.write" | "recovery.salvage"
+    )
+}
+
 fn role_decision(role: Option<Role>, action: Action) -> Decision {
     match role {
         Some(role) if role.allows(action) => Decision::Allow,
@@ -303,6 +366,60 @@ mod tests {
             assert_eq!(decide(agent, role, Action::TasksCancel), Decision::Deny);
             assert_eq!(decide(human, role, Action::TasksArchive), archive);
             assert_eq!(decide(agent, role, Action::TasksArchive), archive);
+        }
+    }
+
+    #[test]
+    fn service_principal_scopes_are_owner_only_and_strictly_bounded() {
+        let allowed = [
+            "workspace.read",
+            "projects.read",
+            "tasks.read",
+            "tasks.claim",
+            "quota.report",
+            "git.report",
+            "integrations.report",
+            "messages.write",
+            "recovery.salvage",
+        ]
+        .map(str::to_owned);
+        assert!(may_grant_service_scopes(Role::Owner, &[]));
+        assert!(may_grant_service_scopes(Role::Owner, &allowed));
+        for role in [Role::Admin, Role::Member, Role::Viewer] {
+            assert!(!may_grant_service_scopes(role, &[]));
+            assert!(!may_grant_service_scopes(role, &["tasks.read".to_owned()]));
+        }
+        for forbidden in [
+            "session.self",
+            "workspace.create",
+            "workspace.manage",
+            "members.manage",
+            "projects.manage",
+            "integrations.manage",
+            "credentials.manage",
+            "agents.register",
+            "agents.spawn",
+            "agents.session",
+            "agents.control",
+            "tasks.pause",
+            "tasks.cancel",
+            "resources.override",
+            "artifacts.delete",
+            "recovery.reconcile",
+            "knowledge.approve",
+            "tasks.review",
+            "tasks.approve",
+            "quota.manage",
+            "events.redrive",
+            "audit.read",
+            "secrets.read",
+            "production.deploy",
+            "unknown.scope",
+        ] {
+            assert!(
+                !may_grant_service_scopes(Role::Owner, &[forbidden.to_owned()]),
+                "scope must be denied for service principals: {forbidden}"
+            );
         }
     }
 }

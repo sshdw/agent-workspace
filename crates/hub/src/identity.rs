@@ -4,8 +4,11 @@ use aw_application::{
         AcceptInvite, Bootstrap, IdentityError, IdentityStore, Login, SessionOutcome, WorkspaceRow,
     },
     registry::RegistryStore,
-    task::Proof,
-    workspace::{ArchiveGroup, CreateGroup, CreateWorkspace, UpdateGroup, WorkspaceStore},
+    task::{Proof, TaskFailure},
+    workspace::{
+        ArchiveGroup, CreateGroup, CreateServicePrincipal, CreateWorkspace, RevokeServicePrincipal,
+        UpdateGroup, WorkspaceStore,
+    },
 };
 use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
 use aw_domain::workspace::Role;
@@ -60,6 +63,14 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/invitations/{invitation_id}/revoke",
             post(revoke_invitation),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/service-principals",
+            post(create_service_principal),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/service-principals/{principal_id}/revoke",
+            post(revoke_service_principal),
         )
         .route(
             "/v1/workspaces/{workspace_id}/credentials",
@@ -1357,6 +1368,78 @@ pub(crate) async fn archive_group(
                 workspace_id: *workspace_id.as_bytes(),
                 operation_id,
                 group_id: *group_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceCreateBody {
+    name: String,
+    authority: AuthorityBody,
+}
+
+async fn create_service_principal(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: ServiceCreateBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    let scopes = match requested_scopes(body.authority, &Unknown::new()) {
+        Ok(scopes) => scopes,
+        Err(_) => return crate::task::task_fail(&request_id, TaskFailure::InvalidRequest),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .create_service_principal(CreateServicePrincipal {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                name: body.name,
+                scopes,
+            })
+            .await,
+    )
+}
+
+async fn revoke_service_principal(
+    State(state): State<health::HubState>,
+    Path((workspace_id, principal_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: ArchiveBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .revoke_service_principal(RevokeServicePrincipal {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                principal_id: *principal_id.as_bytes(),
                 expected_revision: body.expected_revision,
                 reason: body.reason,
             })
