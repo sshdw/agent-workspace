@@ -11,12 +11,12 @@ use aw_application::{
     operation::OperationKind,
     task::{
         AcquireTaskLocks, AssignTask, BlockTask, CapabilityReport, ClaimTask, CompleteTask,
-        CreateTask, EventPoll, EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady,
-        ListTaskLocks, MarkInbox, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
-        ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
-        RenewLease, ReplaceDependencies, ResumeTask, RetryTask, ReviewPolicy, SaveCheckpoint,
-        StartTask, Subscribe, TaskConflict, TaskDecision, TaskFailure, TaskOutcome, TaskStore,
-        UnblockTask, Unsubscribe, UpdateTask, check_versions,
+        CreateTask, EventPoll, EventSnapshot, FailTask, HandoffTask, HoldTask, ListConflicts,
+        ListReady, ListTaskLocks, MarkInbox, Negotiate, OverrideConflict, Proof, ProofClass,
+        PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease,
+        ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask, RetryTask, ReviewPolicy,
+        SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskDecision, TaskFailure, TaskOutcome,
+        TaskStore, UnblockTask, Unsubscribe, UpdateTask, check_versions,
     },
 };
 use aw_domain::{
@@ -2693,6 +2693,10 @@ impl TaskStore for TaskAdapter {
 
     async fn release_lease(&self, command: ReleaseLease) -> Result<TaskOutcome, TaskFailure> {
         release_lease(&self.pool, command).await
+    }
+
+    async fn handoff_task(&self, command: HandoffTask) -> Result<TaskOutcome, TaskFailure> {
+        handoff_task(&self.pool, command).await
     }
 
     async fn block_task(&self, command: BlockTask) -> Result<TaskOutcome, TaskFailure> {
@@ -6400,6 +6404,288 @@ async fn release_lease(pool: &PgPool, command: ReleaseLease) -> Result<TaskOutco
                     "created",
                 ),
             ],
+        },
+        at,
+    )
+    .await
+}
+
+fn handoff_cause(reason: &str) -> Result<&'static str, TaskFailure> {
+    match reason {
+        "requested" | "other" => Ok("released"),
+        "quota" => Ok("quota"),
+        "stopping" => Ok("confirmed_stop"),
+        _ => Err(TaskFailure::InvalidRequest),
+    }
+}
+
+async fn hold_disposition(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    task_id: Uuid,
+) -> Result<Option<String>, TaskFailure> {
+    sqlx::query_scalar(
+        "SELECT lease_disposition FROM aw.task_holds
+         WHERE workspace_id = $1 AND task_id = $2 AND cleared_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)
+}
+
+async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome, TaskFailure> {
+    let cause = handoff_cause(&command.reason)?;
+    if command.expected_revision < 1 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let operation_id = uuid_of(command.operation_id);
+    let checkpoint_id = uuid_of(command.checkpoint_id);
+    let recipient = command.recipient_principal_id.map(uuid_of);
+    let canonical = json!({
+        "attempt_id": uuid_of(command.ownership.attempt_id).to_string(),
+        "checkpoint_id": checkpoint_id.to_string(),
+        "expected_revision": command.expected_revision,
+        "generation": command.ownership.generation,
+        "lease_id": uuid_of(command.ownership.lease_id).to_string(),
+        "reason": command.reason,
+        "recipient_principal_id": recipient.map(|id| id.to_string()),
+        "task_id": task_id.to_string(),
+    });
+    let digest = fingerprint(OperationKind::HandoffTask.as_str(), &canonical)?;
+    let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::TasksHandoff,
+            at,
+        )
+        .await?,
+    )?;
+    let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::HandoffTask,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body: failure_body(failure),
+                target_type: "task",
+                succeeded: false,
+                action: "tasks.handoff",
+                version: record.revision,
+                session_id: None,
+                facts,
+            },
+            at,
+        )
+    };
+    if let Some(facts) = expire_if_due(&mut tx, workspace_id, task_id, at).await? {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            facts,
+        )
+        .await;
+    }
+    let Some(lease) = live_lease(&mut tx, workspace_id, task_id).await? else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    };
+    if !owned_by(
+        &lease,
+        command.ownership.attempt_id,
+        command.ownership.lease_id,
+        command.ownership.generation,
+        &access,
+    ) {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    }
+    if let Some(disposition) = hold_disposition(&mut tx, workspace_id, task_id).await?
+        && (recipient.is_some() || disposition != "retain")
+    {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::SchedulingHeld),
+            Vec::new(),
+        )
+        .await;
+    }
+    if record.revision != command.expected_revision {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
+            Vec::new(),
+        )
+        .await;
+    }
+    if !matches!(record.state.as_str(), "claimed" | "working" | "blocked") {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::InvalidTransition),
+            Vec::new(),
+        )
+        .await;
+    }
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT current_checkpoint_id FROM aw.task_attempts
+         WHERE workspace_id = $1 AND attempt_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(lease.attempt_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if current != Some(checkpoint_id) {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::RecoveryBlocked),
+            Vec::new(),
+        )
+        .await;
+    }
+    if let Some(recipient_id) = recipient {
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM aw.principals
+                WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL
+             )",
+        )
+        .bind(workspace_id)
+        .bind(recipient_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if !eligible {
+            return reject(tx, TaskFailure::NotFound, Vec::new()).await;
+        }
+    }
+    let Some(closed) = close_lease(
+        &mut tx,
+        workspace_id,
+        task_id,
+        at,
+        "released",
+        &command.reason,
+        cause,
+    )
+    .await?
+    else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            Vec::new(),
+        )
+        .await;
+    };
+    let mut facts = vec![
+        (
+            "lease.released",
+            "lease",
+            closed.lease_id,
+            closed.lease_revision,
+            "updated",
+        ),
+        (
+            "recovery.changed",
+            "recovery",
+            closed.recovery_id,
+            1,
+            "created",
+        ),
+    ];
+    if let Some(recipient_id) = recipient {
+        sqlx::query(
+            "UPDATE aw.task_assignments SET ended_at = $3
+             WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(task_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        sqlx::query(
+            "INSERT INTO aw.task_assignments (
+                workspace_id, assignment_id, task_id, assignee_principal_id,
+                assigned_by_principal_id, assigned_at
+             ) VALUES ($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(workspace_id)
+        .bind(Uuid::new_v4())
+        .bind(task_id)
+        .bind(recipient_id)
+        .bind(access.principal_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+    }
+    let revision = save_revision(
+        &mut tx,
+        workspace_id,
+        task_id,
+        at,
+        Some("worker_lost"),
+        Some(closed.recovery_id),
+    )
+    .await?;
+    facts.insert(
+        1,
+        ("task.worker_lost", "task", task_id, revision, "updated"),
+    );
+    let record = load_task(&mut tx, workspace_id, task_id, false)
+        .await?
+        .ok_or(TaskFailure::Unavailable)?;
+    let body = json!({
+        "task": task_document(&mut tx, workspace_id, task_id, &record).await?,
+        "recovery": recovery_body(&mut tx, workspace_id, task_id, closed.recovery_id).await?,
+    });
+    commit_effect(
+        tx,
+        &access,
+        workspace_id,
+        operation_id,
+        Effect {
+            kind: OperationKind::HandoffTask,
+            fingerprint: &digest,
+            target_id: task_id,
+            project_id: record.project_id,
+            status: 200,
+            body,
+            target_type: "task",
+            succeeded: true,
+            action: "tasks.handoff",
+            version: revision,
+            session_id: lease.session_id,
+            facts,
         },
         at,
     )
