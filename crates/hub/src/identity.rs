@@ -4,10 +4,10 @@ use aw_application::{
         AcceptInvite, Bootstrap, IdentityError, IdentityStore, Login, SessionOutcome, WorkspaceRow,
     },
     registry::RegistryStore,
-    task::{Proof, TaskFailure},
+    task::{Proof, ReviewPolicy, TaskFailure},
     workspace::{
-        ArchiveGroup, CreateGroup, CreateServicePrincipal, CreateWorkspace, RevokeServicePrincipal,
-        UpdateGroup, WorkspaceStore,
+        ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
+        CreateWorkspace, RevokeServicePrincipal, UpdateGroup, UpdateProject, WorkspaceStore,
     },
 };
 use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
@@ -90,11 +90,15 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}",
-            get(crate::task::get_project),
+            get(crate::task::get_project).patch(update_project),
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories",
-            get(crate::task::list_repositories),
+            get(crate::task::list_repositories).post(connect_repository),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/projects/{project_id}/repositories/{repository_id}/archive",
+            post(archive_repository),
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}/grants",
@@ -1664,6 +1668,154 @@ async fn create_project(
         ),
         Err(error) => fail(&prepared.request_id, error),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectReviewPolicyBody {
+    require_review: bool,
+    allowed_reviewer_kinds: Vec<String>,
+    required_check_ids: Vec<String>,
+    critical: bool,
+}
+
+fn present_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
+fn present_policy<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReviewPolicy>, D::Error> {
+    let policy = ProjectReviewPolicyBody::deserialize(deserializer)?;
+    Ok(Some(ReviewPolicy {
+        require_review: policy.require_review,
+        allowed_reviewer_kinds: policy.allowed_reviewer_kinds,
+        required_check_ids: policy.required_check_ids,
+        critical: policy.critical,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectEditBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    #[serde(default, deserialize_with = "present_name")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "present_name")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "present_policy")]
+    review_policy: Option<ReviewPolicy>,
+    #[serde(default, deserialize_with = "present_name")]
+    visibility: Option<String>,
+    #[serde(default, deserialize_with = "present_flag")]
+    allow_cross_project_dependencies: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepositoryConnectBody {
+    name: String,
+    #[serde(default, deserialize_with = "present_name")]
+    remote_url: Option<String>,
+}
+
+async fn update_project(
+    State(state): State<health::HubState>,
+    Path((workspace_id, project_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: ProjectEditBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .update_project(UpdateProject {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                project_id: *project_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                name: body.name,
+                description: body.description,
+                review_policy: body.review_policy,
+                visibility: body.visibility,
+                allow_cross_project_dependencies: body.allow_cross_project_dependencies,
+            })
+            .await,
+    )
+}
+
+async fn connect_repository(
+    State(state): State<health::HubState>,
+    Path((workspace_id, project_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: RepositoryConnectBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .connect_repository(ConnectRepository {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                project_id: *project_id.as_bytes(),
+                name: body.name,
+                remote_url: body.remote_url,
+            })
+            .await,
+    )
+}
+
+async fn archive_repository(
+    State(state): State<health::HubState>,
+    Path((workspace_id, project_id, repository_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: ArchiveBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .archive_repository(ArchiveRepository {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                project_id: *project_id.as_bytes(),
+                repository_id: *repository_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
+            })
+            .await,
+    )
 }
 
 async fn grant_project(

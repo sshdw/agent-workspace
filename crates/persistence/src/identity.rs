@@ -8,11 +8,12 @@ use aw_application::{
     },
     operation::{OperationKind, RECEIPT_DAYS},
     registry::{AgentRow, AgentSessionRow, RegistryStore},
-    task::{Proof, ProofClass, TaskConflict, TaskFailure, TaskOutcome},
+    task::{Proof, ProofClass, ReviewPolicy, TaskConflict, TaskFailure, TaskOutcome},
     workspace::{
-        ArchiveGroup, CreateGroup, CreateServicePrincipal, CreateWorkspace, CredentialRow,
-        GrantRow, InvitationIssued, InvitationRow, IssuedCredential, MemberRow, ProjectRow,
-        RevokeServicePrincipal, UpdateGroup, WorkspaceStore,
+        ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
+        CreateWorkspace, CredentialRow, GrantRow, InvitationIssued, InvitationRow,
+        IssuedCredential, MemberRow, ProjectRow, RevokeServicePrincipal, UpdateGroup,
+        UpdateProject, WorkspaceStore,
     },
 };
 use aw_domain::{
@@ -455,6 +456,200 @@ async fn grant_authority(
             until,
         },
     ))
+}
+
+fn checked_description(value: &str) -> Result<&str, TaskFailure> {
+    let len = value.chars().count();
+    if value.is_empty() || len > 16000 || value.contains('\0') {
+        Err(TaskFailure::InvalidRequest)
+    } else {
+        Ok(value)
+    }
+}
+
+fn checked_remote_url(value: &str) -> Result<&str, TaskFailure> {
+    if value.len() > 2048
+        || value.len() <= "https://".len()
+        || !value.starts_with("https://")
+        || value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        Err(TaskFailure::InvalidRequest)
+    } else {
+        Ok(value)
+    }
+}
+
+fn checked_review_policy(policy: &ReviewPolicy) -> Result<(), TaskFailure> {
+    if policy.allowed_reviewer_kinds.len() > 3 || policy.required_check_ids.len() > 100 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let mut kinds = policy.allowed_reviewer_kinds.clone();
+    kinds.sort();
+    kinds.dedup();
+    if kinds.len() != policy.allowed_reviewer_kinds.len()
+        || policy
+            .allowed_reviewer_kinds
+            .iter()
+            .any(|kind| !matches!(kind.as_str(), "human" | "agent" | "ci"))
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let mut checks = policy.required_check_ids.clone();
+    checks.sort();
+    checks.dedup();
+    if checks.len() != policy.required_check_ids.len()
+        || policy
+            .required_check_ids
+            .iter()
+            .any(|check| aw_domain::task::capability_id(check).is_err())
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn policy_object(policy: &Value) -> Result<&serde_json::Map<String, Value>, TaskFailure> {
+    policy.as_object().ok_or(TaskFailure::Unavailable)
+}
+
+fn project_document(
+    id: Uuid,
+    name: String,
+    revision: i64,
+    created_at: OffsetDateTime,
+    visibility: String,
+    policy: &Value,
+    description: Option<String>,
+) -> Result<Value, TaskFailure> {
+    let policy = policy_object(policy)?;
+    let bool_field = |field: &str| -> Result<bool, TaskFailure> {
+        match policy.get(field) {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or(TaskFailure::Unavailable),
+        }
+    };
+    let list_field =
+        |field: &str, max: usize, valid: fn(&str) -> bool| -> Result<Vec<&str>, TaskFailure> {
+            let Some(value) = policy.get(field) else {
+                return Ok(vec![]);
+            };
+            let list = value
+                .as_array()
+                .filter(|items| items.len() <= max)
+                .ok_or(TaskFailure::Unavailable)?;
+            let mut result = Vec::new();
+            for item in list {
+                let text = item
+                    .as_str()
+                    .filter(|text| valid(text))
+                    .ok_or(TaskFailure::Unavailable)?;
+                if result.contains(&text) {
+                    return Err(TaskFailure::Unavailable);
+                }
+                result.push(text);
+            }
+            Ok(result)
+        };
+    let mut body = json!({
+        "project_id": id,
+        "name": name,
+        "revision": revision.to_string(),
+        "created_at": ts(created_at),
+        "visibility": visibility,
+        "review_policy": {
+            "require_review": bool_field("require_review")?,
+            "critical": bool_field("critical")?,
+            "allowed_reviewer_kinds": list_field("allowed_reviewer_kinds", 3, |kind| {
+                matches!(kind, "human" | "agent" | "ci")
+            })?,
+            "required_check_ids": list_field("required_check_ids", 100, |check| {
+                aw_domain::task::capability_id(check).is_ok()
+            })?,
+        }
+    });
+    if let Some(description) = description {
+        checked_description(&description).map_err(|_| TaskFailure::Unavailable)?;
+        body["description"] = json!(description);
+    }
+    if let Some(flag) = policy.get("allow_cross_project_dependencies") {
+        body["allow_cross_project_dependencies"] =
+            json!(flag.as_bool().ok_or(TaskFailure::Unavailable)?);
+    }
+    Ok(body)
+}
+
+fn repository_document(
+    repository_id: Uuid,
+    project_id: Uuid,
+    name: String,
+    revision: i64,
+    archived: bool,
+    remote_url: Option<String>,
+) -> Value {
+    let mut body = json!({
+        "repository_id": repository_id,
+        "project_id": project_id,
+        "name": name,
+        "revision": revision.to_string(),
+        "status": if archived { "archived" } else { "active" },
+    });
+    if let Some(remote_url) = remote_url.filter(|url| url.starts_with("https://")) {
+        body["remote_url"] = json!(remote_url);
+    }
+    body
+}
+
+/// Owner, or an admin with a live direct `projects.manage` grant on this project.
+/// Callers who cannot manage the project see `NotFound` when the project is hidden.
+async fn project_manage(
+    pool: &PgPool,
+    proof: &Proof,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> Result<(Transaction<'static, Postgres>, task::Access, OffsetDateTime), TaskFailure> {
+    let (mut tx, access, at, _) = task::begin(pool, proof, workspace_id, true).await?;
+    if access.kind != PrincipalKind::Human || !access.allows(Action::ProjectsManage) {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    let exists: Option<Uuid> = sqlx::query_scalar(
+        "SELECT project_id FROM aw.projects
+         WHERE workspace_id = $1 AND project_id = $2 AND archived_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(task::unavailable)?;
+    if exists.is_none() {
+        return Err(TaskFailure::NotFound);
+    }
+    if access.role != Some(Role::Owner) {
+        let grants: Vec<(sqlx::types::Json<Value>, Option<OffsetDateTime>)> = sqlx::query_as(
+            "SELECT permission_scope, expires_at FROM aw.project_grants
+             WHERE workspace_id = $1 AND project_id = $2 AND principal_id = $3
+               AND parent_grant_id IS NULL AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > $4)",
+        )
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(access.principal_id)
+        .bind(at)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let designated = grants.into_iter().any(|(scope, _)| {
+            action_list_only(&scope.0)
+                && read_scopes(scope.0)
+                    .iter()
+                    .any(|scope| scope == Action::ProjectsManage.scope())
+        });
+        if !designated {
+            return Err(TaskFailure::NotFound);
+        }
+    }
+    Ok((tx, access, at))
 }
 
 /// Refuse a grant that a designated admin has to leave to an owner.
@@ -2073,6 +2268,412 @@ impl WorkspaceStore for IdentityAdapter {
         .await
     }
 
+    async fn update_project(&self, command: UpdateProject) -> Result<TaskOutcome, TaskFailure> {
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        if command.name.is_none()
+            && command.description.is_none()
+            && command.review_policy.is_none()
+            && command.visibility.is_none()
+            && command.allow_cross_project_dependencies.is_none()
+        {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let name = command
+            .name
+            .as_deref()
+            .map(|value| {
+                workspace_name(value)
+                    .map(str::to_owned)
+                    .map_err(|_| TaskFailure::InvalidRequest)
+            })
+            .transpose()?;
+        let description = command
+            .description
+            .as_deref()
+            .map(checked_description)
+            .transpose()?
+            .map(str::to_owned);
+        if let Some(policy) = &command.review_policy {
+            checked_review_policy(policy)?;
+        }
+        let visibility = match command.visibility.as_deref() {
+            None => None,
+            Some("workspace" | "restricted") => command.visibility.clone(),
+            Some(_) => return Err(TaskFailure::InvalidRequest),
+        };
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let project_id = uuid_of(command.project_id);
+        let digest = task::fingerprint(
+            OperationKind::UpdateProject.as_str(),
+            &json!({
+                "allow_cross_project_dependencies": command.allow_cross_project_dependencies,
+                "description": description,
+                "expected_revision": command.expected_revision,
+                "name": name,
+                "project_id": project_id,
+                "review_policy": command.review_policy.as_ref().map(|policy| json!({
+                    "allowed_reviewer_kinds": policy.allowed_reviewer_kinds,
+                    "critical": policy.critical,
+                    "require_review": policy.require_review,
+                    "required_check_ids": policy.required_check_ids,
+                })),
+                "visibility": visibility,
+            }),
+        )?;
+        let (mut tx, access, at) =
+            project_manage(&self.pool, &command.proof, workspace_id, project_id).await?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        type ProjectLock = (
+            String,
+            Option<String>,
+            String,
+            sqlx::types::Json<Value>,
+            i64,
+            OffsetDateTime,
+        );
+        let row: Option<ProjectLock> = sqlx::query_as(
+            "SELECT name, description, visibility, policy, revision, created_at
+             FROM aw.projects
+             WHERE workspace_id = $1 AND project_id = $2 AND archived_at IS NULL
+             FOR UPDATE",
+        )
+        .bind(workspace_id)
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let Some((
+            current_name,
+            current_description,
+            current_visibility,
+            policy,
+            revision,
+            created_at,
+        )) = row
+        else {
+            return Err(TaskFailure::NotFound);
+        };
+        if revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        let next_name = name.unwrap_or(current_name);
+        let next_description = description.or(current_description);
+        let next_visibility = visibility.unwrap_or(current_visibility.clone());
+        let mut next_policy = policy.0;
+        {
+            let object = next_policy
+                .as_object_mut()
+                .ok_or(TaskFailure::Unavailable)?;
+            if let Some(review) = &command.review_policy {
+                object.insert("require_review".into(), json!(review.require_review));
+                object.insert("critical".into(), json!(review.critical));
+                object.insert(
+                    "allowed_reviewer_kinds".into(),
+                    json!(review.allowed_reviewer_kinds),
+                );
+                object.insert(
+                    "required_check_ids".into(),
+                    json!(review.required_check_ids),
+                );
+            }
+            if let Some(flag) = command.allow_cross_project_dependencies {
+                object.insert("allow_cross_project_dependencies".into(), json!(flag));
+            }
+        }
+        let next_revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.projects
+             SET name = $3, description = $4, visibility = $5, policy = $6, revision = revision + 1
+             WHERE workspace_id = $1 AND project_id = $2
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(&next_name)
+        .bind(&next_description)
+        .bind(&next_visibility)
+        .bind(sqlx::types::Json(next_policy.clone()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if next_visibility != current_visibility {
+            bump_authz(&mut tx, workspace_id)
+                .await
+                .map_err(|_| TaskFailure::Unavailable)?;
+        }
+        let body = project_document(
+            project_id,
+            next_name,
+            next_revision,
+            created_at,
+            next_visibility,
+            &next_policy,
+            next_description,
+        )?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::UpdateProject,
+                fingerprint: &digest,
+                target_type: "project",
+                target_id: project_id,
+                project_id: Some(project_id),
+                status: 200,
+                body,
+                succeeded: true,
+                action: Action::ProjectsManage.scope(),
+                version: next_revision,
+                reason: None,
+                event_type: Some("project.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn connect_repository(
+        &self,
+        command: ConnectRepository,
+    ) -> Result<TaskOutcome, TaskFailure> {
+        let name = workspace_name(&command.name)
+            .map_err(|_| TaskFailure::InvalidRequest)?
+            .to_owned();
+        let remote_url = command
+            .remote_url
+            .as_deref()
+            .map(checked_remote_url)
+            .transpose()?
+            .map(str::to_owned);
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let project_id = uuid_of(command.project_id);
+        let digest = task::fingerprint(
+            OperationKind::ConnectRepository.as_str(),
+            &json!({
+                "name": name,
+                "project_id": project_id,
+                "remote_url": remote_url,
+            }),
+        )?;
+        let (mut tx, access, at) =
+            project_manage(&self.pool, &command.proof, workspace_id, project_id).await?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let existing: Option<(Uuid, String, Option<OffsetDateTime>)> =
+            if let Some(url) = &remote_url {
+                sqlx::query_as(
+                    "SELECT repository_id, name, archived_at FROM aw.repositories
+                 WHERE workspace_id = $1 AND external_identity = $2
+                 FOR UPDATE",
+                )
+                .bind(workspace_id)
+                .bind(url)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(task::unavailable)?
+            } else {
+                None
+            };
+        let (repository_id, stored_name) =
+            if let Some((repository_id, stored_name, archived_at)) = existing {
+                if archived_at.is_some() {
+                    return Err(TaskFailure::Unprocessable("invalid_reference"));
+                }
+                let link: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+                    "SELECT archived_at FROM aw.project_repositories
+                 WHERE workspace_id = $1 AND project_id = $2 AND repository_id = $3
+                 FOR UPDATE",
+                )
+                .bind(workspace_id)
+                .bind(project_id)
+                .bind(repository_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(task::unavailable)?;
+                if link.is_some() {
+                    return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+                }
+                (repository_id, stored_name)
+            } else {
+                let repository_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO aw.repositories (
+                    workspace_id, repository_id, name, external_identity, revision
+                 ) VALUES ($1, $2, $3, $4, 1)",
+                )
+                .bind(workspace_id)
+                .bind(repository_id)
+                .bind(&name)
+                .bind(&remote_url)
+                .execute(&mut *tx)
+                .await
+                .map_err(task::unavailable)?;
+                sqlx::query(
+                "INSERT INTO aw.workspace_objects (workspace_id, object_id, object_type, project_id)
+                 VALUES ($1, $2, 'repository', $3)",
+            )
+            .bind(workspace_id)
+            .bind(repository_id)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(task::unavailable)?;
+                (repository_id, name)
+            };
+        sqlx::query(
+            "INSERT INTO aw.project_repositories (
+                workspace_id, project_id, repository_id, revision
+             ) VALUES ($1, $2, $3, 1)",
+        )
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::ConnectRepository,
+                fingerprint: &digest,
+                target_type: "repository",
+                target_id: repository_id,
+                project_id: Some(project_id),
+                status: 201,
+                body: repository_document(
+                    repository_id,
+                    project_id,
+                    stored_name,
+                    1,
+                    false,
+                    remote_url,
+                ),
+                succeeded: true,
+                action: Action::ProjectsManage.scope(),
+                version: 1,
+                reason: None,
+                event_type: Some("repository.changed"),
+                change: "created",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn archive_repository(
+        &self,
+        command: ArchiveRepository,
+    ) -> Result<TaskOutcome, TaskFailure> {
+        checked_reason(&command.reason)?;
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let project_id = uuid_of(command.project_id);
+        let repository_id = uuid_of(command.repository_id);
+        let digest = task::fingerprint(
+            OperationKind::ArchiveRepository.as_str(),
+            &json!({
+                "expected_revision": command.expected_revision,
+                "project_id": project_id,
+                "reason": command.reason,
+                "repository_id": repository_id,
+            }),
+        )?;
+        let (mut tx, access, at) =
+            project_manage(&self.pool, &command.proof, workspace_id, project_id).await?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let row: Option<(String, Option<String>, i64, Option<OffsetDateTime>)> = sqlx::query_as(
+            "SELECT r.name, r.external_identity, pr.revision, pr.archived_at
+             FROM aw.project_repositories pr
+             JOIN aw.repositories r USING (workspace_id, repository_id)
+             WHERE pr.workspace_id = $1 AND pr.project_id = $2 AND pr.repository_id = $3
+             FOR UPDATE OF pr, r",
+        )
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(repository_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let Some((name, remote_url, revision, archived_at)) = row else {
+            return Err(TaskFailure::NotFound);
+        };
+        if revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        if archived_at.is_some() {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        let next_revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.project_repositories
+             SET archived_at = $4, revision = revision + 1
+             WHERE workspace_id = $1 AND project_id = $2 AND repository_id = $3
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(repository_id)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::ArchiveRepository,
+                fingerprint: &digest,
+                target_type: "repository",
+                target_id: repository_id,
+                project_id: Some(project_id),
+                status: 200,
+                body: repository_document(
+                    repository_id,
+                    project_id,
+                    name,
+                    next_revision,
+                    true,
+                    remote_url,
+                ),
+                succeeded: true,
+                action: Action::ProjectsManage.scope(),
+                version: next_revision,
+                reason: Some(command.reason.as_str()),
+                event_type: Some("repository.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
     async fn issue_credential(
         &self,
         proof: Proof,
@@ -2707,10 +3308,9 @@ pub(crate) async fn project_page_rows(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<(Uuid, Value)>, aw_application::task::TaskFailure> {
-    use aw_application::task::TaskFailure;
     use sqlx::Row;
     let rows = sqlx::query(
-        "SELECT project_id, name, revision, created_at, visibility, policy
+        "SELECT project_id, name, revision, created_at, visibility, policy, description
         FROM aw.projects WHERE workspace_id=$1 AND project_id=ANY($2) AND archived_at IS NULL
           AND ($3::uuid IS NULL OR project_id>$3) ORDER BY project_id LIMIT $4",
     )
@@ -2721,38 +3321,29 @@ pub(crate) async fn project_page_rows(
     .fetch_all(&mut **tx)
     .await
     .map_err(crate::task::unavailable)?;
-    rows.into_iter().map(|row| {
-        let id: Uuid = row.try_get("project_id").map_err(crate::task::unavailable)?;
-        let policy: Value = row.try_get("policy").map_err(crate::task::unavailable)?;
-        let bool_field = |field: &str| -> Result<bool, TaskFailure> {
-            match policy.get(field) {
-                None => Ok(false),
-                Some(v) => v.as_bool().ok_or(TaskFailure::Unavailable)
-            }
-        };
-        let list_field = |field: &str, max: usize, valid: fn(&str) -> bool| -> Result<Vec<&str>, TaskFailure> {
-            let Some(value) = policy.get(field) else { return Ok(vec![]); };
-            let list = value.as_array().filter(|v| v.len() <= max).ok_or(TaskFailure::Unavailable)?;
-            let mut result = Vec::new();
-            for item in list {
-                let text = item.as_str().filter(|s| valid(s)).ok_or(TaskFailure::Unavailable)?;
-                if result.contains(&text) { return Err(TaskFailure::Unavailable); }
-                result.push(text);
-            }
-            Ok(result)
-        };
-        Ok((id, json!({
-            "project_id": id, "name": row.try_get::<String,_>("name").map_err(crate::task::unavailable)?,
-            "revision": row.try_get::<i64,_>("revision").map_err(crate::task::unavailable)?.to_string(),
-            "created_at": ts(row.try_get("created_at").map_err(crate::task::unavailable)?),
-            "visibility": row.try_get::<String,_>("visibility").map_err(crate::task::unavailable)?,
-            "review_policy": {
-                "require_review": bool_field("require_review")?, "critical": bool_field("critical")?,
-                "allowed_reviewer_kinds": list_field("allowed_reviewer_kinds", 3, |s| matches!(s,"human" | "agent" | "ci"))?,
-                "required_check_ids": list_field("required_check_ids", 100, |s| aw_domain::task::capability_id(s).is_ok())?
-            }
-        })))
-    }).collect()
+    rows.into_iter()
+        .map(|row| {
+            let id: Uuid = row
+                .try_get("project_id")
+                .map_err(crate::task::unavailable)?;
+            Ok((
+                id,
+                project_document(
+                    id,
+                    row.try_get("name").map_err(crate::task::unavailable)?,
+                    row.try_get("revision").map_err(crate::task::unavailable)?,
+                    row.try_get("created_at")
+                        .map_err(crate::task::unavailable)?,
+                    row.try_get("visibility")
+                        .map_err(crate::task::unavailable)?,
+                    &row.try_get::<Value, _>("policy")
+                        .map_err(crate::task::unavailable)?,
+                    row.try_get("description")
+                        .map_err(crate::task::unavailable)?,
+                )?,
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
