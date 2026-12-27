@@ -255,6 +255,9 @@ pub enum TaskCollection {
     Agent {
         agent_id: [u8; 16],
     },
+    AgentChildren {
+        agent_id: [u8; 16],
+    },
     AgentSessions {
         agent_id: [u8; 16],
     },
@@ -282,6 +285,7 @@ pub enum TaskCollection {
         project_id: Option<[u8; 16]>,
     },
     Groups,
+    Integrations,
     Subscriptions,
     Messages {
         project_id: Option<[u8; 16]>,

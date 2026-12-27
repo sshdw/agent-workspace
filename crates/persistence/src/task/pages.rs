@@ -4,6 +4,7 @@ mod artifact_versions;
 mod communication;
 mod credentials;
 mod groups;
+mod integrations;
 mod messages;
 mod recovery;
 mod search;
@@ -156,6 +157,7 @@ impl Page {
             TaskCollection::Inbox => json!(["inbox"]),
             TaskCollection::Projects => json!(["projects"]),
             TaskCollection::Groups => json!(["groups"]),
+            TaskCollection::Integrations => json!(["integrations"]),
             TaskCollection::Subscriptions => json!(["subscriptions"]),
             TaskCollection::Messages {
                 project_id,
@@ -174,6 +176,7 @@ impl Page {
             } => json!(["git-operations", project_id, task_id]),
             TaskCollection::Agents { project_id } => json!(["agents", project_id]),
             TaskCollection::Agent { agent_id } => json!(["agent", agent_id]),
+            TaskCollection::AgentChildren { agent_id } => json!(["agent-children", agent_id]),
             TaskCollection::AgentSessions { agent_id } => json!(["agent-sessions", agent_id]),
             TaskCollection::AgentSession {
                 agent_id,
@@ -283,6 +286,7 @@ impl Page {
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
             TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
+            | TaskCollection::AgentChildren { .. }
             | TaskCollection::AgentSessions { .. }
             | TaskCollection::AgentSession { .. } => &[Action::AgentsRead],
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
@@ -292,7 +296,9 @@ impl Page {
             | TaskCollection::Artifacts { .. }
             | TaskCollection::Artifact { .. }
             | TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
-            TaskCollection::Groups | TaskCollection::Search { .. } => &[Action::WorkspaceRead],
+            TaskCollection::Groups
+            | TaskCollection::Integrations
+            | TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::ArtifactUpload { .. } => &[Action::ArtifactsWrite],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -313,6 +319,9 @@ impl Page {
         if let TaskCollection::Groups = self.target {
             return groups::project(self, tx, at, deadline, authority).await;
         }
+        if let TaskCollection::Integrations = self.target {
+            return integrations::project(self, tx, at, deadline, authority).await;
+        }
         if let TaskCollection::Subscriptions = self.target {
             return subscriptions::project(self, tx, access, at, deadline, authority).await;
         }
@@ -329,6 +338,7 @@ impl Page {
             self.target,
             TaskCollection::Agents { .. }
                 | TaskCollection::Agent { .. }
+                | TaskCollection::AgentChildren { .. }
                 | TaskCollection::AgentSessions { .. }
                 | TaskCollection::AgentSession { .. }
         ) {
@@ -436,12 +446,14 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::Integrations
             | TaskCollection::Subscriptions
             | TaskCollection::Messages { .. }
             | TaskCollection::Message { .. }
             | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
+            | TaskCollection::AgentChildren { .. }
             | TaskCollection::AgentSessions { .. }
             | TaskCollection::AgentSession { .. } => {
                 return Err(TaskFailure::InvalidRequest);
@@ -777,12 +789,14 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::Integrations
             | TaskCollection::Subscriptions
             | TaskCollection::Messages { .. }
             | TaskCollection::Message { .. }
             | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
+            | TaskCollection::AgentChildren { .. }
             | TaskCollection::AgentSessions { .. }
             | TaskCollection::AgentSession { .. } => Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks {

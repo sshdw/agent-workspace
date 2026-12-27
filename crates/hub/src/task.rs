@@ -67,6 +67,10 @@ pub fn routes() -> Router<health::HubState> {
             post(identity::archive_group),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/integrations",
+            get(list_integrations),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/subscriptions",
             get(list_subscriptions).post(subscribe),
         )
@@ -1000,6 +1004,7 @@ enum CollectionRoute {
     ExternalOperations,
     Agents,
     Agent(Uuid),
+    AgentChildren(Uuid),
     AgentSessions(Uuid),
     AgentSession(Uuid, Uuid),
     Tasks,
@@ -1008,6 +1013,7 @@ enum CollectionRoute {
     ArtifactUpload(Uuid),
     Folders,
     Groups,
+    Integrations,
     Subscriptions,
     Messages,
     Message(Uuid),
@@ -1247,6 +1253,23 @@ pub(super) async fn get_agent(
     list_page(&state, &headers, &uri, ids).await
 }
 
+pub(super) async fn list_child_agents(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path((workspace, agent))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::AgentChildren(page_uuid(&agent)?),
+            ))
+        });
+    list_page(&state, &headers, &uri, ids).await
+}
+
 pub(super) async fn list_agent_sessions(
     State(state): State<health::HubState>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -1290,6 +1313,18 @@ async fn list_groups(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Groups)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_integrations(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Integrations)));
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1709,11 +1744,13 @@ async fn list_page(
             | CollectionRoute::Checkpoints(_)
             | CollectionRoute::Checkpoint(..)
             | CollectionRoute::Agent(_)
+            | CollectionRoute::AgentChildren(_)
             | CollectionRoute::AgentSessions(_)
             | CollectionRoute::AgentSession(..)
             | CollectionRoute::ArtifactUpload(_)
             | CollectionRoute::Folders
             | CollectionRoute::Groups
+            | CollectionRoute::Integrations
             | CollectionRoute::Subscriptions
             | CollectionRoute::Messages
             | CollectionRoute::Message(_)
@@ -1775,6 +1812,8 @@ fn page_command(
         TaskCollection::Projects
     } else if matches!(route, CollectionRoute::Groups) {
         TaskCollection::Groups
+    } else if matches!(route, CollectionRoute::Integrations) {
+        TaskCollection::Integrations
     } else if matches!(route, CollectionRoute::Subscriptions) {
         TaskCollection::Subscriptions
     } else if matches!(route, CollectionRoute::Messages) {
@@ -1810,6 +1849,10 @@ fn page_command(
         }
     } else if let CollectionRoute::Agent(id) = route {
         TaskCollection::Agent {
+            agent_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::AgentChildren(id) = route {
+        TaskCollection::AgentChildren {
             agent_id: *id.as_bytes(),
         }
     } else if let CollectionRoute::AgentSessions(id) = route {
