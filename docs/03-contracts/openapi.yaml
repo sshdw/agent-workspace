@@ -1156,7 +1156,7 @@ paths:
       operationId: updateTask
       summary: Edit versioned task metadata and policy within scope
       x-required-permissions: [tasks.update]
-      x-error-codes: [revision_conflict, dependency_cycle, context_stale]
+      x-error-codes: [revision_conflict, dependency_cycle, context_stale, capability_unavailable, invalid_reference, stale_fence]
       security: [{hubBearer: []}, {webSession: [], webCsrf: []}]
       parameters: [*ParametersContractVersion, *ParametersIdempotencyKey]
       responses:
@@ -1174,6 +1174,7 @@ paths:
         '412': *ResponsesError412
         '413': *ResponsesError413
         '415': *ResponsesError415
+        '422': *ResponsesError422
         '429': *ResponsesError429
         '503': *ResponsesError503
       requestBody: {required: true, content: {application/json: {schema: {$ref: ./schemas/api.schema.json#/$defs/TaskEdit}}}}
@@ -1503,7 +1504,7 @@ paths:
       operationId: retryTask
       summary: Explicitly requeue a failed task or request recovery
       x-required-permissions: [tasks.assign]
-      x-error-codes: [revision_conflict, invalid_transition, recovery_blocked]
+      x-error-codes: [revision_conflict, invalid_transition, recovery_blocked, invalid_reference]
       security: [{hubBearer: []}, {webSession: [], webCsrf: []}]
       parameters: [*ParametersContractVersion, *ParametersIdempotencyKey]
       responses:

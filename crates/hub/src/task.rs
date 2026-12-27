@@ -85,7 +85,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}",
-            get(get_task),
+            get(get_task).patch(lifecycle::update_task),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/dependencies",
@@ -159,6 +159,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/cancel",
             post(lifecycle::cancel_task),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/retry",
+            post(lifecycle::retry_task),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/reopen",
