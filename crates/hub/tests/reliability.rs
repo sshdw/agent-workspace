@@ -1169,6 +1169,275 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
     .unwrap();
     assert_eq!(jobs, 1);
 
+    let owner_principal: Uuid = sqlx::query_scalar(
+        "SELECT principal_id FROM aw.memberships
+         WHERE workspace_id = $1 AND role = 'owner' AND removed_at IS NULL",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let handoff_id = make_task(&hub, &cookie, &csrf, &workspace, &project_id, "Handoff").await;
+    let handoff_claim = claim(&hub, &cookie, &csrf, &workspace, &handoff_id).await;
+    let handoff_checkpoint = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{handoff_id}/checkpoints",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "ownership": {
+                "attempt_id": handoff_claim["lease"]["attempt_id"],
+                "lease_id": handoff_claim["lease"]["lease_id"],
+                "generation": "1"
+            },
+            "expected_revision": handoff_claim["task"]["revision"],
+            "completed": ["claimed"],
+            "current": "ready to hand off",
+            "remaining": ["replacement claim"],
+            "dirty_state": "unknown"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let handoff_checkpoint = json_at(handoff_checkpoint, StatusCode::CREATED).await;
+    let handoff_task = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{handoff_id}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let handoff_task = json_at(handoff_task, StatusCode::OK).await;
+    let stale_checkpoint = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{handoff_id}/handoff",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "ownership": {
+                "attempt_id": handoff_claim["lease"]["attempt_id"],
+                "lease_id": handoff_claim["lease"]["lease_id"],
+                "generation": "1"
+            },
+            "expected_revision": handoff_task["revision"],
+            "checkpoint_id": Uuid::new_v4(),
+            "reason": "requested"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(stale_checkpoint, StatusCode::CONFLICT).await["error"]["code"],
+        "recovery_blocked"
+    );
+    let handoff_key = Uuid::new_v4().to_string();
+    let handoff_body = json!({
+        "ownership": {
+            "attempt_id": handoff_claim["lease"]["attempt_id"],
+            "lease_id": handoff_claim["lease"]["lease_id"],
+            "generation": "1"
+        },
+        "expected_revision": handoff_task["revision"],
+        "checkpoint_id": handoff_checkpoint["checkpoint_id"],
+        "reason": "requested",
+        "recipient_principal_id": owner_principal
+    });
+    let handed = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{handoff_id}/handoff",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", &handoff_key)
+        .json(&handoff_body)
+        .send()
+        .await
+        .unwrap();
+    let handed = json_at(handed, StatusCode::OK).await;
+    assert_eq!(handed["task"]["status"], "worker_lost");
+    assert_eq!(handed["recovery"]["cause"], "released");
+    assert_eq!(
+        handed["recovery"]["checkpoint_id"],
+        handoff_checkpoint["checkpoint_id"]
+    );
+    let replayed = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{handoff_id}/handoff",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", &handoff_key)
+        .json(&handoff_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed.headers()["idempotent-replay"], "true");
+    let replayed = json_at(replayed, StatusCode::OK).await;
+    assert_eq!(
+        replayed["recovery"]["recovery_id"],
+        handed["recovery"]["recovery_id"]
+    );
+    let assigned: Uuid = sqlx::query_scalar(
+        "SELECT assignee_principal_id FROM aw.task_assignments
+         WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(&handoff_id).unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(assigned, owner_principal);
+    let held_id = make_task(&hub, &cookie, &csrf, &workspace, &project_id, "HeldHandoff").await;
+    let held_claim = claim(&hub, &cookie, &csrf, &workspace, &held_id).await;
+    let held_checkpoint = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{held_id}/checkpoints",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "ownership": {
+                "attempt_id": held_claim["lease"]["attempt_id"],
+                "lease_id": held_claim["lease"]["lease_id"],
+                "generation": "1"
+            },
+            "expected_revision": held_claim["task"]["revision"],
+            "completed": ["claimed"],
+            "current": "held work",
+            "remaining": ["handoff"],
+            "dirty_state": "unknown"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let held_checkpoint = json_at(held_checkpoint, StatusCode::CREATED).await;
+    let held_task = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{held_id}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let held_task = json_at(held_task, StatusCode::OK).await;
+    let held = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{held_id}/hold",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "expected_revision": held_task["revision"],
+            "reason": "retain for handoff",
+            "lease_disposition": "retain"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let held = json_at(held, StatusCode::OK).await;
+    let held_revision = held["revision"].clone();
+    let held_named = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{held_id}/handoff",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "ownership": {
+                "attempt_id": held_claim["lease"]["attempt_id"],
+                "lease_id": held_claim["lease"]["lease_id"],
+                "generation": "1"
+            },
+            "expected_revision": held_revision,
+            "checkpoint_id": held_checkpoint["checkpoint_id"],
+            "reason": "stopping",
+            "recipient_principal_id": owner_principal
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(held_named, StatusCode::CONFLICT).await["error"]["code"],
+        "scheduling_held"
+    );
+    let held_release = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{held_id}/handoff",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "ownership": {
+                "attempt_id": held_claim["lease"]["attempt_id"],
+                "lease_id": held_claim["lease"]["lease_id"],
+                "generation": "1"
+            },
+            "expected_revision": held_revision,
+            "checkpoint_id": held_checkpoint["checkpoint_id"],
+            "reason": "stopping"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let held_release = json_at(held_release, StatusCode::OK).await;
+    assert_eq!(held_release["task"]["status"], "worker_lost");
+    assert_eq!(held_release["recovery"]["cause"], "confirmed_stop");
+
     let agent = hub
         .client
         .post(format!("{}/v1/workspaces/{workspace}/agents", hub.base))

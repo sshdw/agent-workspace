@@ -6,12 +6,12 @@ use aw_application::{
     context::CheckContext,
     task::{
         AcquireTaskLocks, AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask,
-        EventPoll, EventScope, EventSnapshot, HoldTask, InboxMark, ListConflicts, ListReady,
-        ListTaskLocks, ListTaskPage, MarkInbox, Negotiate, OverrideConflict, Proof, ProofClass,
-        PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease,
-        ReleaseLock, RenewLease, ReplaceDependencies, ResourceDeclaration, ResumeTask,
-        ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, SubscriptionTarget, TaskCollection,
-        TaskFailure, TaskOutcome, TaskStore, Unsubscribe,
+        EventPoll, EventScope, EventSnapshot, HandoffTask, HoldTask, InboxMark, ListConflicts,
+        ListReady, ListTaskLocks, ListTaskPage, MarkInbox, Negotiate, OverrideConflict, Proof,
+        ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
+        ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResourceDeclaration,
+        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, SubscriptionTarget,
+        TaskCollection, TaskFailure, TaskOutcome, TaskStore, Unsubscribe,
     },
 };
 use aw_domain::ownership::Ownership;
@@ -118,6 +118,10 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/leases/{lease_id}/release",
             post(release_lease),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/handoff",
+            post(handoff_task),
         )
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/checkpoints",
@@ -2602,6 +2606,54 @@ async fn save_checkpoint(
                 dirty_state: body.dirty_state,
                 blocker: body.blocker,
                 evidence_refs,
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoffBody {
+    ownership: OwnershipBody,
+    expected_revision: String,
+    checkpoint_id: Uuid,
+    reason: String,
+    #[serde(default)]
+    recipient_principal_id: Option<Uuid>,
+}
+
+async fn handoff_task(
+    State(state): State<health::HubState>,
+    Path((workspace_id, task_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<HandoffBody>,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let expected_revision = match parse_revision(&body.expected_revision) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let ownership = match ownership_of(&body.ownership) {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .handoff_task(HandoffTask {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                expected_revision,
+                ownership,
+                checkpoint_id: *body.checkpoint_id.as_bytes(),
+                reason: body.reason,
+                recipient_principal_id: body.recipient_principal_id.map(|id| *id.as_bytes()),
             })
             .await,
     )

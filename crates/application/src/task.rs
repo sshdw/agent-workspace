@@ -639,6 +639,18 @@ pub struct ReleaseLease {
     pub checkpoint_id: Option<[u8; 16]>,
 }
 
+pub struct HandoffTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub checkpoint_id: [u8; 16],
+    pub reason: String,
+    pub recipient_principal_id: Option<[u8; 16]>,
+}
+
 pub struct ReadRecovery {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -863,6 +875,11 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn release_lease(
         &self,
         command: ReleaseLease,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn handoff_task(
+        &self,
+        command: HandoffTask,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn block_task(
