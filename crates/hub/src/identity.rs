@@ -3,7 +3,7 @@ use aw_application::{
     identity::{
         AcceptInvite, Bootstrap, IdentityError, IdentityStore, Login, SessionOutcome, WorkspaceRow,
     },
-    registry::{CloseSession, HeartbeatSession, RegistryStore},
+    registry::{CloseSession, DeregisterAgent, HeartbeatSession, RegistryStore, UpdateAgent},
     task::{Proof, ReviewPolicy, TaskFailure},
     workspace::{
         ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
@@ -119,7 +119,11 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}",
-            get(crate::task::get_agent),
+            get(crate::task::get_agent).patch(update_agent),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}/deregister",
+            post(deregister_agent),
         )
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}/children",
@@ -2233,6 +2237,106 @@ async fn heartbeat_session(
                     .map(|id| *id.as_bytes())
                     .collect(),
                 incarnation: *incarnation.as_bytes(),
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct AgentEditBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    authority: Option<AuthorityBody>,
+    #[serde(default)]
+    lifetime_expires_at: Option<String>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+#[derive(Deserialize)]
+struct AgentDeregisterBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    reason: String,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+async fn update_agent(
+    State(state): State<health::HubState>,
+    Path((workspace_id, agent_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: AgentEditBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    if !body.unknown.is_empty() {
+        return crate::task::task_fail(&request_id, TaskFailure::InvalidRequest);
+    }
+    let scopes = match body.authority {
+        Some(authority) => match requested_scopes(authority, &Unknown::new()) {
+            Ok(scopes) => Some(scopes),
+            Err(_) => return crate::task::task_fail(&request_id, TaskFailure::InvalidRequest),
+        },
+        None => None,
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .update_agent(UpdateAgent {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                agent_id: *agent_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                display_name: body.display_name,
+                scopes,
+                lifetime_expires_at: body.lifetime_expires_at,
+            })
+            .await,
+    )
+}
+
+async fn deregister_agent(
+    State(state): State<health::HubState>,
+    Path((workspace_id, agent_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: AgentDeregisterBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    if !body.unknown.is_empty() {
+        return crate::task::task_fail(&request_id, TaskFailure::InvalidRequest);
+    }
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .deregister_agent(DeregisterAgent {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                agent_id: *agent_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
             })
             .await,
     )

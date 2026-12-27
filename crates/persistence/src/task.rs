@@ -178,7 +178,7 @@ pub(crate) fn context_version(task_id: Uuid, revision: i64, epoch: i64, material
     encoded
 }
 
-fn read_scopes(value: &Value) -> Vec<String> {
+pub(crate) fn read_scopes(value: &Value) -> Vec<String> {
     value
         .get("scopes")
         .and_then(Value::as_array)
@@ -475,6 +475,10 @@ async fn load_bearer(
         }
         PrincipalKind::Service => (None, None),
     };
+    let mut scopes = read_scopes(&ceiling);
+    if kind == PrincipalKind::Agent {
+        scopes = intersect_agent_ceiling(tx, workspace_id, principal_id, scopes).await?;
+    }
     Ok(Access {
         principal_id,
         kind,
@@ -482,10 +486,39 @@ async fn load_bearer(
         role,
         owner_role,
         owner_principal_id: owner,
-        scopes: read_scopes(&ceiling),
+        scopes,
         token_id: Some(token_id),
         user_id,
         web_session_id: None,
+    })
+}
+
+/// `NULL` agent ceiling means the agent was not narrowed. A stored value can only
+/// restrict the credential ceiling; it never adds a scope the token lacks.
+pub(crate) async fn intersect_agent_ceiling(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+    token_scopes: Vec<String>,
+) -> Result<Vec<String>, TaskFailure> {
+    let ceiling: Option<Value> = sqlx::query_scalar(
+        "SELECT permission_ceiling FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?
+    .flatten();
+    Ok(match ceiling {
+        None => token_scopes,
+        Some(value) => {
+            let allowed = read_scopes(&value);
+            token_scopes
+                .into_iter()
+                .filter(|scope| allowed.iter().any(|item| item == scope))
+                .collect()
+        }
     })
 }
 
@@ -1415,6 +1448,73 @@ pub(crate) async fn recover_closed_session(
                 project_id: Some(project_id),
                 actor_id,
                 session_id: Some(session_id),
+                operation_id,
+                at,
+                facts: &outbox_facts(&facts),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+    }
+    Ok(())
+}
+
+/// End live leases owned by `agent_id` and enqueue recovery. Deregistration is a
+/// confirmed stop of registry participation, not a lease deadline.
+/// The caller must insert the operation receipt before this writes outbox facts.
+pub(crate) async fn recover_agent_attempts(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+    at: OffsetDateTime,
+    actor_id: Uuid,
+    operation_id: Uuid,
+) -> Result<(), TaskFailure> {
+    let tasks: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT a.task_id, a.session_id
+         FROM aw.task_attempts a
+         JOIN aw.task_leases l
+           ON l.workspace_id = a.workspace_id AND l.attempt_id = a.attempt_id
+         WHERE a.workspace_id = $1 AND a.owner_principal_id = $2
+           AND a.ended_at IS NULL AND l.ended_at IS NULL
+         ORDER BY a.task_id
+         FOR UPDATE OF a, l",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    for (task_id, session_id) in tasks {
+        let Some(facts) = finish_loss(
+            tx,
+            workspace_id,
+            task_id,
+            at,
+            "revoked",
+            "agent_deregistered",
+            "agent_deregistered",
+            "lease.revoked",
+        )
+        .await?
+        else {
+            continue;
+        };
+        let project_id: Uuid = sqlx::query_scalar(
+            "SELECT project_id FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(task_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        outbox::insert_facts(
+            tx,
+            outbox::OutboxWrite {
+                workspace_id,
+                project_id: Some(project_id),
+                actor_id,
+                session_id,
                 operation_id,
                 at,
                 facts: &outbox_facts(&facts),
