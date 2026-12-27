@@ -168,12 +168,13 @@ pub(super) async fn project(
     }
     for row in rows.into_iter().take(query.limit as usize) {
         let id: Uuid = row.try_get("agent_id").map_err(unavailable)?;
+        let observed = observed_agent(tx, query.workspace, id, at).await?;
         items.push(json!({
             "agent_id": id, "display_name": row.try_get::<String,_>("display_name").map_err(unavailable)?,
             "owner_id": row.try_get::<Uuid,_>("owner_principal_id").map_err(unavailable)?,
             "revision": row.try_get::<i64,_>("revision").map_err(unavailable)?.to_string(),
             "lifecycle": row.try_get::<String,_>("lifecycle").map_err(unavailable)?,
-            "presence":"unknown", "work_state":"unknown", "availability":"unknown",
+            "presence": observed.0, "work_state": observed.1, "availability":"unknown",
             "authority":{"scopes":[]}, "capabilities":[]
         }));
         last = Some(Key(0, until, id));
@@ -239,6 +240,7 @@ async fn children(
     let mut last = None;
     for row in rows.into_iter().take(query.limit as usize) {
         let id: Uuid = row.try_get("agent_id").map_err(unavailable)?;
+        let observed = observed_agent(tx, query.workspace, id, at).await?;
         items.push(json!({
             "agent_id": id,
             "display_name": row.try_get::<String, _>("display_name").map_err(unavailable)?,
@@ -246,7 +248,7 @@ async fn children(
             "parent_agent_id": parent,
             "revision": row.try_get::<i64, _>("revision").map_err(unavailable)?.to_string(),
             "lifecycle": row.try_get::<String, _>("lifecycle").map_err(unavailable)?,
-            "presence": "unknown", "work_state": "unknown", "availability": "unknown",
+            "presence": observed.0, "work_state": observed.1, "availability": "unknown",
             "authority": {"scopes": []}, "capabilities": []
         }));
         last = Some(Key(0, until, id));
@@ -254,9 +256,40 @@ async fn children(
     Ok(page.finish(items, if more { last.as_ref() } else { None }))
 }
 
+/// Latest heartbeat on a live session. Open alone is not an observation.
+async fn observed_agent(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    agent: Uuid,
+    at: OffsetDateTime,
+) -> Result<(&'static str, String), TaskFailure> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT s.reported_work_state
+         FROM aw.agent_sessions s
+         JOIN aw.api_tokens t
+           ON (t.workspace_id, t.principal_id, t.api_token_id)
+              = (s.workspace_id, s.agent_id, s.api_token_id)
+         WHERE s.workspace_id = $1 AND s.agent_id = $2
+           AND s.ended_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > $3
+           AND s.reported_work_state IS NOT NULL
+         ORDER BY s.last_seen_at DESC NULLS LAST
+         LIMIT 1",
+    )
+    .bind(workspace)
+    .bind(agent)
+    .bind(at)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    Ok(match row {
+        Some((work_state,)) => ("online", work_state),
+        None => ("unknown", "unknown".to_owned()),
+    })
+}
+
 /// Project recorded sessions. The stored manifest is the client's raw request,
-/// not a negotiated result, and no heartbeat observes presence yet, so neither
-/// is turned into a claim. Lifecycle follows the session end and the validity of
+/// not a negotiated result. Presence stays `unknown` until a heartbeat records
+/// `reported_work_state`. Lifecycle follows the session end and the validity of
 /// the credential that bounds it.
 #[allow(clippy::too_many_arguments)]
 async fn sessions(
@@ -275,7 +308,7 @@ async fn sessions(
     };
     let rows = sqlx::query(
         "SELECT s.session_id, s.capability_revision::bigint AS revision, s.last_seen_at,
-                s.ended_at, t.revoked_at, t.expires_at
+                s.ended_at, s.reported_work_state, t.revoked_at, t.expires_at
          FROM aw.agent_sessions s JOIN aw.api_tokens t
            ON (t.workspace_id,t.principal_id,t.api_token_id)
               =(s.workspace_id,s.agent_id,s.api_token_id)
@@ -298,6 +331,7 @@ async fn sessions(
     for row in rows.into_iter().take(query.limit as usize) {
         let id: Uuid = row.try_get("session_id").map_err(unavailable)?;
         let ended: Option<OffsetDateTime> = row.try_get("ended_at").map_err(unavailable)?;
+        let reported: Option<String> = row.try_get("reported_work_state").map_err(unavailable)?;
         let revoked: Option<OffsetDateTime> = row.try_get("revoked_at").map_err(unavailable)?;
         let expires: OffsetDateTime = row.try_get("expires_at").map_err(unavailable)?;
         let lifecycle = if ended.is_some() || revoked.is_some() {
@@ -308,13 +342,20 @@ async fn sessions(
             *deadline = (*deadline).min(expires);
             "active"
         };
+        let presence = if lifecycle != "active" {
+            "offline"
+        } else if reported.is_some() {
+            "online"
+        } else {
+            "unknown"
+        };
         // The contract requires an observation time; never substitute one.
         let seen: Option<OffsetDateTime> = row.try_get("last_seen_at").map_err(unavailable)?;
         let mut item = json!({
             "session_id": id,
             "agent_id": agent,
             "revision": row.try_get::<i64,_>("revision").map_err(unavailable)?.to_string(),
-            "presence": "unknown",
+            "presence": presence,
             "lifecycle": lifecycle,
             "capabilities": {
                 "selected_version": SESSION_VERSION,

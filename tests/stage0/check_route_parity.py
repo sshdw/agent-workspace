@@ -159,13 +159,11 @@ def fixture_bindings(source):
 # is still required for the contracted route.
 KNOWN_MISSING = {
     ("acquireTaskLocks", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
-    ("closeAgentSession", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/close"): 'TASK-02-IDENTITY',
     ("decideSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage/{salvage_id}/decide"): 'TASK-05-RELIABILITY',
     ("deregisterAgent", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/deregister"): 'TASK-02-IDENTITY',
     ("exportAudit", "GET", "/v1/workspaces/{workspace_id}/audit/export"): 'P1.5',
     ("getAgentControl", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}"): 'TASK-05-RELIABILITY',
     ("handoffTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/handoff"): 'TASK-05-RELIABILITY',
-    ("heartbeatAgentSession", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/heartbeat"): 'TASK-02-IDENTITY',
     ("invokeRemoteMcp", "POST", "/mcp"): 'TASK-03-GATEWAY',
     ("listAgentControls", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
     ("listAudit", "GET", "/v1/workspaces/{workspace_id}/audit"): 'TASK-03-GATEWAY',

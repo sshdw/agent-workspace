@@ -5734,6 +5734,404 @@ impl GrantCheck<'_> {
         );
         self.sql(ADMIN, &steward.principal).await;
     }
+
+    async fn session_lifecycle(&self) {
+        let owner = &self.owner;
+        let workspace = self.workspace;
+        let new = Uuid::new_v4;
+        let project = json_ok(
+            self.signed(
+                owner,
+                "/projects",
+                json!({
+                    "name": "Sessions",
+                    "review_policy": {},
+                    "visibility": "workspace"
+                }),
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["project_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let agent = json_ok(
+            self.signed(owner, "/agents", json!({ "display_name": "Heartbeat" }))
+                .header("Idempotency-Key", new().to_string())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let other = json_ok(
+            self.signed(owner, "/agents", json!({ "display_name": "Other session" }))
+                .header("Idempotency-Key", new().to_string())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        json_ok(
+            self.grant(
+                owner,
+                &project,
+                &agent,
+                &[
+                    "tasks.read",
+                    "tasks.claim",
+                    "tasks.update",
+                    "operations.read",
+                ],
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let issue = |principal: &str| {
+            self.signed(
+                owner,
+                "/credentials",
+                json!({
+                    "principal_id": principal,
+                    "authority": { "scopes": [
+                        "agents.session", "tasks.read", "tasks.claim", "tasks.update",
+                        "operations.read"
+                    ]},
+                    "expires_at": self.expires
+                }),
+            )
+        };
+        let holder = json_ok(issue(&agent).send().await.unwrap(), StatusCode::CREATED).await;
+        let other_holder = json_ok(issue(&other).send().await.unwrap(), StatusCode::CREATED).await;
+        let token = holder["token"].as_str().unwrap();
+        let other_token = other_holder["token"].as_str().unwrap();
+        let opened = json_ok(
+            self.hub
+                .post(&format!(
+                    "/v1/workspaces/{workspace}/agents/{agent}/sessions"
+                ))
+                .bearer_auth(token)
+                .header("Idempotency-Key", new().to_string())
+                .json(
+                    &json!({"negotiation":{"client_kind":"cli","client_version":"1",
+                    "versions":["1.0"],"capabilities":["tasks.claim"]}}),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let session = opened["session_id"].as_str().unwrap().to_owned();
+        let session_url = format!("/v1/workspaces/{workspace}/agents/{agent}/sessions/{session}");
+        let before = json_ok(
+            self.hub
+                .get(&session_url)
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(before["presence"], "unknown");
+        let beat_key = new();
+        let beat = |key: Uuid, body: Value| {
+            self.hub
+                .post(&format!("{session_url}/heartbeat"))
+                .bearer_auth(token)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+        let heartbeat = json_ok(
+            beat(beat_key, json!({ "work_state": "working" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(heartbeat["presence"], "online");
+        assert_eq!(heartbeat["lifecycle"], "active");
+        assert_eq!(heartbeat["session_id"], session);
+        let replay = self
+            .hub
+            .post(&format!("{session_url}/heartbeat"))
+            .bearer_auth(token)
+            .header("Idempotency-Key", beat_key.to_string())
+            .json(&json!({ "work_state": "working" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            replay
+                .headers()
+                .get("idempotent-replay")
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(json_ok(replay, StatusCode::OK).await, heartbeat);
+        json_error(
+            beat(beat_key, json!({ "work_state": "idle" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+        )
+        .await;
+        json_error(
+            self.hub
+                .post(&format!("{session_url}/heartbeat"))
+                .bearer_auth(token)
+                .json(&json!({ "work_state": "working" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_required",
+        )
+        .await;
+        json_error(
+            beat(new(), json!({ "work_state": "flying" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+        json_error(
+            self.hub
+                .post(&format!("{session_url}/heartbeat"))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &owner.cookie)
+                .header("X-AW-CSRF", &owner.csrf)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "work_state": "working" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        json_error(
+            self.hub
+                .post(&format!("{session_url}/heartbeat"))
+                .bearer_auth(other_token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "work_state": "working" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let observed = json_ok(
+            self.hub
+                .get(&session_url)
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(observed["presence"], "online");
+        let directory = json_ok(
+            self.hub
+                .get(&format!("/v1/workspaces/{workspace}/agents/{agent}"))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(directory["presence"], "online");
+        assert_eq!(directory["work_state"], "working");
+        let task = json_ok(
+            self.signed(
+                owner,
+                "/tasks",
+                json!({
+                    "project_id": project,
+                    "title": "Held by session",
+                    "description": "Close recovers this attempt.",
+                    "priority": 0,
+                    "acceptance_criteria": ["recovered"]
+                }),
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let task_id = task["task_id"].as_str().unwrap().to_owned();
+        let claimed = json_ok(
+            self.hub
+                .post(&format!("/v1/workspaces/{workspace}/tasks/{task_id}/claim"))
+                .bearer_auth(token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": task["revision"], "session_id": session }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let lease_id = claimed["lease"]["lease_id"].as_str().unwrap().to_owned();
+        let lease_before = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/tasks/{task_id}/leases/{lease_id}"
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        json_ok(
+            beat(new(), json!({ "work_state": "working" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let lease_after = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/tasks/{task_id}/leases/{lease_id}"
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(lease_after["expires_at"], lease_before["expires_at"]);
+        assert_eq!(lease_after["generation"], lease_before["generation"]);
+        let close_key = new();
+        json_error(
+            self.hub
+                .post(&format!("{session_url}/close"))
+                .bearer_auth(token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": "9", "reason": "stale" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CONFLICT,
+            "revision_conflict",
+        )
+        .await;
+        let closed = json_ok(
+            self.hub
+                .post(&format!("{session_url}/close"))
+                .bearer_auth(token)
+                .header("Idempotency-Key", close_key.to_string())
+                .json(&json!({ "expected_revision": "1", "reason": "worker stopped" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(closed["lifecycle"], "stopped");
+        assert_eq!(closed["presence"], "offline");
+        assert_eq!(closed["revision"], "2");
+        assert!(closed["ended_at"].is_string());
+        let close_replay = self
+            .hub
+            .post(&format!("{session_url}/close"))
+            .bearer_auth(token)
+            .header("Idempotency-Key", close_key.to_string())
+            .json(&json!({ "expected_revision": "1", "reason": "worker stopped" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_ok(close_replay, StatusCode::OK).await, closed);
+        json_error(
+            beat(new(), json!({ "work_state": "idle" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+        json_error(
+            self.hub
+                .post(&format!("{session_url}/close"))
+                .bearer_auth(token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": "2", "reason": "again" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+        let lost = json_ok(
+            self.hub
+                .get(&format!("/v1/workspaces/{workspace}/tasks/{task_id}"))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(lost["status"], "worker_lost");
+        let recovery: (String, String) = sqlx::query_as(
+            "SELECT state, observed_loss_cause FROM aw.recovery_packages
+             WHERE task_id = $1::uuid",
+        )
+        .bind(&task_id)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(recovery.1, "session_closed");
+        let lease_state: String =
+            sqlx::query_scalar("SELECT state FROM aw.task_leases WHERE lease_id = $1::uuid")
+                .bind(&lease_id)
+                .fetch_one(self.admin)
+                .await
+                .unwrap();
+        assert_eq!(lease_state, "revoked");
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT reported_work_state FROM aw.agent_sessions WHERE session_id = $1::uuid",
+        )
+        .bind(&session)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(stored.as_deref(), Some("working"));
+    }
 }
 
 #[tokio::test]
@@ -8756,6 +9154,7 @@ async fn identity_auth_acl_and_revocation() {
     check.service_principals(&workspace_b).await;
     check.project_repositories(&workspace_b).await;
     check.member_grants(&workspace_b).await;
+    check.session_lifecycle().await;
     check.owners().await;
 
     let _ = member_id;

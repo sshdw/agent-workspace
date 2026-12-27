@@ -3,7 +3,7 @@ use aw_application::{
     identity::{
         AcceptInvite, Bootstrap, IdentityError, IdentityStore, Login, SessionOutcome, WorkspaceRow,
     },
-    registry::RegistryStore,
+    registry::{CloseSession, HeartbeatSession, RegistryStore},
     task::{Proof, ReviewPolicy, TaskFailure},
     workspace::{
         ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
@@ -132,6 +132,14 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}",
             get(crate::task::get_agent_session),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/heartbeat",
+            post(heartbeat_session),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}/sessions/{session_id}/close",
+            post(close_session),
         )
 }
 
@@ -2144,6 +2152,126 @@ async fn open_session(
         ),
         Err(error) => fail(&prepared.request_id, error),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionHeartbeatBody {
+    work_state: String,
+    #[serde(default)]
+    active_task_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    active_operation_ids: Option<Vec<Uuid>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionCloseBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    reason: String,
+}
+
+fn unique_ids(ids: &Option<Vec<Uuid>>) -> Result<(), TaskFailure> {
+    let Some(ids) = ids else {
+        return Ok(());
+    };
+    if ids.len() > 100 {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let mut seen = HashSet::new();
+    if ids.iter().any(|id| !seen.insert(*id)) {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    Ok(())
+}
+
+async fn heartbeat_session(
+    State(state): State<health::HubState>,
+    Path((workspace_id, agent_id, session_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: SessionHeartbeatBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    if let Err(error) =
+        unique_ids(&body.active_task_ids).and(unique_ids(&body.active_operation_ids))
+    {
+        return crate::task::task_fail(&request_id, error);
+    }
+    let Some(incarnation) = state.identity.incarnation() else {
+        return crate::task::task_fail(&request_id, TaskFailure::Unavailable);
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .heartbeat_session(HeartbeatSession {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                agent_id: *agent_id.as_bytes(),
+                session_id: *session_id.as_bytes(),
+                work_state: body.work_state,
+                active_task_ids: body
+                    .active_task_ids
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| *id.as_bytes())
+                    .collect(),
+                active_operation_ids: body
+                    .active_operation_ids
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| *id.as_bytes())
+                    .collect(),
+                incarnation: *incarnation.as_bytes(),
+            })
+            .await,
+    )
+}
+
+async fn close_session(
+    State(state): State<health::HubState>,
+    Path((workspace_id, agent_id, session_id)): Path<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: SessionCloseBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    let Some(incarnation) = state.identity.incarnation() else {
+        return crate::task::task_fail(&request_id, TaskFailure::Unavailable);
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .close_session(CloseSession {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                agent_id: *agent_id.as_bytes(),
+                session_id: *session_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
+                incarnation: *incarnation.as_bytes(),
+            })
+            .await,
+    )
 }
 
 #[cfg(test)]
