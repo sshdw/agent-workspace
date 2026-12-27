@@ -14,8 +14,9 @@ use aw_application::{
         EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate,
         OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
         ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
-        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskDecision,
-        TaskFailure, TaskOutcome, TaskStore, UnblockTask, Unsubscribe, check_versions,
+        ResumeTask, RetryTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict,
+        TaskDecision, TaskFailure, TaskOutcome, TaskStore, UnblockTask, Unsubscribe, UpdateTask,
+        check_versions,
     },
 };
 use aw_domain::{
@@ -2529,6 +2530,14 @@ impl TaskStore for TaskAdapter {
 
     async fn cancel_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {
         decision::cancel_task(&self.pool, command).await
+    }
+
+    async fn update_task(&self, command: UpdateTask) -> Result<TaskOutcome, TaskFailure> {
+        decision::update_task(&self.pool, command).await
+    }
+
+    async fn retry_task(&self, command: RetryTask) -> Result<TaskOutcome, TaskFailure> {
+        decision::retry_task(&self.pool, command).await
     }
 
     async fn reopen_task(&self, command: TaskDecision) -> Result<TaskOutcome, TaskFailure> {

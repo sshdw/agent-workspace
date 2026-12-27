@@ -1419,6 +1419,7 @@ impl OwnedTransitions<'_> {
         self.access(&worker).await;
         self.races(&worker, &peer).await;
         self.decisions(&worker, &peer).await;
+        self.update_and_retry(&worker).await;
     }
 
     async fn block_and_unblock(&self, worker: &Worker, peer: &Worker) {
@@ -1658,7 +1659,7 @@ impl OwnedTransitions<'_> {
     async fn package(&self, task: &str) -> (String, String, Option<Uuid>, bool, i64) {
         sqlx::query_as(
             "SELECT p.state, p.observed_loss_cause, p.checkpoint_id,
-                 t.current_recovery_id = p.recovery_package_id,
+                 t.current_recovery_id IS NOT DISTINCT FROM p.recovery_package_id,
                  (SELECT count(*) FROM aw.jobs j WHERE j.workspace_id = p.workspace_id
                     AND j.job_kind = 'task_recovery' AND j.dedup_key = p.attempt_id::text)
              FROM aw.recovery_packages p JOIN aw.tasks t USING (workspace_id, task_id)
@@ -3130,6 +3131,522 @@ impl OwnedTransitions<'_> {
             assert_eq!(one.2, two.2);
             assert_eq!(self.state(&task).await, ("cancelled".to_owned(), 2));
         }
+    }
+
+    async fn update_and_retry(&self, worker: &Worker) {
+        self.update_task_flows(worker).await;
+        self.retry_task_flows(worker).await;
+    }
+
+    async fn update_task_flows(&self, worker: &Worker) {
+        let patch = reqwest::Method::PATCH;
+        let ok = StatusCode::OK;
+        let conflict = StatusCode::CONFLICT;
+        let bad = StatusCode::BAD_REQUEST;
+
+        let parent = self.task("Parent task").await;
+        let task = self.task("Editable task").await;
+        let path = format!("/tasks/{task}");
+
+        // Unauthenticated PATCH returns 401 authentication_required.
+        let unauth = self
+            .hub
+            .client
+            .patch(format!(
+                "{}/v1/workspaces/{}{path}",
+                self.hub.base, self.workspace
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({"expected_revision": "1", "title": "Nope"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let unauth_body: Value = unauth.json().await.unwrap();
+        assert_eq!(unauth_body["error"]["code"], "authentication_required");
+
+        // Invalid payloads return 400 invalid_request.
+        for bad_body in [
+            json!({"expected_revision": "1", "unknown_field": true}),
+            json!({"expected_revision": "1", "title": ""}),
+            json!({"expected_revision": "1", "priority": 101}),
+            json!({"expected_revision": "1", "required_capabilities": ["rust", "rust"]}),
+        ] {
+            let (status, _, value) = self
+                .call(None, patch.clone(), &path, Uuid::new_v4(), &bad_body)
+                .await;
+            assert_eq!(status, bad, "{bad_body}: {value}");
+            assert_eq!(value["error"]["code"], "invalid_request");
+        }
+
+        // Non-empty required_capabilities is rejected with 422 capability_unavailable
+        // and leaves the task revision unchanged.
+        let (status, _, unsupported_caps) = self
+            .call(
+                None,
+                patch.clone(),
+                &path,
+                Uuid::new_v4(),
+                &json!({"expected_revision": "1", "required_capabilities": ["rust"]}),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{unsupported_caps}"
+        );
+        assert_eq!(unsupported_caps["error"]["code"], "capability_unavailable");
+        assert_eq!(self.standing(&task).await.1, 1);
+
+        // Happy path: edit metadata, policy, and set parent_task_id.
+        let edit_key = Uuid::new_v4();
+        let edit_body = json!({
+            "expected_revision": "1",
+            "title": "Edited title",
+            "description": "Updated description",
+            "priority": 42,
+            "acceptance_criteria": ["one", "two"],
+            "parent_task_id": parent,
+            "review_policy": {
+                "require_review": true,
+                "allowed_reviewer_kinds": ["human"],
+                "required_check_ids": ["ci.unit"],
+                "critical": true
+            }
+        });
+        let (status, replay, updated) = self
+            .call(None, patch.clone(), &path, edit_key, &edit_body)
+            .await;
+        assert_eq!((status, replay), (ok, false), "{updated}");
+        assert_eq!(updated["revision"], "2");
+        assert_eq!(updated["title"], "Edited title");
+        assert_eq!(updated["description"], "Updated description");
+        assert_eq!(updated["priority"], 42);
+        assert_eq!(updated["acceptance_criteria"], json!(["one", "two"]));
+        assert_eq!(updated["parent_task_id"], parent);
+        assert_eq!(updated["review_policy"]["require_review"], true);
+        assert_eq!(self.events(edit_key).await, ["task.changed"]);
+        assert_eq!(
+            self.audited(edit_key, &task).await,
+            [("tasks.update".to_owned(), 2, None)]
+        );
+
+        // Exact idempotent replay returns 200 + Idempotent-Replay: true.
+        let (status, replay, replayed) = self
+            .call(None, patch.clone(), &path, edit_key, &edit_body)
+            .await;
+        assert_eq!((status, replay, replayed), (ok, true, updated));
+
+        // Key collision with different body returns 409 idempotency_conflict.
+        let (status, _, collided) = self
+            .call(
+                None,
+                patch.clone(),
+                &path,
+                edit_key,
+                &json!({"expected_revision": "1", "title": "Different"}),
+            )
+            .await;
+        assert_eq!(status, conflict, "{collided}");
+        assert_eq!(collided["error"]["code"], "idempotency_conflict");
+
+        // Stale revision returns 409 revision_conflict.
+        let (status, _, stale) = self
+            .call(
+                None,
+                patch.clone(),
+                &path,
+                Uuid::new_v4(),
+                &json!({"expected_revision": "1", "title": "Stale"}),
+            )
+            .await;
+        assert_eq!(status, conflict, "{stale}");
+        assert_eq!(stale["error"]["code"], "revision_conflict");
+
+        // Parent cycle (self and 2-node) returns 409 dependency_cycle.
+        let (status, _, self_cycle) = self
+            .call(
+                None,
+                patch.clone(),
+                &path,
+                Uuid::new_v4(),
+                &json!({"expected_revision": "2", "parent_task_id": task}),
+            )
+            .await;
+        assert_eq!(status, conflict, "{self_cycle}");
+        assert_eq!(self_cycle["error"]["code"], "dependency_cycle");
+
+        let (status, _, two_cycle) = self
+            .call(
+                None,
+                patch.clone(),
+                &format!("/tasks/{parent}"),
+                Uuid::new_v4(),
+                &json!({"expected_revision": "1", "parent_task_id": task}),
+            )
+            .await;
+        assert_eq!(status, conflict, "{two_cycle}");
+        assert_eq!(two_cycle["error"]["code"], "dependency_cycle");
+
+        // Clearing parent_task_id with null works and increments revision.
+        let (status, _, cleared) = self
+            .call(
+                None,
+                patch.clone(),
+                &path,
+                Uuid::new_v4(),
+                &json!({"expected_revision": "2", "parent_task_id": Value::Null}),
+            )
+            .await;
+        assert_eq!(status, ok, "{cleared}");
+        assert_eq!(cleared["revision"], "3");
+        assert!(cleared.get("parent_task_id").is_none());
+
+        // Access control: outsider -> 404, project-granted agent without tasks.update scope -> 403, missing -> 404.
+        let outsider = self
+            .worker(
+                "Edit outsider",
+                &["workspace.read", "agents.session", "tasks.update"],
+                false,
+            )
+            .await;
+        let reader = self
+            .worker(
+                "Edit reader",
+                &["workspace.read", "agents.session", "tasks.read"],
+                false,
+            )
+            .await;
+        self.created(
+            &format!("/projects/{}/grants", self.project),
+            &json!({
+                "principal_id": reader.principal,
+                "authority": {"scopes": ["tasks.read", "tasks.update"]},
+                "reason": "Grant update visibility so bearer ceiling triggers 403 on updateTask",
+            }),
+        )
+        .await;
+        let probe = json!({"expected_revision": "3", "title": "Blocked"});
+        let (status, _, val) = self
+            .call(
+                Some(&outsider.token),
+                patch.clone(),
+                &path,
+                Uuid::new_v4(),
+                &probe,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{val}");
+        assert_eq!(val["error"]["code"], "not_found");
+
+        let (status, _, val) = self
+            .call(
+                Some(&reader.token),
+                patch.clone(),
+                &path,
+                Uuid::new_v4(),
+                &probe,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{val}");
+        assert_eq!(val["error"]["code"], "permission_denied");
+
+        let (status, _, val) = self
+            .call(
+                None,
+                patch.clone(),
+                &format!("/tasks/{}", Uuid::new_v4()),
+                Uuid::new_v4(),
+                &probe,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{val}");
+        assert_eq!(val["error"]["code"], "not_found");
+
+        // Optional ownership fence requires the claiming agent's session to still be open.
+        let owned = self.attempt(worker, "Owned editable task").await;
+        let owned_path = format!("/tasks/{}", owned.task);
+        sqlx::query(
+            "UPDATE aw.agent_sessions SET ended_at = clock_timestamp(), end_reason = 'closed'
+             WHERE workspace_id = $1 AND session_id = $2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(&worker.session).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap();
+        let (status, _, closed_session) = self
+            .call(
+                Some(&worker.token),
+                patch.clone(),
+                &owned_path,
+                Uuid::new_v4(),
+                &json!({
+                    "expected_revision": owned.revision.to_string(),
+                    "ownership": owned.ownership,
+                    "title": "Edited after session closed",
+                }),
+            )
+            .await;
+        assert_eq!(status, conflict, "{closed_session}");
+        assert_eq!(closed_session["error"]["code"], "stale_fence");
+        assert_eq!(self.standing(&owned.task).await.1, owned.revision);
+        sqlx::query(
+            "UPDATE aw.agent_sessions SET ended_at = NULL, end_reason = NULL
+             WHERE workspace_id = $1 AND session_id = $2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(&worker.session).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap();
+        let (status, _, reopened_edit) = self
+            .call(
+                Some(&worker.token),
+                patch,
+                &owned_path,
+                Uuid::new_v4(),
+                &json!({
+                    "expected_revision": owned.revision.to_string(),
+                    "ownership": owned.ownership,
+                    "title": "Edited with open session",
+                }),
+            )
+            .await;
+        assert_eq!(status, ok, "{reopened_edit}");
+        assert_eq!(reopened_edit["revision"], (owned.revision + 1).to_string());
+    }
+
+    async fn retry_task_flows(&self, worker: &Worker) {
+        let post = reqwest::Method::POST;
+        let ok = StatusCode::OK;
+        let conflict = StatusCode::CONFLICT;
+
+        // Fail an owned attempt so the task enters `failed` (revision 3).
+        let attempt = self.attempt(worker, "Retryable failed task").await;
+        let task = attempt.task.clone();
+        let (status, value) = self
+            .post(
+                Some(&worker.token),
+                &format!("/tasks/{task}/fail"),
+                &json!({
+                    "ownership": attempt.ownership,
+                    "expected_revision": "2",
+                    "reason": "Transient failure",
+                }),
+            )
+            .await;
+        assert_eq!(status, ok, "{value}");
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["revision"], "3");
+
+        let retry_path = format!("/tasks/{task}/retry");
+
+        // Unauthenticated POST returns 401 authentication_required.
+        let unauth = self
+            .hub
+            .client
+            .post(format!(
+                "{}/v1/workspaces/{}{retry_path}",
+                self.hub.base, self.workspace
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&ruling(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let unauth_body: Value = unauth.json().await.unwrap();
+        assert_eq!(unauth_body["error"]["code"], "authentication_required");
+
+        // Revision conflict returns 409 revision_conflict.
+        self.refused(None, &retry_path, &ruling(2), conflict, "revision_conflict")
+            .await;
+
+        // Invalid transitions from todo, done, cancelled return 409 invalid_transition.
+        let todo = self.task("Cannot retry todo").await;
+        self.refused(
+            None,
+            &format!("/tasks/{todo}/retry"),
+            &ruling(1),
+            conflict,
+            "invalid_transition",
+        )
+        .await;
+        let done = self.done("Cannot retry done").await;
+        self.refused(
+            None,
+            &format!("/tasks/{done}/retry"),
+            &ruling(5),
+            conflict,
+            "invalid_transition",
+        )
+        .await;
+        let cancelled = self.task("Cannot retry cancelled").await;
+        self.decide(&cancelled, "cancel", 1).await;
+        self.refused(
+            None,
+            &format!("/tasks/{cancelled}/retry"),
+            &ruling(2),
+            conflict,
+            "invalid_transition",
+        )
+        .await;
+
+        // Happy path: failed -> todo, closes recovery package & jobs, emits task.changed.
+        let retry_key = Uuid::new_v4();
+        let retry_body = json!({"expected_revision": "3", "reason": "Retry after fix"});
+        let (status, replay, retried) = self
+            .call(None, post.clone(), &retry_path, retry_key, &retry_body)
+            .await;
+        assert_eq!((status, replay), (ok, false), "{retried}");
+        assert_eq!(retried["status"], "todo");
+        assert_eq!(retried["revision"], "4");
+        assert!(retried.get("result_id").is_none());
+        assert_eq!(self.package(&task).await.0, "closed");
+        assert_eq!(self.recovery_jobs(&task).await, ["cancelled"]);
+        assert!(
+            self.events(retry_key)
+                .await
+                .contains(&"task.changed".to_owned())
+        );
+        assert_eq!(
+            self.audited(retry_key, &task).await,
+            [(
+                "tasks.assign".to_owned(),
+                4,
+                Some("Retry after fix".to_owned())
+            )]
+        );
+
+        // Exact replay returns 200 + Idempotent-Replay: true; collision returns 409.
+        let (status, replay, replayed) = self
+            .call(None, post.clone(), &retry_path, retry_key, &retry_body)
+            .await;
+        assert_eq!((status, replay, replayed), (ok, true, retried));
+        let (status, _, collided) = self
+            .call(
+                None,
+                post.clone(),
+                &retry_path,
+                retry_key,
+                &json!({"expected_revision": "3", "reason": "Other reason"}),
+            )
+            .await;
+        assert_eq!(status, conflict, "{collided}");
+        assert_eq!(collided["error"]["code"], "idempotency_conflict");
+
+        // Failed task with an incomplete predecessor transitions to `waiting_dependency`.
+        let pred = self.task("Incomplete predecessor").await;
+        let dep_attempt = self.attempt(worker, "Failed dependent").await;
+        let dep_task = dep_attempt.task.clone();
+        let (status, value) = self
+            .post(
+                Some(&worker.token),
+                &format!("/tasks/{dep_task}/fail"),
+                &json!({
+                    "ownership": dep_attempt.ownership,
+                    "expected_revision": "2",
+                    "reason": "Failed before dep",
+                }),
+            )
+            .await;
+        assert_eq!(status, ok, "{value}");
+        sqlx::query(
+            "INSERT INTO aw.task_dependencies (
+                workspace_id, task_id, predecessor_task_id, added_by_principal_id, created_at
+             )
+             SELECT workspace_id, $2, $3, created_by_principal_id, clock_timestamp()
+             FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(&dep_task).unwrap())
+        .bind(Uuid::parse_str(&pred).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap();
+        let (status, waiting) = self
+            .post(None, &format!("/tasks/{dep_task}/retry"), &ruling(3))
+            .await;
+        assert_eq!(status, ok, "{waiting}");
+        assert_eq!(waiting["status"], "waiting_dependency");
+        assert_eq!(waiting["revision"], "4");
+
+        // worker_lost with blocked recovery returns 409 recovery_blocked; ready recovery succeeds.
+        let lost_attempt = self.attempt(worker, "Lost task for retry").await;
+        let lost_task = lost_attempt.task.clone();
+        let release_path = format!(
+            "/tasks/{lost_task}/leases/{}/release",
+            lost_attempt.ownership["lease_id"].as_str().unwrap()
+        );
+        let (status, value) = self
+            .post(
+                Some(&worker.token),
+                &release_path,
+                &json!({
+                    "ownership": lost_attempt.ownership,
+                    "expected_revision": "2",
+                    "reason": "Stopping",
+                }),
+            )
+            .await;
+        assert_eq!(status, ok, "{value}");
+        assert_eq!(value["task"]["status"], "worker_lost");
+        let lost_retry = format!("/tasks/{lost_task}/retry");
+        self.refused(None, &lost_retry, &ruling(3), conflict, "recovery_blocked")
+            .await;
+
+        sqlx::query(
+            "UPDATE aw.recovery_packages SET state = 'ready', revision = revision + 1
+             WHERE workspace_id = $1 AND task_id = $2 AND state = 'blocked'",
+        )
+        .bind(self.id())
+        .bind(Uuid::parse_str(&lost_task).unwrap())
+        .execute(self.admin)
+        .await
+        .unwrap();
+        let (status, recovered) = self.post(None, &lost_retry, &ruling(3)).await;
+        assert_eq!(status, ok, "{recovered}");
+        assert_eq!(recovered["status"], "todo");
+        assert_eq!(recovered["revision"], "4");
+
+        // Access control: project-granted agent without tasks.assign scope -> 403, missing -> 404.
+        let reader = self
+            .worker(
+                "Retry reader",
+                &["workspace.read", "agents.session", "tasks.read"],
+                false,
+            )
+            .await;
+        self.created(
+            &format!("/projects/{}/grants", self.project),
+            &json!({
+                "principal_id": reader.principal,
+                "authority": {"scopes": ["tasks.read", "tasks.assign"]},
+                "reason": "Grant assign visibility so bearer ceiling triggers 403 on retryTask",
+            }),
+        )
+        .await;
+        self.refused(
+            Some(&reader.token),
+            &retry_path,
+            &ruling(4),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        self.refused(
+            None,
+            &format!("/tasks/{}/retry", Uuid::new_v4()),
+            &ruling(1),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
     }
 }
 
