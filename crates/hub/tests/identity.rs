@@ -4409,6 +4409,568 @@ impl GrantCheck<'_> {
         .await;
         read(receipt(owner, &raced)).await;
     }
+
+    /// Create and revoke service principals: authority ceilings, caller gates,
+    /// idempotent receipts, optimistic concurrency, cross-workspace concealment,
+    /// and atomic revocation of dependent tokens, project grants, and subscriptions.
+    async fn service_principals(&self, other_workspace: &str) {
+        const ADMIN: &str =
+            "UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid";
+        const OWNER: &str =
+            "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
+
+        let (owner, steward, reader) = (&self.owner, &self.steward, &self.reader);
+        // `rechecks` promotes `steward` to `owner` and leaves that role in place.
+        self.sql(ADMIN, &steward.principal).await;
+        let workspace = Uuid::parse_str(self.workspace).unwrap();
+        let new = Uuid::new_v4;
+        let create = |who: &Person, ws: &str, key: Uuid, body: Value| {
+            self.hub
+                .post(&format!("/v1/workspaces/{ws}/service-principals"))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+        let revoke = |who: &Person, ws: &str, principal: &str, key: Uuid, body: Value| {
+            self.hub
+                .post(&format!(
+                    "/v1/workspaces/{ws}/service-principals/{principal}/revoke"
+                ))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+        let sp_count = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM aw.service_principals WHERE workspace_id = $1",
+            )
+            .bind(workspace)
+            .fetch_one(self.admin)
+            .await
+            .unwrap()
+        };
+
+        let before_count = sp_count().await;
+
+        // 1. Happy path creation with explicitly scoped service authority.
+        let create_key = new();
+        let scopes = json!(["tasks.read", "git.report", "integrations.report"]);
+        let create_body = json!({
+            "name": "ci-reporter",
+            "authority": { "scopes": scopes },
+        });
+        let created_resp = create(owner, self.workspace, create_key, create_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert!(created_resp.headers().get("idempotent-replay").is_none());
+        let created = json_ok(created_resp, StatusCode::CREATED).await;
+        let obj = created.as_object().unwrap();
+        assert_eq!(obj.len(), 5);
+        let service_id = created["principal_id"].as_str().unwrap().to_owned();
+        let service_uuid = Uuid::parse_str(&service_id).unwrap();
+        assert_eq!(created["name"], "ci-reporter");
+        assert_eq!(created["revision"], "1");
+        assert_eq!(created["status"], "active");
+        assert_eq!(created["authority"], json!({ "scopes": scopes }));
+        assert_eq!(sp_count().await, before_count + 1);
+
+        // Persisted cleanly in both `aw.principals` and `aw.service_principals`.
+        let persisted: (String, bool, bool, bool, String, Value, i64) = sqlx::query_as(
+            "SELECT p.kind, p.user_id IS NULL, p.owner_principal_id IS NULL,
+                    p.disabled_at IS NULL, sp.name, sp.permission_ceiling, sp.revision::bigint
+             FROM aw.principals p
+             JOIN aw.service_principals sp
+               ON sp.workspace_id = p.workspace_id AND sp.principal_id = p.principal_id
+             WHERE p.workspace_id = $1 AND p.principal_id = $2",
+        )
+        .bind(workspace)
+        .bind(service_uuid)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            persisted,
+            (
+                "service".to_owned(),
+                true,
+                true,
+                true,
+                "ci-reporter".to_owned(),
+                json!({ "scopes": scopes }),
+                1
+            )
+        );
+
+        // Receipt, audit, and outbox event recorded atomically.
+        let op_resp = self
+            .hub
+            .get(&format!(
+                "/v1/workspaces/{}/operations/{create_key}",
+                self.workspace
+            ))
+            .header("Cookie", &owner.cookie)
+            .send()
+            .await
+            .unwrap();
+        let op = json_ok(op_resp, StatusCode::OK).await;
+        assert_eq!(op["operation_type"], "createServicePrincipal");
+        assert_eq!(op["status"], "committed");
+        let created_trail: (String, Value, String, String) = sqlx::query_as(
+            "SELECT e.event_type, e.payload, a.action, a.result
+             FROM aw.outbox_events e
+             JOIN aw.audit_records a
+               ON a.workspace_id = e.workspace_id AND a.operation_id = e.operation_id
+             WHERE e.workspace_id = $1 AND e.operation_id = $2",
+        )
+        .bind(workspace)
+        .bind(create_key)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            created_trail,
+            (
+                "credential.changed".to_owned(),
+                json!({ "change": "created" }),
+                "credentials.manage".to_owned(),
+                "succeeded".to_owned()
+            )
+        );
+
+        // 2. Idempotency replay, key conflict, and missing Idempotency-Key.
+        let replayed_resp = create(owner, self.workspace, create_key, create_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            replayed_resp
+                .headers()
+                .get("idempotent-replay")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let replayed = json_ok(replayed_resp, StatusCode::CREATED).await;
+        assert_eq!(replayed, created);
+        assert_eq!(sp_count().await, before_count + 1);
+
+        let conflict_resp = create(
+            owner,
+            self.workspace,
+            create_key,
+            json!({ "name": "other-name", "authority": { "scopes": ["tasks.read"] } }),
+        )
+        .send()
+        .await
+        .unwrap();
+        json_error(conflict_resp, StatusCode::CONFLICT, "idempotency_conflict").await;
+
+        let missing_key_resp = self
+            .hub
+            .post(&format!(
+                "/v1/workspaces/{}/service-principals",
+                self.workspace
+            ))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &owner.cookie)
+            .header("X-AW-CSRF", &owner.csrf)
+            .json(&json!({ "name": "no-key", "authority": { "scopes": [] } }))
+            .send()
+            .await
+            .unwrap();
+        json_error(
+            missing_key_resp,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_required",
+        )
+        .await;
+
+        // 3. Empty scopes is valid (zero authority).
+        let empty_resp = create(
+            owner,
+            self.workspace,
+            new(),
+            json!({ "name": "idle-service", "authority": { "scopes": [] } }),
+        )
+        .send()
+        .await
+        .unwrap();
+        let second = json_ok(empty_resp, StatusCode::CREATED).await;
+        let second_id = second["principal_id"].as_str().unwrap().to_owned();
+        assert_eq!(second["authority"], json!({ "scopes": [] }));
+        assert_eq!(sp_count().await, before_count + 2);
+
+        // 4. Malformed / unsupported authority and request fields return 400.
+        let some_id = Uuid::new_v4().to_string();
+        for bad_body in [
+            json!({ "name": "", "authority": { "scopes": [] } }),
+            json!({ "name": "x", "authority": { "scopes": ["tasks.read"], "project_ids": [some_id] } }),
+            json!({ "name": "x", "authority": { "scopes": ["tasks.read"], "task_ids": [some_id] } }),
+            json!({ "name": "x", "authority": { "scopes": ["tasks.read"], "resource_prefixes": ["src/"] } }),
+            json!({ "name": "x", "authority": { "scopes": ["tasks.read", "tasks.read"] } }),
+            json!({ "name": "x", "authority": { "scopes": ["Tasks.Read"] } }),
+            json!({ "name": "x", "authority": { "scopes": [""] } }),
+            json!({ "name": "x", "authority": { "scopes": [] }, "extra": true }),
+        ] {
+            let resp = create(owner, self.workspace, new(), bad_body)
+                .send()
+                .await
+                .unwrap();
+            json_error(resp, StatusCode::BAD_REQUEST, "invalid_request").await;
+        }
+        assert_eq!(sp_count().await, before_count + 2);
+
+        // 5. Privilege escalation / authority ceiling refusals return 403.
+        for forbidden_scope in [
+            "credentials.manage",
+            "members.manage",
+            "workspace.manage",
+            "projects.manage",
+            "integrations.manage",
+            "session.self",
+            "workspace.create",
+            "agents.register",
+            "agents.spawn",
+            "agents.session",
+            "tasks.cancel",
+            "artifacts.delete",
+            "tasks.review",
+            "audit.read",
+            "events.redrive",
+            "secrets.read",
+            "unknown.scope",
+        ] {
+            let resp = create(
+                owner,
+                self.workspace,
+                new(),
+                json!({
+                    "name": "escalated",
+                    "authority": { "scopes": ["tasks.read", forbidden_scope] },
+                }),
+            )
+            .send()
+            .await
+            .unwrap();
+            json_error(resp, StatusCode::FORBIDDEN, "permission_denied").await;
+        }
+        assert_eq!(sp_count().await, before_count + 2);
+
+        // 6. Unauthorized callers (Admin, Member, Bearer tokens) are refused with 403;
+        //    cross-workspace non-member gets 404.
+        let valid_create = json!({ "name": "unauth", "authority": { "scopes": ["tasks.read"] } });
+        for caller in [steward, reader] {
+            let resp = create(caller, self.workspace, new(), valid_create.clone())
+                .send()
+                .await
+                .unwrap();
+            json_error(resp, StatusCode::FORBIDDEN, "permission_denied").await;
+        }
+        let owner_bearer = self
+            .bearer(owner, &owner.principal, "credentials.manage")
+            .await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let bearer_create = self
+            .hub
+            .post(&format!(
+                "/v1/workspaces/{}/service-principals",
+                self.workspace
+            ))
+            .bearer_auth(&owner_bearer)
+            .header("Idempotency-Key", new().to_string())
+            .json(&valid_create)
+            .send()
+            .await
+            .unwrap();
+        json_error(bearer_create, StatusCode::FORBIDDEN, "permission_denied").await;
+
+        let cross_ws_create = create(steward, other_workspace, new(), valid_create)
+            .send()
+            .await
+            .unwrap();
+        json_error(cross_ws_create, StatusCode::NOT_FOUND, "not_found").await;
+        assert_eq!(sp_count().await, before_count + 2);
+
+        // 7. Attach real dependent authority (bearer token, project grant, subscription)
+        //    and prove revocation atomically invalidates all of them.
+        let raw_token_bytes = random_key();
+        let service_token: String = raw_token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mut sha = Sha256::new();
+        sha.update(b"aw/bearer/v1\0");
+        sha.update(raw_token_bytes);
+        let token_digest: [u8; 32] = sha.finalize().into();
+        let service_token_id = new();
+        sqlx::query(
+            "INSERT INTO aw.api_tokens (
+                workspace_id, api_token_id, principal_id, issued_by_principal_id,
+                secret_hash, permission_ceiling, created_at, expires_at
+             ) VALUES (
+                $1, $2, $3, $4::uuid, $5, $6, clock_timestamp(),
+                clock_timestamp() + interval '1 day'
+             )",
+        )
+        .bind(workspace)
+        .bind(service_token_id)
+        .bind(service_uuid)
+        .bind(&owner.principal)
+        .bind(token_digest.as_slice())
+        .bind(json!({ "scopes": ["workspace.read"] }))
+        .execute(self.admin)
+        .await
+        .unwrap();
+
+        let project_id = self.project(owner, "restricted").await;
+        let grant_id = self
+            .granted(self.grant(owner, &project_id, &service_id, READ))
+            .await;
+        let sub_id = new();
+        sqlx::query(
+            "INSERT INTO aw.subscriptions (
+                workspace_id, subscription_id, subscriber_principal_id,
+                event_scope, revision, created_at
+             ) VALUES ($1, $2, $3, 'selected', 1, clock_timestamp())",
+        )
+        .bind(workspace)
+        .bind(sub_id)
+        .bind(service_uuid)
+        .execute(self.admin)
+        .await
+        .unwrap();
+
+        // Service bearer token authenticates before revocation.
+        let live_check = self
+            .hub
+            .get("/v1/workspaces")
+            .bearer_auth(&service_token)
+            .send()
+            .await
+            .unwrap();
+        json_ok(live_check, StatusCode::OK).await;
+
+        let epoch_before = self.epoch().await;
+        let revoke_key = new();
+        let revoke_body = json!({ "expected_revision": "1", "reason": "decommissioned" });
+        let revoked_resp = revoke(
+            owner,
+            self.workspace,
+            &service_id,
+            revoke_key,
+            revoke_body.clone(),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(revoked_resp.headers().get("idempotent-replay").is_none());
+        let revoked = json_ok(revoked_resp, StatusCode::OK).await;
+        assert_eq!(revoked["principal_id"], service_id);
+        assert_eq!(revoked["name"], "ci-reporter");
+        assert_eq!(revoked["revision"], "2");
+        assert_eq!(revoked["status"], "revoked");
+        assert_eq!(revoked["authority"], json!({ "scopes": scopes }));
+        assert!(self.epoch().await > epoch_before);
+
+        // Service bearer token is immediately rejected after revocation.
+        let dead_check = self
+            .hub
+            .get("/v1/workspaces")
+            .bearer_auth(&service_token)
+            .send()
+            .await
+            .unwrap();
+        json_error(dead_check, StatusCode::UNAUTHORIZED, "invalid_credential").await;
+
+        // DB confirms disabled principal, revision 2, revoked token, revoked grant, ended subscription.
+        let db_revoked: (bool, i64, bool, bool, bool) = sqlx::query_as(
+            "SELECT (SELECT disabled_at IS NOT NULL FROM aw.principals
+                     WHERE workspace_id = $1 AND principal_id = $2),
+                    (SELECT revision::bigint FROM aw.service_principals
+                     WHERE workspace_id = $1 AND principal_id = $2),
+                    (SELECT revoked_at IS NOT NULL FROM aw.api_tokens
+                     WHERE workspace_id = $1 AND api_token_id = $3),
+                    (SELECT revoked_at IS NOT NULL FROM aw.project_grants
+                     WHERE workspace_id = $1 AND grant_id = $4::uuid),
+                    (SELECT ended_at IS NOT NULL FROM aw.subscriptions
+                     WHERE workspace_id = $1 AND subscription_id = $5)",
+        )
+        .bind(workspace)
+        .bind(service_uuid)
+        .bind(service_token_id)
+        .bind(&grant_id)
+        .bind(sub_id)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(db_revoked, (true, 2, true, true, true));
+
+        let revoked_trail: (String, Value, Option<String>, i64) = sqlx::query_as(
+            "SELECT e.event_type, e.payload, a.reason, a.target_version::bigint
+             FROM aw.outbox_events e
+             JOIN aw.audit_records a
+               ON a.workspace_id = e.workspace_id AND a.operation_id = e.operation_id
+             WHERE e.workspace_id = $1 AND e.operation_id = $2",
+        )
+        .bind(workspace)
+        .bind(revoke_key)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            revoked_trail,
+            (
+                "credential.changed".to_owned(),
+                json!({ "change": "invalidated" }),
+                Some("decommissioned".to_owned()),
+                2
+            )
+        );
+
+        // 8. Revoke idempotency replay & key conflict.
+        let revoke_replay = revoke(owner, self.workspace, &service_id, revoke_key, revoke_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            revoke_replay
+                .headers()
+                .get("idempotent-replay")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(json_ok(revoke_replay, StatusCode::OK).await, revoked);
+
+        let revoke_key_conflict = revoke(
+            owner,
+            self.workspace,
+            &service_id,
+            revoke_key,
+            json!({ "expected_revision": "1", "reason": "different reason" }),
+        )
+        .send()
+        .await
+        .unwrap();
+        json_error(
+            revoke_key_conflict,
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+        )
+        .await;
+
+        // 9. Revision conflict, already-revoked, missing, cross-workspace, and non-service IDs.
+        let wrong_rev = revoke(
+            owner,
+            self.workspace,
+            &second_id,
+            new(),
+            json!({ "expected_revision": "2", "reason": "stale" }),
+        )
+        .send()
+        .await
+        .unwrap();
+        json_error(wrong_rev, StatusCode::CONFLICT, "revision_conflict").await;
+
+        let stale_revoked = revoke(
+            owner,
+            self.workspace,
+            &service_id,
+            new(),
+            json!({ "expected_revision": "1", "reason": "repeat stale" }),
+        )
+        .send()
+        .await
+        .unwrap();
+        json_error(stale_revoked, StatusCode::CONFLICT, "revision_conflict").await;
+
+        let already_revoked = revoke(
+            owner,
+            self.workspace,
+            &service_id,
+            new(),
+            json!({ "expected_revision": "2", "reason": "repeat current" }),
+        )
+        .send()
+        .await
+        .unwrap();
+        json_error(already_revoked, StatusCode::CONFLICT, "invalid_transition").await;
+
+        for (ws, target) in [
+            (self.workspace, Uuid::new_v4().to_string()),
+            (self.workspace, owner.principal.clone()),
+            (other_workspace, second_id.clone()),
+        ] {
+            let resp = revoke(
+                owner,
+                ws,
+                &target,
+                new(),
+                json!({ "expected_revision": "1", "reason": "missing" }),
+            )
+            .send()
+            .await
+            .unwrap();
+            json_error(resp, StatusCode::NOT_FOUND, "not_found").await;
+        }
+
+        // 10. Unauthorized callers and concurrent role demotion cannot revoke.
+        for caller in [steward, reader] {
+            let resp = revoke(
+                caller,
+                self.workspace,
+                &second_id,
+                new(),
+                json!({ "expected_revision": "1", "reason": "unauth" }),
+            )
+            .send()
+            .await
+            .unwrap();
+            json_error(resp, StatusCode::FORBIDDEN, "permission_denied").await;
+        }
+        let bearer_revoke = self
+            .hub
+            .post(&format!(
+                "/v1/workspaces/{}/service-principals/{second_id}/revoke",
+                self.workspace
+            ))
+            .bearer_auth(&owner_bearer)
+            .header("Idempotency-Key", new().to_string())
+            .json(&json!({ "expected_revision": "1", "reason": "bearer" }))
+            .send()
+            .await
+            .unwrap();
+        json_error(bearer_revoke, StatusCode::FORBIDDEN, "permission_denied").await;
+
+        // `rechecks` revokes `peer` as a member. Use the still-active `steward`.
+        // Demoting `steward` from owner to admin while its revoke waits for the clock refuses it.
+        self.sql(OWNER, &steward.principal).await;
+        let raced = self
+            .race(
+                revoke(
+                    steward,
+                    self.workspace,
+                    &second_id,
+                    new(),
+                    json!({ "expected_revision": "1", "reason": "raced" }),
+                ),
+                Some((ADMIN, &steward.principal)),
+            )
+            .await;
+        json_error(raced, StatusCode::FORBIDDEN, "permission_denied").await;
+        let still_active: bool = sqlx::query_scalar(
+            "SELECT disabled_at IS NULL FROM aw.principals
+             WHERE workspace_id = $1 AND principal_id = $2::uuid",
+        )
+        .bind(workspace)
+        .bind(&second_id)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert!(still_active);
+    }
 }
 
 #[tokio::test]
@@ -7428,6 +7990,7 @@ async fn identity_auth_acl_and_revocation() {
     check.inbox_ack().await;
     check.subscriptions().await;
     check.workspace_receipts(&owner_password).await;
+    check.service_principals(&workspace_b).await;
     check.owners().await;
 
     let _ = member_id;
