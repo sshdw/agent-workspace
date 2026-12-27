@@ -2468,7 +2468,7 @@ paths:
       operationId: redriveDeadLetter
       summary: Retry delivery with current authorization and stable event identity
       x-required-permissions: [events.redrive]
-      x-error-codes: [revision_conflict, invalid_transition]
+      x-error-codes: [revision_conflict, invalid_transition, external_outcome_unknown]
       security: [{hubBearer: []}, {webSession: [], webCsrf: []}]
       parameters: [*ParametersContractVersion, *ParametersIdempotencyKey]
       responses:
@@ -3199,7 +3199,7 @@ paths:
   /v1/workspaces/{workspace_id}/timeline:
     get:
       operationId: listTimeline
-      summary: Read actor and target projections for authorized significant actions
+      summary: Read the ACL-filtered activity projection; distinct from the audit log
       x-required-permissions: [events.read]
       x-error-codes: [cursor_invalid, cursor_expired, scope_changed]
       security: [{hubBearer: []}, {webSession: []}]
@@ -3208,7 +3208,7 @@ paths:
         '200':
           description: Success
           headers: {X-Request-ID: *HeadersRequestId, X-AW-Version: *HeadersContractVersion, Cache-Control: *HeadersNoStore}
-          content: {application/json: {schema: {$ref: ./schemas/api.schema.json#/$defs/AuditRecordPage}}}
+          content: {application/json: {schema: {$ref: ./schemas/api.schema.json#/$defs/TimelineRecordPage}}}
         '400': *ResponsesError400
         '401': *ResponsesError401
         '403': *ResponsesError403
@@ -3245,7 +3245,7 @@ paths:
   /v1/workspaces/{workspace_id}/audit/export:
     get:
       operationId: exportAudit
-      summary: Export authorized audit rows using cursor pagination
+      summary: Export the same authorized audit projection as listAudit; the export is audited
       x-required-permissions: [audit.read]
       x-error-codes: [cursor_invalid, cursor_expired, scope_changed]
       security: [{hubBearer: []}, {webSession: []}]
@@ -3662,7 +3662,7 @@ paths:
         '503': *ResponsesError503
     post:
       operationId: requestAgentControl
-      summary: Record an authorized process request under a verified capability
+      summary: Record an authorized process request under a verified capability; unverified controls return unsupported
       x-required-permissions: [agents.control]
       x-error-codes: [capability_unsupported, capability_unavailable, invalid_reference]
       security: [{hubBearer: []}, {webSession: [], webCsrf: []}]
