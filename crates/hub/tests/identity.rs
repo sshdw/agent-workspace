@@ -6005,7 +6005,7 @@ async fn identity_auth_acl_and_revocation() {
     json_error(
         hub.get(&integrations_url).send().await.unwrap(),
         StatusCode::UNAUTHORIZED,
-        "unauthenticated",
+        "authentication_required",
     )
     .await;
     json_error(
