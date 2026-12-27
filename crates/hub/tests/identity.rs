@@ -5873,6 +5873,184 @@ async fn identity_auth_acl_and_revocation() {
         "cursor_invalid",
     )
     .await;
+    // Inserted directly: integration registration has no write route yet.
+    let integrations_url = format!("/v1/workspaces/{workspace_a}/integrations");
+    let other_integrations_url = format!("/v1/workspaces/{workspace_b}/integrations");
+    let empty_response = read(integrations_url.clone()).await;
+    assert_eq!(empty_response.status(), StatusCode::OK);
+    assert_eq!(
+        empty_response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(empty_response.headers().get("x-request-id").is_some());
+    assert!(empty_response.headers().get("x-aw-version").is_some());
+    let empty_body: Value = empty_response.json().await.unwrap();
+    assert_eq!(empty_body, json!({"items": [], "next_cursor": null}));
+    let mut integration_ids = [Uuid::new_v4(), Uuid::new_v4()];
+    integration_ids.sort();
+    let other_integration = Uuid::new_v4();
+    let valid_manifest = json!({
+        "selected_version": "1.0",
+        "capabilities": {
+            "runner.exec": {
+                "status": "available",
+                "permitted": true
+            }
+        },
+        "deployment_incarnation": INCARNATION,
+    });
+    sqlx::query(
+        "INSERT INTO aw.integrations (
+            workspace_id, integration_id, managed_by_principal_id, name, kind, status,
+            client_version, capability_manifest, revision, created_at, last_seen_at, status_reason
+         ) VALUES ($1::uuid, $2, $3::uuid, 'minimal-runner', 'runner', 'unknown',
+                   NULL, '{}'::jsonb, 1, clock_timestamp(), NULL, NULL)",
+    )
+    .bind(workspace_a.as_str())
+    .bind(integration_ids[0])
+    .bind(agent_id.as_str())
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.integrations (
+            workspace_id, integration_id, managed_by_principal_id, name, kind, status,
+            client_version, capability_manifest, revision, created_at, last_seen_at, status_reason
+         ) VALUES ($1::uuid, $2, $3::uuid, 'full-adapter', 'adapter', 'degraded',
+                   '0.4.1', $4::jsonb, 2, clock_timestamp() - interval '1 minute',
+                   clock_timestamp(), 'heartbeat timeout')",
+    )
+    .bind(workspace_a.as_str())
+    .bind(integration_ids[1])
+    .bind(agent_id.as_str())
+    .bind(valid_manifest.to_string())
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.integrations (
+            workspace_id, integration_id, managed_by_principal_id, name, kind, status,
+            capability_manifest, revision, created_at
+         ) VALUES ($1::uuid, $2, (SELECT principal_id FROM aw.principals WHERE workspace_id = $1::uuid LIMIT 1),
+                   'other-ws-connector', 'git_connector', 'active', '{}'::jsonb, 1, clock_timestamp())",
+    )
+    .bind(workspace_b.as_str())
+    .bind(other_integration)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let int_first = json_ok(
+        read(format!("{integrations_url}?limit=1")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(int_first["items"].as_array().unwrap().len(), 1);
+    let first_item = &int_first["items"][0];
+    assert_eq!(first_item["integration_id"], json!(integration_ids[0]));
+    assert_eq!(first_item["name"], "minimal-runner");
+    assert_eq!(first_item["revision"], "1");
+    assert_eq!(first_item["kind"], "runner");
+    assert_eq!(first_item["status"], "unknown");
+    assert_eq!(
+        first_item["capabilities"],
+        json!({
+            "selected_version": "1.0",
+            "capabilities": {},
+            "deployment_incarnation": INCARNATION,
+        })
+    );
+    assert!(first_item.get("version").is_none());
+    assert!(first_item.get("last_seen_at").is_none());
+    assert!(first_item.get("reason").is_none());
+    assert!(first_item.get("managed_by_principal_id").is_none());
+    let int_next = int_first["next_cursor"].as_str().unwrap();
+    let int_last = json_ok(
+        read(format!("{integrations_url}?limit=1&page_cursor={int_next}")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(int_last["next_cursor"].is_null());
+    let second_item = &int_last["items"][0];
+    assert_eq!(second_item["integration_id"], json!(integration_ids[1]));
+    assert_eq!(second_item["name"], "full-adapter");
+    assert_eq!(second_item["revision"], "2");
+    assert_eq!(second_item["kind"], "adapter");
+    assert_eq!(second_item["status"], "degraded");
+    assert_eq!(second_item["version"], "0.4.1");
+    assert!(second_item["last_seen_at"].is_string());
+    assert_eq!(second_item["reason"], "heartbeat timeout");
+    assert_eq!(second_item["capabilities"], valid_manifest);
+    assert!(second_item.get("managed_by_principal_id").is_none());
+    let tampered = format!(
+        "{}{}",
+        &int_next[..int_next.len() - 1],
+        if int_next.ends_with('0') { "1" } else { "0" }
+    );
+    json_error(
+        read(format!("{integrations_url}?limit=1&page_cursor={tampered}")).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    for request in [
+        hub.get(&integrations_url).bearer_auth(&rotating_token),
+        hub.get(&integrations_url).header("Cookie", &member_cookie),
+    ] {
+        let listed = json_ok(request.send().await.unwrap(), StatusCode::OK).await;
+        assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    }
+    json_error(
+        hub.get(&integrations_url).send().await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated",
+    )
+    .await;
+    json_error(
+        hub.get(&integrations_url)
+            .bearer_auth(selfread)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    for request in [
+        hub.get(&other_integrations_url)
+            .bearer_auth(&rotating_token),
+        hub.get(&other_integrations_url)
+            .header("Cookie", &member_cookie),
+    ] {
+        json_error(
+            request.send().await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    for query in [
+        "limit=0",
+        "limit=201",
+        "limit=",
+        "limit=1&limit=1",
+        "project_id=00000000-0000-4000-8000-000000000000",
+    ] {
+        json_error(
+            read(format!("{integrations_url}?{query}")).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    json_error(
+        read(format!("{integrations_url}?page_cursor=not-a-real-cursor")).await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
     // Inserted directly, since `subscribe` refuses the rows that the list has to omit.
     let subscriptions_url = format!("/v1/workspaces/{workspace_a}/subscriptions");
     let open_project = Uuid::new_v4();

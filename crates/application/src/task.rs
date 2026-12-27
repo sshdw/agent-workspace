@@ -285,6 +285,7 @@ pub enum TaskCollection {
         project_id: Option<[u8; 16]>,
     },
     Groups,
+    Integrations,
     Subscriptions,
     Messages {
         project_id: Option<[u8; 16]>,
