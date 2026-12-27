@@ -3268,19 +3268,27 @@ impl OwnedTransitions<'_> {
         assert_eq!(cleared["revision"], "3");
         assert!(cleared.get("parent_task_id").is_none());
 
-        // Access control: outsider -> 404, read-only project agent -> 403, missing -> 404.
+        // Access control: outsider -> 404, project-granted agent without tasks.update scope -> 403, missing -> 404.
         let outsider = self
-            .worker("Edit outsider", &["workspace.read", "tasks.update"], false)
+            .worker(
+                "Edit outsider",
+                &["workspace.read", "agents.session", "tasks.update"],
+                false,
+            )
             .await;
         let reader = self
-            .worker("Edit reader", &["workspace.read", "tasks.read"], false)
+            .worker(
+                "Edit reader",
+                &["workspace.read", "agents.session", "tasks.read"],
+                false,
+            )
             .await;
         self.created(
             &format!("/projects/{}/grants", self.project),
             &json!({
                 "principal_id": reader.principal,
-                "authority": {"scopes": ["tasks.read"]},
-                "reason": "Read-only grant for updateTask 403 check",
+                "authority": {"scopes": ["tasks.read", "tasks.update"]},
+                "reason": "Grant update visibility so bearer ceiling triggers 403 on updateTask",
             }),
         )
         .await;
@@ -3570,16 +3578,20 @@ impl OwnedTransitions<'_> {
         assert_eq!(recovered["status"], "todo");
         assert_eq!(recovered["revision"], "4");
 
-        // Access control: read-only project agent -> 403, missing -> 404.
+        // Access control: project-granted agent without tasks.assign scope -> 403, missing -> 404.
         let reader = self
-            .worker("Retry reader", &["workspace.read", "tasks.read"], false)
+            .worker(
+                "Retry reader",
+                &["workspace.read", "agents.session", "tasks.read"],
+                false,
+            )
             .await;
         self.created(
             &format!("/projects/{}/grants", self.project),
             &json!({
                 "principal_id": reader.principal,
-                "authority": {"scopes": ["tasks.read"]},
-                "reason": "Read-only grant for retryTask 403 check",
+                "authority": {"scopes": ["tasks.read", "tasks.assign"]},
+                "reason": "Grant assign visibility so bearer ceiling triggers 403 on retryTask",
             }),
         )
         .await;
