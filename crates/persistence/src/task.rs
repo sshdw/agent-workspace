@@ -15,8 +15,8 @@ use aw_application::{
         ListReady, ListTaskLocks, MarkInbox, Negotiate, OverrideConflict, Proof, ProofClass,
         PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease,
         ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask, RetryTask, ReviewPolicy,
-        SaveCheckpoint, StartTask, Subscribe, TaskConflict, TaskDecision, TaskFailure, TaskOutcome,
-        TaskStore, UnblockTask, Unsubscribe, UpdateTask, check_versions,
+        SaveCheckpoint, SendMessage, StartTask, Subscribe, TaskConflict, TaskDecision, TaskFailure,
+        TaskOutcome, TaskStore, UnblockTask, Unsubscribe, UpdateTask, check_versions,
     },
 };
 use aw_domain::{
@@ -2753,6 +2753,10 @@ impl TaskStore for TaskAdapter {
 
     async fn mark_inbox(&self, command: MarkInbox) -> Result<TaskOutcome, TaskFailure> {
         pages::mark_inbox(&self.pool, command).await
+    }
+
+    async fn send_message(&self, command: SendMessage) -> Result<TaskOutcome, TaskFailure> {
+        pages::send_message(&self.pool, command).await
     }
 }
 

@@ -71,7 +71,8 @@ impl Role {
             | Action::GitManage
             | Action::TasksReview
             | Action::TasksApprove
-            | Action::RecoveryReconcile => {
+            | Action::RecoveryReconcile
+            | Action::MessagesWrite => {
                 matches!(self, Self::Owner | Self::Admin | Self::Member)
             }
             Action::TasksPause

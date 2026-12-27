@@ -7,11 +7,12 @@ use aw_application::{
     task::{
         AcquireTaskLocks, AssignTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask,
         EventPoll, EventScope, EventSnapshot, HandoffTask, HoldTask, InboxMark, ListConflicts,
-        ListReady, ListTaskLocks, ListTaskPage, MarkInbox, Negotiate, OverrideConflict, Proof,
-        ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask,
-        ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies, ResourceDeclaration,
-        ResumeTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, SubscriptionTarget,
-        TaskCollection, TaskFailure, TaskOutcome, TaskStore, Unsubscribe,
+        ListReady, ListTaskLocks, ListTaskPage, MarkInbox, MessageReference, MessageScope,
+        Negotiate, OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation,
+        ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease,
+        ReplaceDependencies, ResourceDeclaration, ResumeTask, ReviewPolicy, SaveCheckpoint,
+        SendMessage, StartTask, Subscribe, SubscriptionTarget, TaskCollection, TaskFailure,
+        TaskOutcome, TaskStore, Unsubscribe,
     },
 };
 use aw_domain::ownership::Ownership;
@@ -49,7 +50,10 @@ pub fn routes() -> Router<health::HubState> {
             "/v1/workspaces/{workspace_id}/inbox/{inbox_item_id}/ack",
             post(ack_inbox_event),
         )
-        .route("/v1/workspaces/{workspace_id}/messages", get(list_messages))
+        .route(
+            "/v1/workspaces/{workspace_id}/messages",
+            get(list_messages).post(send_message),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/messages/{message_id}",
             get(get_message),
@@ -1498,6 +1502,121 @@ async fn list_messages(
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Messages)));
     list_page(&state, &headers, &uri, ids).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageRefBody {
+    kind: String,
+    id: Uuid,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageScopeBody {
+    kind: String,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    task_id: Option<Uuid>,
+    #[serde(default)]
+    recipient_ids: Vec<Uuid>,
+    #[serde(default)]
+    group_ids: Vec<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageWriteBody {
+    scope: MessageScopeBody,
+    kind: String,
+    body: String,
+    #[serde(default)]
+    reply_to_id: Option<Uuid>,
+    #[serde(default)]
+    mentions: Vec<MessageRefBody>,
+    #[serde(default)]
+    related: Vec<MessageRefBody>,
+}
+
+fn message_reference(body: MessageRefBody) -> Result<MessageReference, TaskFailure> {
+    Ok(MessageReference {
+        kind: body.kind,
+        id: *body.id.as_bytes(),
+        project_id: body.project_id.map(|id| *id.as_bytes()),
+        revision: body.revision.as_deref().map(parse_revision).transpose()?,
+    })
+}
+
+async fn send_message(
+    State(state): State<health::HubState>,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let body: MessageWriteBody = match artifact::object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let mentions = match body
+        .mentions
+        .into_iter()
+        .map(message_reference)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let related = match body
+        .related
+        .into_iter()
+        .map(message_reference)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(value) => value,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .send_message(SendMessage {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                scope: MessageScope {
+                    kind: body.scope.kind,
+                    project_id: body.scope.project_id.map(|id| *id.as_bytes()),
+                    task_id: body.scope.task_id.map(|id| *id.as_bytes()),
+                    recipient_ids: body
+                        .scope
+                        .recipient_ids
+                        .into_iter()
+                        .map(|id| *id.as_bytes())
+                        .collect(),
+                    group_ids: body
+                        .scope
+                        .group_ids
+                        .into_iter()
+                        .map(|id| *id.as_bytes())
+                        .collect(),
+                },
+                kind: body.kind,
+                body: body.body,
+                reply_to_id: body.reply_to_id.map(|id| *id.as_bytes()),
+                mentions,
+                related,
+            })
+            .await,
+    )
 }
 
 async fn get_message(

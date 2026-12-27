@@ -123,6 +123,55 @@ pub(super) async fn project(
     Ok(bound.finish(items, if more { last.as_ref() } else { None }))
 }
 
+/// The same document `getMessage` would return, if this caller may see it now.
+pub(super) async fn visible_document(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    access: &Access,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+    message_id: Uuid,
+) -> Result<Option<Value>, TaskFailure> {
+    let mut authority =
+        Hmac::<Sha256>::new_from_slice(&[0; 32]).map_err(|_| TaskFailure::Unavailable)?;
+    let [projects, task_projects, message_projects, _] =
+        communication::scopes(tx, workspace, access, at, deadline, &mut authority).await?;
+    let groups: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT m.group_id FROM aw.workspace_group_members m
+         JOIN aw.workspace_groups g USING(workspace_id,group_id)
+         WHERE m.workspace_id=$1 AND m.principal_id=$2 AND g.archived_at IS NULL ORDER BY m.group_id",
+    )
+    .bind(workspace)
+    .bind(access.principal_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let rows = sqlx::query(MESSAGES)
+        .bind(workspace)
+        .bind(access.principal_id)
+        .bind(access.allows(Action::WorkspaceRead))
+        .bind(&projects)
+        .bind(&task_projects)
+        .bind(&message_projects)
+        .bind(&groups)
+        .bind(Some(message_id))
+        .bind(None::<Uuid>)
+        .bind(None::<Uuid>)
+        .bind(None::<OffsetDateTime>)
+        .bind(None::<OffsetDateTime>)
+        .bind(None::<OffsetDateTime>)
+        .bind(None::<Uuid>)
+        .bind(false)
+        .bind(1_i64)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    rows.first()
+        .map(document)
+        .transpose()
+        .map(|row| row.map(|(_, _, item)| item))
+}
+
 // The contract's `date-time` pattern: UTC with `Z`, at most microseconds.
 fn time_bound(value: &str) -> Result<OffsetDateTime, TaskFailure> {
     if value.len() > 27 || value.as_bytes().get(10) != Some(&b'T') || !value.ends_with('Z') {

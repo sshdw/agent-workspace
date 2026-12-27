@@ -88,6 +88,7 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::InboxRead
         | Action::InboxAck
         | Action::MessagesRead
+        | Action::MessagesWrite
         | Action::SubscriptionsManage
         | Action::ResourcesRead
         | Action::ResourcesDeclare
@@ -208,6 +209,7 @@ fn service_scope_allowed(caller_role: Role, scope: &str) -> bool {
                 | Action::InboxRead
                 | Action::InboxAck
                 | Action::MessagesRead
+                | Action::MessagesWrite
                 | Action::SubscriptionsManage
                 | Action::ResourcesRead
                 | Action::ResourcesDeclare
@@ -224,10 +226,7 @@ fn service_scope_allowed(caller_role: Role, scope: &str) -> bool {
         );
     }
     // Contracted service-eligible scopes whose routes are not yet represented in `Action`.
-    matches!(
-        scope,
-        "integrations.report" | "messages.write" | "recovery.salvage"
-    )
+    matches!(scope, "integrations.report" | "recovery.salvage")
 }
 
 fn role_decision(role: Option<Role>, action: Action) -> Decision {

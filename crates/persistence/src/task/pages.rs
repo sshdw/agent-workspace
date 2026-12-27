@@ -9,12 +9,14 @@ mod integrations;
 mod messages;
 mod recovery;
 mod search;
+mod send_message;
 mod subscriptions;
 
 use super::{disclosure::action_list_only, *};
 use aw_application::task::{ListTaskPage, TaskCollection};
 
 pub(super) use communication::mark as mark_inbox;
+pub(super) use send_message::send as send_message;
 pub(super) use subscriptions::{subscribe, unsubscribe};
 
 pub(super) struct Page {
