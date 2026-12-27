@@ -12,7 +12,7 @@ use aw_application::{
     workspace::{
         ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
         CreateWorkspace, CredentialRow, GrantRow, InvitationIssued, InvitationRow,
-        IssuedCredential, MemberRow, ProjectRow, RevokeServicePrincipal, UpdateGroup,
+        IssuedCredential, MemberRow, ProjectRow, RevokeServicePrincipal, UpdateGroup, UpdateMember,
         UpdateProject, WorkspaceStore,
     },
 };
@@ -2262,6 +2262,116 @@ impl WorkspaceStore for IdentityAdapter {
                 reason: Some(command.reason.as_str()),
                 event_type: Some("credential.changed"),
                 change: "invalidated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn update_member(&self, command: UpdateMember) -> Result<TaskOutcome, TaskFailure> {
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let role = Role::parse(&command.role).ok_or(TaskFailure::InvalidRequest)?;
+        if let Some(reason) = command.reason.as_deref() {
+            checked_reason(reason)?;
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let membership_id = uuid_of(command.membership_id);
+        let digest = task::fingerprint(
+            OperationKind::UpdateMember.as_str(),
+            &json!({
+                "expected_revision": command.expected_revision,
+                "membership_id": membership_id,
+                "reason": command.reason,
+                "role": role.as_str(),
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        // `allows` judges an agent by its owner, but no agent manages members.
+        if access.kind != PrincipalKind::Human || !access.allows(Action::MembersManage) {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let row: Option<(Uuid, String, String, i64, Option<OffsetDateTime>)> = sqlx::query_as(
+            "SELECT m.principal_id, u.display_name, m.role, m.revision, m.removed_at
+             FROM aw.memberships m
+             JOIN aw.human_users u ON u.user_id = m.user_id
+             WHERE m.workspace_id = $1 AND m.principal_id = $2
+             FOR UPDATE OF m",
+        )
+        .bind(workspace_id)
+        .bind(membership_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let Some((principal_id, display, current_role, revision, removed)) = row else {
+            return Err(TaskFailure::NotFound);
+        };
+        if removed.is_some() {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        if revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        let owners: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM aw.memberships
+             WHERE workspace_id = $1 AND role = 'owner' AND removed_at IS NULL",
+        )
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if workspace::last_owner_protected(owners as u32, current_role == "owner", Some(role)) {
+            return Err(TaskFailure::Conflict(TaskConflict::LastOwner));
+        }
+        let next_revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.memberships SET role = $3, revision = revision + 1
+             WHERE workspace_id = $1 AND principal_id = $2
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(principal_id)
+        .bind(role.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        bump_authz(&mut tx, workspace_id)
+            .await
+            .map_err(|_| TaskFailure::Unavailable)?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::UpdateMember,
+                fingerprint: &digest,
+                target_type: "membership",
+                target_id: principal_id,
+                project_id: None,
+                status: 200,
+                body: json!({
+                    "membership_id": principal_id,
+                    "principal_id": principal_id,
+                    "display_name": display,
+                    "role": role.as_str(),
+                    "revision": next_revision.to_string(),
+                    "status": "active",
+                }),
+                succeeded: true,
+                action: Action::MembersManage.scope(),
+                version: next_revision,
+                reason: command.reason.as_deref(),
+                event_type: Some("membership.changed"),
+                change: "updated",
             },
             at,
         )

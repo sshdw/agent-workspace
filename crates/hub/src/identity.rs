@@ -7,7 +7,8 @@ use aw_application::{
     task::{Proof, ReviewPolicy, TaskFailure},
     workspace::{
         ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
-        CreateWorkspace, RevokeServicePrincipal, UpdateGroup, UpdateProject, WorkspaceStore,
+        CreateWorkspace, RevokeServicePrincipal, UpdateGroup, UpdateMember, UpdateProject,
+        WorkspaceStore,
     },
 };
 use aw_domain::identity::{Action, CredentialClass, PrincipalKind};
@@ -18,7 +19,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -52,6 +53,10 @@ pub fn routes() -> Router<health::HubState> {
             get(get_workspace).patch(patch_workspace),
         )
         .route("/v1/workspaces/{workspace_id}/members", get(list_members))
+        .route(
+            "/v1/workspaces/{workspace_id}/members/{membership_id}",
+            patch(update_member),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/members/{membership_id}/revoke",
             post(revoke_member),
@@ -102,7 +107,7 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}/grants",
-            post(grant_project),
+            get(crate::task::list_project_grants).post(grant_project),
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}/grants/{project_grant_id}/revoke",
@@ -1054,6 +1059,48 @@ async fn list_members(
         ),
         Err(error) => fail(&prepared.request_id, error),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberEditBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    role: String,
+    #[serde(default, deserialize_with = "present_name")]
+    reason: Option<String>,
+}
+
+async fn update_member(
+    State(state): State<health::HubState>,
+    Path((workspace_id, membership_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (request_id, proof, operation_id) =
+        match crate::task::mutation_preface(&state, &headers).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let body: MemberEditBody = match object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return crate::task::task_fail(&request_id, error),
+    };
+    crate::task::into_response(
+        &request_id,
+        state
+            .store
+            .update_member(UpdateMember {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                membership_id: *membership_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                role: body.role,
+                reason: body.reason,
+            })
+            .await,
+    )
 }
 
 async fn revoke_member(

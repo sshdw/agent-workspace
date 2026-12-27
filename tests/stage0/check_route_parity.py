@@ -170,7 +170,6 @@ KNOWN_MISSING = {
     ("listAgentControls", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
     ("listAudit", "GET", "/v1/workspaces/{workspace_id}/audit"): 'TASK-03-GATEWAY',
     ("listDeadLetters", "GET", "/v1/workspaces/{workspace_id}/events/dead-letters"): 'TASK-05-RELIABILITY',
-    ("listProjectGrants", "GET", "/v1/workspaces/{workspace_id}/projects/{project_id}/grants"): 'TASK-02-IDENTITY',
     ("listTaskLocks", "GET", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
     ("listTimeline", "GET", "/v1/workspaces/{workspace_id}/timeline"): 'P1.5',
     ("proposeSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage"): 'TASK-05-RELIABILITY',
@@ -183,7 +182,6 @@ KNOWN_MISSING = {
     ("sendMessage", "POST", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',
     ("updateAgent", "PATCH", "/v1/workspaces/{workspace_id}/agents/{agent_id}"): 'TASK-02-IDENTITY',
     ("updateIntegration", "PATCH", "/v1/workspaces/{workspace_id}/integrations/{integration_id}"): 'P3.1',
-    ("updateMember", "PATCH", "/v1/workspaces/{workspace_id}/members/{membership_id}"): 'TASK-02-IDENTITY',
 }
 
 

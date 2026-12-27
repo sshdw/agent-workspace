@@ -3,6 +3,7 @@ mod agents;
 mod artifact_versions;
 mod communication;
 mod credentials;
+mod grants;
 mod groups;
 mod integrations;
 mod messages;
@@ -170,6 +171,7 @@ impl Page {
             TaskCollection::Credentials => json!(["credentials"]),
             TaskCollection::Project { project_id } => json!(["project", project_id]),
             TaskCollection::Repositories { project_id } => json!(["repositories", project_id]),
+            TaskCollection::ProjectGrants { project_id } => json!(["project-grants", project_id]),
             TaskCollection::ExternalOperations {
                 project_id,
                 task_id,
@@ -283,6 +285,7 @@ impl Page {
             }
             TaskCollection::Projects | TaskCollection::Project { .. } => &[Action::ProjectsRead],
             TaskCollection::Repositories { .. } => &[Action::ProjectsRead, Action::GitRead],
+            TaskCollection::ProjectGrants { .. } => &[Action::ProjectsManage],
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
             TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
@@ -318,6 +321,18 @@ impl Page {
         }
         if let TaskCollection::Groups = self.target {
             return groups::project(self, tx, at, deadline, authority).await;
+        }
+        if let TaskCollection::ProjectGrants { project_id } = self.target {
+            return grants::project(
+                self,
+                tx,
+                access,
+                uuid_of(project_id),
+                at,
+                deadline,
+                authority,
+            )
+            .await;
         }
         if let TaskCollection::Integrations = self.target {
             return integrations::project(self, tx, at, deadline, authority).await;
@@ -446,6 +461,7 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::ProjectGrants { .. }
             | TaskCollection::Integrations
             | TaskCollection::Subscriptions
             | TaskCollection::Messages { .. }
@@ -789,6 +805,7 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::ProjectGrants { .. }
             | TaskCollection::Integrations
             | TaskCollection::Subscriptions
             | TaskCollection::Messages { .. }
