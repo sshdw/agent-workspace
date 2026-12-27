@@ -3559,7 +3559,7 @@ impl OwnedTransitions<'_> {
             )
             .await;
         assert_eq!(status, ok, "{value}");
-        assert_eq!(value["status"], "worker_lost");
+        assert_eq!(value["task"]["status"], "worker_lost");
         let lost_retry = format!("/tasks/{lost_task}/retry");
         self.refused(None, &lost_retry, &ruling(3), conflict, "recovery_blocked")
             .await;
