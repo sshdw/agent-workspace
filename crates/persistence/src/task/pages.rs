@@ -4,6 +4,7 @@ mod artifact_versions;
 mod communication;
 mod credentials;
 mod groups;
+mod integrations;
 mod messages;
 mod recovery;
 mod search;
@@ -156,6 +157,7 @@ impl Page {
             TaskCollection::Inbox => json!(["inbox"]),
             TaskCollection::Projects => json!(["projects"]),
             TaskCollection::Groups => json!(["groups"]),
+            TaskCollection::Integrations => json!(["integrations"]),
             TaskCollection::Subscriptions => json!(["subscriptions"]),
             TaskCollection::Messages {
                 project_id,
@@ -294,7 +296,9 @@ impl Page {
             | TaskCollection::Artifacts { .. }
             | TaskCollection::Artifact { .. }
             | TaskCollection::ArtifactVersions { .. } => &[Action::ArtifactsRead],
-            TaskCollection::Groups | TaskCollection::Search { .. } => &[Action::WorkspaceRead],
+            TaskCollection::Groups
+            | TaskCollection::Integrations
+            | TaskCollection::Search { .. } => &[Action::WorkspaceRead],
             TaskCollection::ArtifactUpload { .. } => &[Action::ArtifactsWrite],
             TaskCollection::Tasks { .. }
             | TaskCollection::Checkpoints { .. }
@@ -314,6 +318,9 @@ impl Page {
         }
         if let TaskCollection::Groups = self.target {
             return groups::project(self, tx, at, deadline, authority).await;
+        }
+        if let TaskCollection::Integrations = self.target {
+            return integrations::project(self, tx, at, deadline, authority).await;
         }
         if let TaskCollection::Subscriptions = self.target {
             return subscriptions::project(self, tx, access, at, deadline, authority).await;
@@ -439,6 +446,7 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::Integrations
             | TaskCollection::Subscriptions
             | TaskCollection::Messages { .. }
             | TaskCollection::Message { .. }
@@ -781,6 +789,7 @@ impl Page {
             }
             TaskCollection::Inbox
             | TaskCollection::Groups
+            | TaskCollection::Integrations
             | TaskCollection::Subscriptions
             | TaskCollection::Messages { .. }
             | TaskCollection::Message { .. }
