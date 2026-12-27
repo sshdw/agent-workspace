@@ -1659,7 +1659,7 @@ impl OwnedTransitions<'_> {
     async fn package(&self, task: &str) -> (String, String, Option<Uuid>, bool, i64) {
         sqlx::query_as(
             "SELECT p.state, p.observed_loss_cause, p.checkpoint_id,
-                 t.current_recovery_id = p.recovery_package_id,
+                 t.current_recovery_id IS NOT DISTINCT FROM p.recovery_package_id,
                  (SELECT count(*) FROM aw.jobs j WHERE j.workspace_id = p.workspace_id
                     AND j.job_kind = 'task_recovery' AND j.dedup_key = p.attempt_id::text)
              FROM aw.recovery_packages p JOIN aw.tasks t USING (workspace_id, task_id)
