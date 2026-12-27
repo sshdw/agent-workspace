@@ -511,6 +511,35 @@ pub struct TaskDecision {
     pub reason: String,
 }
 
+/// Edits versioned task metadata and policy within scope.
+pub struct UpdateTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub priority: Option<i32>,
+    pub acceptance_criteria: Option<Vec<String>>,
+    pub required_capabilities: Option<Vec<String>>,
+    pub parent_task_id: Option<Option<[u8; 16]>>,
+    pub review_policy: Option<ReviewPolicy>,
+    pub ownership: Option<Ownership>,
+    pub unsupported: bool,
+}
+
+/// Explicitly requeues a failed task or requests recovery.
+pub struct RetryTask {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+    pub recovery_id: Option<[u8; 16]>,
+}
+
 pub struct PublishResult {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -679,6 +708,16 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn create_task(
         &self,
         command: CreateTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn update_task(
+        &self,
+        command: UpdateTask,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn retry_task(
+        &self,
+        command: RetryTask,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn list_task_page(

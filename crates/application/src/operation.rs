@@ -4,6 +4,8 @@
 pub enum OperationKind {
     CreateWorkspace,
     CreateTask,
+    UpdateTask,
+    RetryTask,
     ClaimTask,
     StartTask,
     BlockTask,
@@ -69,6 +71,8 @@ impl OperationKind {
         match self {
             Self::CreateWorkspace => "createWorkspace",
             Self::CreateTask => "createTask",
+            Self::UpdateTask => "updateTask",
+            Self::RetryTask => "retryTask",
             Self::ClaimTask => "claimTask",
             Self::StartTask => "startTask",
             Self::BlockTask => "blockTask",
