@@ -10,13 +10,13 @@ use aw_application::{
     context::CheckContext,
     operation::OperationKind,
     task::{
-        AssignTask, BlockTask, CapabilityReport, ClaimTask, CompleteTask, CreateTask, EventPoll,
-        EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady, MarkInbox, Negotiate,
-        OverrideConflict, Proof, ProofClass, PublishResult, ReadLease, ReadOperation, ReadRecovery,
-        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
-        ResumeTask, RetryTask, ReviewPolicy, SaveCheckpoint, StartTask, Subscribe, TaskConflict,
-        TaskDecision, TaskFailure, TaskOutcome, TaskStore, UnblockTask, Unsubscribe, UpdateTask,
-        check_versions,
+        AcquireTaskLocks, AssignTask, BlockTask, CapabilityReport, ClaimTask, CompleteTask,
+        CreateTask, EventPoll, EventSnapshot, FailTask, HoldTask, ListConflicts, ListReady,
+        ListTaskLocks, MarkInbox, Negotiate, OverrideConflict, Proof, ProofClass, PublishResult,
+        ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease, ReleaseLock,
+        RenewLease, ReplaceDependencies, ResumeTask, RetryTask, ReviewPolicy, SaveCheckpoint,
+        StartTask, Subscribe, TaskConflict, TaskDecision, TaskFailure, TaskOutcome, TaskStore,
+        UnblockTask, Unsubscribe, UpdateTask, check_versions,
     },
 };
 use aw_domain::{
@@ -2130,6 +2130,7 @@ impl TaskStore for TaskAdapter {
                 at,
                 &raw,
                 override_lock,
+                None,
             )
             .await?;
             if decided.blocked {
@@ -2658,6 +2659,17 @@ impl TaskStore for TaskAdapter {
 
     async fn list_conflicts(&self, command: ListConflicts) -> Result<TaskOutcome, TaskFailure> {
         list_conflicts(&self.pool, command).await
+    }
+
+    async fn list_task_locks(&self, command: ListTaskLocks) -> Result<TaskOutcome, TaskFailure> {
+        list_task_locks(&self.pool, command).await
+    }
+
+    async fn acquire_task_locks(
+        &self,
+        command: AcquireTaskLocks,
+    ) -> Result<TaskOutcome, TaskFailure> {
+        acquire_task_locks(&self.pool, command).await
     }
 
     async fn release_lock(&self, command: ReleaseLock) -> Result<TaskOutcome, TaskFailure> {
@@ -4513,6 +4525,523 @@ async fn list_conflicts(pool: &PgPool, command: ListConflicts) -> Result<TaskOut
         body_json,
         replay: false,
     })
+}
+
+fn lock_status(
+    released_at: Option<OffsetDateTime>,
+    expires_at: OffsetDateTime,
+    at: OffsetDateTime,
+) -> &'static str {
+    if released_at.is_some() {
+        "released"
+    } else if expires_at <= at {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
+struct LockView {
+    lock_id: Uuid,
+    task_id: Uuid,
+    lease_id: Uuid,
+    claim_revision: i64,
+    repository_id: Uuid,
+    worktree_id: Option<Uuid>,
+    branch: Option<String>,
+    kind: String,
+    selector: String,
+    access_mode: String,
+    expires_at: OffsetDateTime,
+    status: &'static str,
+}
+
+impl LockView {
+    fn document(self) -> Value {
+        let mut resource = json!({
+            "repository_id": self.repository_id.to_string(),
+            "kind": self.kind,
+            "path": self.selector,
+            "access": self.access_mode,
+        });
+        if let Some(worktree_id) = self.worktree_id {
+            resource["worktree_id"] = json!(worktree_id.to_string());
+        }
+        if let Some(branch) = self.branch {
+            resource["branch"] = json!(branch);
+        }
+        json!({
+            "resource_lock_id": self.lock_id.to_string(),
+            "task_id": self.task_id.to_string(),
+            "lease_id": self.lease_id.to_string(),
+            "revision": self.claim_revision.to_string(),
+            "resource": resource,
+            "protection": "advisory",
+            "expires_at": format_ts(self.expires_at),
+            "status": self.status,
+        })
+    }
+}
+
+async fn list_task_locks(
+    pool: &PgPool,
+    command: ListTaskLocks,
+) -> Result<TaskOutcome, TaskFailure> {
+    if !(1..=200).contains(&command.limit) {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    if let Some(cursor) = &command.cursor
+        && (cursor.len() < 16
+            || cursor.len() > 2048
+            || !cursor.starts_with("rlk.")
+            || cursor.chars().any(|char| {
+                !char.is_ascii_alphanumeric() && !matches!(char, '.' | '_' | '~' | '-')
+            }))
+    {
+        return Err(TaskFailure::Cursor);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let (mut tx, access, at, epoch) = begin(pool, &command.proof, workspace_id, false).await?;
+    if !access.allows(Action::ResourcesRead) {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, false).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    if record.archived_at.is_some() {
+        return Err(TaskFailure::NotFound);
+    }
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::ResourcesRead,
+            at,
+        )
+        .await?,
+    )?;
+    let cursor_lock = if let Some(cursor) = &command.cursor {
+        let mut parts = cursor.strip_prefix("rlk.").unwrap_or("").splitn(3, '.');
+        let cursor_epoch: i64 = parts
+            .next()
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| TaskFailure::Cursor)?;
+        if cursor_epoch != epoch {
+            return Err(TaskFailure::Conflict(
+                aw_application::task::TaskConflict::ScopeChanged,
+            ));
+        }
+        Some(
+            Uuid::parse_str(parts.next().ok_or(TaskFailure::Cursor)?)
+                .map_err(|_| TaskFailure::Cursor)?,
+        )
+    } else {
+        None
+    };
+    type LockRow = (
+        Uuid,
+        Uuid,
+        i64,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        String,
+        String,
+        String,
+        OffsetDateTime,
+        Option<OffsetDateTime>,
+    );
+    let rows: Vec<LockRow> = sqlx::query_as(
+        "SELECT l.resource_lock_id, l.lease_id, c.revision, c.repository_id, c.worktree_id,
+                c.canonical_branch, c.resource_kind, c.selector, c.access_mode, l.expires_at,
+                l.released_at
+         FROM aw.resource_locks l
+         JOIN aw.resource_claims c
+           ON c.workspace_id = l.workspace_id AND c.resource_claim_id = l.resource_claim_id
+         WHERE l.workspace_id = $1 AND l.task_id = $2
+         ORDER BY l.resource_lock_id ASC",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let mut items = Vec::new();
+    let mut last = None;
+    let mut overflow = false;
+    let mut passed = cursor_lock.is_none();
+    for (
+        lock_id,
+        lease_id,
+        claim_revision,
+        repository_id,
+        worktree_id,
+        branch,
+        kind,
+        selector,
+        access_mode,
+        expires_at,
+        released_at,
+    ) in rows
+    {
+        if !passed {
+            if Some(lock_id) == cursor_lock {
+                passed = true;
+            }
+            continue;
+        }
+        let Some(repository_id) = repository_id else {
+            continue;
+        };
+        if items.len() == usize::try_from(command.limit).unwrap_or(usize::MAX) {
+            overflow = true;
+            break;
+        }
+        items.push(
+            LockView {
+                lock_id,
+                task_id,
+                lease_id,
+                claim_revision,
+                repository_id,
+                worktree_id,
+                branch,
+                kind,
+                selector,
+                access_mode,
+                expires_at,
+                status: lock_status(released_at, expires_at, at),
+            }
+            .document(),
+        );
+        last = Some(lock_id);
+    }
+    let next_cursor = if overflow {
+        last.map(|lock_id| json!(format!("rlk.{epoch}.{lock_id}")))
+    } else {
+        None
+    };
+    let body = json!({ "items": items, "next_cursor": next_cursor });
+    let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(TaskOutcome {
+        status: 200,
+        body_json,
+        replay: false,
+    })
+}
+
+async fn acquire_task_locks(
+    pool: &PgPool,
+    command: AcquireTaskLocks,
+) -> Result<TaskOutcome, TaskFailure> {
+    if command.expected_revision < 1
+        || command.resources.is_empty()
+        || command.resources.len() > 100
+    {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    let workspace_id = uuid_of(command.workspace_id);
+    let task_id = uuid_of(command.task_id);
+    let operation_id = uuid_of(command.operation_id);
+    let mut resources: Vec<Value> = command
+        .resources
+        .iter()
+        .map(|item| {
+            json!({
+                "access": item.access,
+                "branch": item.branch,
+                "kind": item.kind,
+                "path": item.path,
+                "repository_id": uuid_of(item.repository_id).to_string(),
+                "worktree_id": item.worktree_id.map(|id| uuid_of(id).to_string()),
+            })
+        })
+        .collect();
+    resources.sort_by_key(std::string::ToString::to_string);
+    let canonical = json!({
+        "expected_revision": command.expected_revision,
+        "override_id": command.override_id.map(|id| uuid_of(id).to_string()),
+        "ownership": {
+            "attempt_id": uuid_of(command.ownership.attempt_id).to_string(),
+            "generation": command.ownership.generation,
+            "lease_id": uuid_of(command.ownership.lease_id).to_string(),
+        },
+        "resources": resources,
+        "task_id": task_id.to_string(),
+    });
+    let digest = fingerprint(OperationKind::AcquireTaskLocks.as_str(), &canonical)?;
+    let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
+    let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
+        return Err(TaskFailure::NotFound);
+    };
+    if record.archived_at.is_some() {
+        return Err(TaskFailure::NotFound);
+    }
+    apply_gate(
+        gate_project(
+            &mut tx,
+            &access,
+            workspace_id,
+            record.project_id,
+            Action::ResourcesDeclare,
+            at,
+        )
+        .await?,
+    )?;
+    let reject = |tx, failure: TaskFailure, details: Option<Value>, facts| {
+        let mut body = failure_body(failure);
+        if let Some(details) = details {
+            body["error"]["details"] = details;
+        }
+        commit_effect(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Effect {
+                kind: OperationKind::AcquireTaskLocks,
+                fingerprint: &digest,
+                target_id: task_id,
+                project_id: record.project_id,
+                status: failure.status(),
+                body,
+                target_type: "task",
+                succeeded: false,
+                action: "resources.declare",
+                version: record.revision,
+                session_id: None,
+                facts,
+            },
+            at,
+        )
+    };
+    if let Some(facts) = expire_if_due(&mut tx, workspace_id, task_id, at).await? {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            None,
+            facts,
+        )
+        .await;
+    }
+    let Some(lease) = live_lease(&mut tx, workspace_id, task_id).await? else {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            None,
+            Vec::new(),
+        )
+        .await;
+    };
+    let fence_matches = uuid_of(command.ownership.attempt_id) == lease.attempt_id
+        && uuid_of(command.ownership.lease_id) == lease.lease_id
+        && command.ownership.generation == lease.generation;
+    if !fence_matches
+        || !binding_matches(&access, &lease)
+        || lease.expires_at <= at
+        || lease.state != "active"
+    {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::StaleFence),
+            None,
+            Vec::new(),
+        )
+        .await;
+    }
+    if held(&mut tx, workspace_id, task_id).await? {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::SchedulingHeld),
+            None,
+            Vec::new(),
+        )
+        .await;
+    }
+    if record.revision != command.expected_revision {
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::Revision),
+            None,
+            Vec::new(),
+        )
+        .await;
+    }
+    let override_lock = match command.override_id {
+        Some(id) => {
+            Some(resource::load_override(&mut tx, workspace_id, uuid_of(id), task_id, at).await?)
+        }
+        None => None,
+    };
+    let raw: Vec<RawDeclaration<'_>> = command
+        .resources
+        .iter()
+        .map(|item| RawDeclaration {
+            repository_id: uuid_of(item.repository_id),
+            worktree_id: item.worktree_id.map(uuid_of),
+            branch: item.branch.as_deref(),
+            kind: &item.kind,
+            path: &item.path,
+            access: &item.access,
+        })
+        .collect();
+    let decided = resource::plan(
+        &mut tx,
+        workspace_id,
+        record.project_id,
+        at,
+        &raw,
+        override_lock,
+        Some(task_id),
+    )
+    .await?;
+    if decided.blocked {
+        let acquisition = resource::commit(
+            &mut tx,
+            workspace_id,
+            record.project_id,
+            task_id,
+            at,
+            decided,
+            resource::Grant {
+                lease_id: None,
+                expires_at: None,
+                override_lock,
+            },
+        )
+        .await?;
+        let details = acquisition
+            .conflicts
+            .first()
+            .map(|conflict| json!({ "conflict_id": conflict.conflict_id.to_string() }));
+        return reject(
+            tx,
+            TaskFailure::Conflict(aw_application::task::TaskConflict::Resource),
+            details,
+            Vec::new(),
+        )
+        .await;
+    }
+    let acquisition = resource::commit(
+        &mut tx,
+        workspace_id,
+        record.project_id,
+        task_id,
+        at,
+        decided,
+        resource::Grant {
+            lease_id: Some(lease.lease_id),
+            expires_at: Some(lease.expires_at),
+            override_lock,
+        },
+    )
+    .await?;
+    if acquisition.blocked {
+        return Err(TaskFailure::Unavailable);
+    }
+    let revision = save_revision(&mut tx, workspace_id, task_id, at, None, None).await?;
+    type LockRow = (
+        Uuid,
+        i64,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        String,
+        String,
+        String,
+        OffsetDateTime,
+    );
+    let rows: Vec<LockRow> = sqlx::query_as(
+        "SELECT l.resource_lock_id, c.revision, c.repository_id, c.worktree_id, c.canonical_branch,
+                c.resource_kind, c.selector, c.access_mode, l.expires_at
+         FROM aw.resource_locks l
+         JOIN aw.resource_claims c
+           ON c.workspace_id = l.workspace_id AND c.resource_claim_id = l.resource_claim_id
+         WHERE l.workspace_id = $1 AND l.task_id = $2 AND l.lease_id = $3
+           AND l.acquired_at = $4 AND l.released_at IS NULL
+         ORDER BY l.resource_lock_id ASC",
+    )
+    .bind(workspace_id)
+    .bind(task_id)
+    .bind(lease.lease_id)
+    .bind(at)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let mut locks = Vec::new();
+    for (
+        lock_id,
+        claim_revision,
+        repository_id,
+        worktree_id,
+        branch,
+        kind,
+        selector,
+        access_mode,
+        expires_at,
+    ) in rows
+    {
+        let Some(repository_id) = repository_id else {
+            return Err(TaskFailure::Unavailable);
+        };
+        locks.push(
+            LockView {
+                lock_id,
+                task_id,
+                lease_id: lease.lease_id,
+                claim_revision,
+                repository_id,
+                worktree_id,
+                branch,
+                kind,
+                selector,
+                access_mode,
+                expires_at,
+                status: "active",
+            }
+            .document(),
+        );
+    }
+    if locks.len() != command.resources.len() {
+        return Err(TaskFailure::Unavailable);
+    }
+    let warnings: Vec<Value> = acquisition
+        .conflicts
+        .iter()
+        .map(|conflict| resource::conflict_value(conflict, false))
+        .collect();
+    let body = json!({ "locks": locks, "warnings": warnings });
+    commit_effect(
+        tx,
+        &access,
+        workspace_id,
+        operation_id,
+        Effect {
+            kind: OperationKind::AcquireTaskLocks,
+            fingerprint: &digest,
+            target_id: task_id,
+            project_id: record.project_id,
+            status: 201,
+            body,
+            target_type: "task",
+            succeeded: true,
+            action: "resources.declare",
+            version: revision,
+            session_id: lease.session_id,
+            facts: vec![("task.changed", "task", task_id, revision, "updated")],
+        },
+        at,
+    )
+    .await
 }
 
 async fn release_lock(pool: &PgPool, command: ReleaseLock) -> Result<TaskOutcome, TaskFailure> {

@@ -435,6 +435,25 @@ pub struct ListConflicts {
     pub cursor: Option<String>,
 }
 
+pub struct ListTaskLocks {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+pub struct AcquireTaskLocks {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub expected_revision: i64,
+    pub ownership: Ownership,
+    pub resources: Vec<ResourceDeclaration>,
+    pub override_id: Option<[u8; 16]>,
+}
+
 pub struct ReleaseLock {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -809,6 +828,16 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn list_conflicts(
         &self,
         command: ListConflicts,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn list_task_locks(
+        &self,
+        command: ListTaskLocks,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn acquire_task_locks(
+        &self,
+        command: AcquireTaskLocks,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn release_lock(

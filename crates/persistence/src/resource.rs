@@ -59,12 +59,13 @@ pub(crate) async fn plan(
     at: OffsetDateTime,
     raw: &[RawDeclaration<'_>],
     override_lock: Option<Uuid>,
+    skip_task: Option<Uuid>,
 ) -> Result<Plan, TaskFailure> {
     if raw.len() > 100 {
         return Err(TaskFailure::InvalidRequest);
     }
     let prepared = prepare(tx, workspace_id, project_id, raw).await?;
-    let hits = overlaps(tx, workspace_id, at, &prepared).await?;
+    let hits = overlaps(tx, workspace_id, at, &prepared, skip_task).await?;
     let blocked = hits
         .iter()
         .any(|hit| hit.assessment.blocks() && Some(hit.lock_id) != override_lock);
@@ -268,6 +269,7 @@ fn scope_of(item: &Prepared) -> Scope<'_> {
 
 struct HeldLock {
     lock_id: Uuid,
+    task_id: Uuid,
     repository_id: Uuid,
     worktree_id: Option<Uuid>,
     kind: String,
@@ -281,8 +283,10 @@ async fn overlaps(
     workspace_id: Uuid,
     at: OffsetDateTime,
     prepared: &[Prepared],
+    skip_task: Option<Uuid>,
 ) -> Result<Vec<Hit>, TaskFailure> {
     type HeldRow = (
+        Uuid,
         Uuid,
         Option<Uuid>,
         Option<Uuid>,
@@ -292,7 +296,7 @@ async fn overlaps(
         Option<String>,
     );
     let rows: Vec<HeldRow> = sqlx::query_as(
-        "SELECT l.resource_lock_id, c.repository_id, c.worktree_id, c.resource_kind, c.selector,
+        "SELECT l.resource_lock_id, l.task_id, c.repository_id, c.worktree_id, c.resource_kind, c.selector,
                 c.access_mode, w.verification_status
          FROM aw.resource_locks l
          JOIN aw.resource_claims c
@@ -313,17 +317,21 @@ async fn overlaps(
         .into_iter()
         .map(|row| HeldLock {
             lock_id: row.0,
-            repository_id: row.1.unwrap_or(Uuid::nil()),
-            worktree_id: row.2,
-            kind: row.3,
-            selector: row.4,
-            access: row.5,
-            verification_status: row.6,
+            task_id: row.1,
+            repository_id: row.2.unwrap_or(Uuid::nil()),
+            worktree_id: row.3,
+            kind: row.4,
+            selector: row.5,
+            access: row.6,
+            verification_status: row.7,
         })
         .collect();
     let mut hits = Vec::new();
     for (claim_index, item) in prepared.iter().enumerate() {
         for lock in &held {
+            if skip_task == Some(lock.task_id) {
+                continue;
+            }
             let Some(class) = ResourceClass::parse(&lock.kind) else {
                 continue;
             };
