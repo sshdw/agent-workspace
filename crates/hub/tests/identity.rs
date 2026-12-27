@@ -4420,6 +4420,8 @@ impl GrantCheck<'_> {
             "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
 
         let (owner, steward, peer, reader) = (&self.owner, &self.steward, &self.peer, &self.reader);
+        // `rechecks` promotes `steward` to `owner` and leaves that role in place.
+        self.sql(ADMIN, &steward.principal).await;
         let workspace = Uuid::parse_str(self.workspace).unwrap();
         let new = Uuid::new_v4;
         let create = |who: &Person, ws: &str, key: Uuid, body: Value| {
