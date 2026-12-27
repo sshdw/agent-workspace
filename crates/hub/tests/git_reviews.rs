@@ -829,13 +829,25 @@ async fn git_reviews_product_path() {
     let cursor = first["next_cursor"].as_str().unwrap();
     let next_path = format!("{first_path}&page_cursor={cursor}");
     let next = json_at(get(&next_path).await.unwrap(), StatusCode::OK).await;
-    let mut expected = [(repository_id, "git", "1"), (second_repo, "second", "2")];
-    expected.sort_by_key(|(id, _, _)| *id);
+    let mut expected = [
+        (repository_id, "git", "1", None),
+        (
+            second_repo,
+            "second",
+            "1",
+            Some("https://private.example.test/repository"),
+        ),
+    ];
+    expected.sort_by_key(|(id, _, _, _)| *id);
     let expected: Vec<_> = expected
         .into_iter()
-        .map(|(id, name, revision)| {
-            json!({"repository_id":id,"project_id":project_id,"name":name,
-                "revision":revision,"status":"active"})
+        .map(|(id, name, revision, remote_url)| {
+            let mut item = json!({"repository_id":id,"project_id":project_id,"name":name,
+                "revision":revision,"status":"active"});
+            if let Some(remote_url) = remote_url {
+                item["remote_url"] = json!(remote_url);
+            }
+            item
         })
         .collect();
     assert_eq!(first, json!({"items":[expected[0]],"next_cursor":cursor}));

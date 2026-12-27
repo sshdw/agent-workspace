@@ -198,6 +198,7 @@ async fn prepare(
             "SELECT EXISTS (
                 SELECT 1 FROM aw.project_repositories
                 WHERE workspace_id = $1 AND project_id = $2 AND repository_id = $3
+                  AND archived_at IS NULL
              )",
         )
         .bind(workspace_id)

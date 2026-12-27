@@ -4971,6 +4971,444 @@ impl GrantCheck<'_> {
         .unwrap();
         assert!(still_active);
     }
+
+    /// Update a project, connect a repository link, and archive that link.
+    async fn project_repositories(&self, other_workspace: &str) {
+        const ADMIN: &str =
+            "UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid";
+        const OWNER: &str =
+            "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
+        const MEMBER: &str =
+            "UPDATE aw.memberships SET role = 'member' WHERE principal_id = $1::uuid";
+        let (owner, steward, reader) = (&self.owner, &self.steward, &self.reader);
+        self.sql(ADMIN, &steward.principal).await;
+        let workspace = self.workspace;
+        let new = Uuid::new_v4;
+        let patch = |who: &Person, project: &str, key: Uuid, body: Value| {
+            self.hub
+                .patch(&format!("/v1/workspaces/{workspace}/projects/{project}"))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+        let connect = |who: &Person, project: &str, key: Uuid, body: Value| {
+            self.hub
+                .post(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/repositories"
+                ))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+        let archive = |who: &Person, project: &str, repository: &str, key: Uuid, body: Value| {
+            self.hub
+                .post(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/repositories/{repository}/archive"
+                ))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+
+        let project = self.project(owner, "restricted").await;
+        let sibling = self.project(owner, "workspace").await;
+        let policy = json!({
+            "require_review": true,
+            "allowed_reviewer_kinds": ["human"],
+            "required_check_ids": ["ci.build"],
+            "critical": false
+        });
+        let update_key = new();
+        let update_body = json!({
+            "expected_revision": "1",
+            "name": "Ledger",
+            "description": "Primary project",
+            "review_policy": policy,
+            "visibility": "workspace",
+            "allow_cross_project_dependencies": true
+        });
+        let updated = json_ok(
+            patch(owner, &project, update_key, update_body.clone())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(updated["name"], "Ledger");
+        assert_eq!(updated["description"], "Primary project");
+        assert_eq!(updated["revision"], "2");
+        assert_eq!(updated["visibility"], "workspace");
+        assert_eq!(updated["review_policy"], policy);
+        assert_eq!(updated["allow_cross_project_dependencies"], true);
+        let replay = patch(owner, &project, update_key, update_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(replay, StatusCode::OK).await, updated);
+        json_error(
+            patch(
+                owner,
+                &project,
+                update_key,
+                json!({ "expected_revision": "1", "name": "Other" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+        )
+        .await;
+        json_error(
+            self.hub
+                .patch(&format!("/v1/workspaces/{workspace}/projects/{project}"))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &owner.cookie)
+                .header("X-AW-CSRF", &owner.csrf)
+                .json(&json!({ "expected_revision": "2", "name": "Missing key" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_required",
+        )
+        .await;
+        json_error(
+            patch(
+                owner,
+                &project,
+                new(),
+                json!({ "expected_revision": "1", "name": "Stale" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "revision_conflict",
+        )
+        .await;
+        json_error(
+            patch(owner, &project, new(), json!({ "expected_revision": "2" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+        let seen = json_ok(
+            self.hub
+                .get(&format!("/v1/workspaces/{workspace}/projects/{project}"))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(seen["description"], "Primary project");
+        assert_eq!(seen["revision"], "2");
+
+        json_error(
+            patch(
+                reader,
+                &project,
+                new(),
+                json!({ "expected_revision": "2", "name": "Nope" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        json_error(
+            patch(
+                steward,
+                &project,
+                new(),
+                json!({ "expected_revision": "2", "name": "Nope" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        self.granted(self.grant(owner, &project, &steward.principal, MANAGE))
+            .await;
+        let designated = json_ok(
+            patch(
+                steward,
+                &project,
+                new(),
+                json!({ "expected_revision": "2", "name": "Ledger" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(designated["revision"], "3");
+        json_error(
+            self.hub
+                .patch(&format!(
+                    "/v1/workspaces/{other_workspace}/projects/{project}"
+                ))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &owner.cookie)
+                .header("X-AW-CSRF", &owner.csrf)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": "2", "name": "Cross" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let owner_bearer = self.bearer(owner, &owner.principal, "projects.read").await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        json_error(
+            self.hub
+                .patch(&format!("/v1/workspaces/{workspace}/projects/{project}"))
+                .bearer_auth(&owner_bearer)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": "3", "name": "Bearer" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+
+        let connect_key = new();
+        let connect_body = json!({
+            "name": "hub",
+            "remote_url": "https://git.example.test/hub.git"
+        });
+        let connected = json_ok(
+            connect(owner, &project, connect_key, connect_body.clone())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let repository = connected["repository_id"].as_str().unwrap().to_owned();
+        assert_eq!(connected["project_id"], project);
+        assert_eq!(connected["name"], "hub");
+        assert_eq!(connected["revision"], "1");
+        assert_eq!(connected["status"], "active");
+        assert_eq!(connected["remote_url"], "https://git.example.test/hub.git");
+        let replay = connect(owner, &project, connect_key, connect_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.headers()["idempotent-replay"], "true");
+        json_error(
+            connect(
+                owner,
+                &project,
+                new(),
+                json!({
+                    "name": "hub-again",
+                    "remote_url": "https://git.example.test/hub.git"
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+        json_error(
+            connect(
+                owner,
+                &project,
+                new(),
+                json!({ "name": "bad", "remote_url": "http://git.example.test/hub.git" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+        let shared = json_ok(
+            connect(
+                owner,
+                &sibling,
+                new(),
+                json!({
+                    "name": "ignored",
+                    "remote_url": "https://git.example.test/hub.git"
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(shared["repository_id"], repository);
+        assert_eq!(shared["name"], "hub");
+        let listed = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/repositories"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(listed["items"][0]["revision"], "1");
+        assert_eq!(
+            listed["items"][0]["remote_url"],
+            "https://git.example.test/hub.git"
+        );
+
+        let archive_key = new();
+        let archived = json_ok(
+            archive(
+                owner,
+                &project,
+                &repository,
+                archive_key,
+                json!({ "expected_revision": "1", "reason": "retired" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(archived["status"], "archived");
+        assert_eq!(archived["revision"], "2");
+        let replay = archive(
+            owner,
+            &project,
+            &repository,
+            archive_key,
+            json!({ "expected_revision": "1", "reason": "retired" }),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(replay.headers()["idempotent-replay"], "true");
+        json_error(
+            archive(
+                owner,
+                &project,
+                &repository,
+                new(),
+                json!({ "expected_revision": "2", "reason": "again" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+        let listed = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/repositories"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(listed["items"], json!([]));
+        let sibling_list = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{sibling}/repositories"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(sibling_list["items"][0]["repository_id"], repository);
+        assert_eq!(sibling_list["items"][0]["status"], "active");
+        let repo_archived: Option<String> = sqlx::query_scalar(
+            "SELECT archived_at::text FROM aw.repositories
+             WHERE workspace_id = $1::uuid AND repository_id = $2::uuid",
+        )
+        .bind(workspace)
+        .bind(&repository)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert!(repo_archived.is_none());
+        json_error(
+            connect(
+                owner,
+                &project,
+                new(),
+                json!({
+                    "name": "hub",
+                    "remote_url": "https://git.example.test/hub.git"
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+
+        self.sql(OWNER, &steward.principal).await;
+        let raced = self
+            .race(
+                patch(
+                    steward,
+                    &sibling,
+                    new(),
+                    json!({ "expected_revision": "1", "name": "Raced" }),
+                ),
+                Some((MEMBER, &steward.principal)),
+            )
+            .await;
+        json_error(raced, StatusCode::FORBIDDEN, "permission_denied").await;
+        let name: String = sqlx::query_scalar(
+            "SELECT name FROM aw.projects WHERE workspace_id = $1::uuid AND project_id = $2::uuid",
+        )
+        .bind(workspace)
+        .bind(&sibling)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(name, "Grants");
+        self.sql(ADMIN, &steward.principal).await;
+    }
 }
 
 #[tokio::test]
@@ -7991,6 +8429,7 @@ async fn identity_auth_acl_and_revocation() {
     check.subscriptions().await;
     check.workspace_receipts(&owner_password).await;
     check.service_principals(&workspace_b).await;
+    check.project_repositories(&workspace_b).await;
     check.owners().await;
 
     let _ = member_id;

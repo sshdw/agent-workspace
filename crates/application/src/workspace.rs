@@ -61,6 +61,38 @@ pub struct RevokeServicePrincipal {
     pub reason: String,
 }
 
+pub struct UpdateProject {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub project_id: [u8; 16],
+    pub expected_revision: i64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub review_policy: Option<crate::task::ReviewPolicy>,
+    pub visibility: Option<String>,
+    pub allow_cross_project_dependencies: Option<bool>,
+}
+
+pub struct ConnectRepository {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub project_id: [u8; 16],
+    pub name: String,
+    pub remote_url: Option<String>,
+}
+
+pub struct ArchiveRepository {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub project_id: [u8; 16],
+    pub repository_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct InvitationIssued {
     pub invitation_id: [u8; 16],
@@ -177,6 +209,28 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
     fn revoke_service_principal(
         &self,
         command: RevokeServicePrincipal,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Change a project's public fields. Requires a current owner, or an admin
+    /// holding their own live, direct `projects.manage` grant on this project.
+    fn update_project(
+        &self,
+        command: UpdateProject,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Link a repository to a project without cloning it on the Hub. Same
+    /// authority as `update_project`. A matching `remote_url` reuses the
+    /// workspace repository row.
+    fn connect_repository(
+        &self,
+        command: ConnectRepository,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Archive the project-repository link and retain history. Same authority
+    /// as `update_project`. The shared repository row stays active.
+    fn archive_repository(
+        &self,
+        command: ArchiveRepository,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn issue_credential(

@@ -104,7 +104,8 @@ async fn projects_for_repo(
 ) -> Result<Vec<Uuid>, TaskFailure> {
     sqlx::query_scalar(
         "SELECT project_id FROM aw.project_repositories
-         WHERE workspace_id = $1 AND repository_id = $2 ORDER BY project_id",
+         WHERE workspace_id = $1 AND repository_id = $2 AND archived_at IS NULL
+         ORDER BY project_id",
     )
     .bind(workspace_id)
     .bind(repository_id)
@@ -121,11 +122,12 @@ pub(crate) async fn repository_page_rows(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<(Uuid, Value)>, TaskFailure> {
-    let rows = sqlx::query_as::<_, (Uuid, String, i64)>(
-        "SELECT r.repository_id, r.name, r.revision
+    let rows = sqlx::query_as::<_, (Uuid, String, i64, Option<String>)>(
+        "SELECT r.repository_id, r.name, pr.revision, r.external_identity
          FROM aw.project_repositories pr
          JOIN aw.repositories r USING (workspace_id, repository_id)
          WHERE pr.workspace_id = $1 AND pr.project_id = $2 AND r.archived_at IS NULL
+           AND pr.archived_at IS NULL
            AND char_length(r.name) BETWEEN 1 AND 200
            AND ($3::uuid IS NULL OR pr.repository_id > $3)
          ORDER BY pr.repository_id LIMIT $4",
@@ -139,17 +141,18 @@ pub(crate) async fn repository_page_rows(
     .map_err(task::unavailable)?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, revision)| {
-            (
-                id,
-                json!({
-                    "repository_id": id,
-                    "project_id": project,
-                    "name": name,
-                    "revision": revision.to_string(),
-                    "status": "active",
-                }),
-            )
+        .map(|(id, name, revision, remote_url)| {
+            let mut body = json!({
+                "repository_id": id,
+                "project_id": project,
+                "name": name,
+                "revision": revision.to_string(),
+                "status": "active",
+            });
+            if let Some(remote_url) = remote_url.filter(|url| url.starts_with("https://")) {
+                body["remote_url"] = json!(remote_url);
+            }
+            (id, body)
         })
         .collect())
 }
@@ -804,6 +807,12 @@ impl GitStore for GitAdapter {
              WHERE workspace_id = $1
                AND ($2::uuid IS NULL OR project_id = $2)
                AND ($3::uuid IS NULL OR task_id = $3)
+               AND EXISTS (
+                    SELECT 1 FROM aw.project_repositories pr
+                    WHERE pr.workspace_id = git_links.workspace_id
+                      AND pr.project_id = git_links.project_id
+                      AND pr.repository_id = git_links.repository_id
+                      AND pr.archived_at IS NULL)
              ORDER BY recorded_at DESC, git_link_id
              LIMIT $4",
         )
