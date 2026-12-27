@@ -5409,6 +5409,331 @@ impl GrantCheck<'_> {
         assert_eq!(name, "Grants");
         self.sql(ADMIN, &steward.principal).await;
     }
+
+    async fn member_grants(&self, other_workspace: &str) {
+        const ADMIN: &str =
+            "UPDATE aw.memberships SET role = 'admin' WHERE principal_id = $1::uuid";
+        let (owner, steward, reader) = (&self.owner, &self.steward, &self.reader);
+        self.sql(ADMIN, &steward.principal).await;
+        let workspace = self.workspace;
+        let new = Uuid::new_v4;
+        let members = json_ok(
+            self.hub
+                .get(&format!("/v1/workspaces/{workspace}/members"))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let membership = |role: &str, principal: &str| {
+            members["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["principal_id"] == principal && item["role"] == role)
+                .cloned()
+                .unwrap()
+        };
+        let steward_row = membership("admin", &steward.principal);
+        let owner_row = membership("owner", &owner.principal);
+        let steward_revision = steward_row["revision"].as_str().unwrap().to_owned();
+        let owner_revision = owner_row["revision"].as_str().unwrap().to_owned();
+        let patch_member = |who: &Person, membership_id: &str, key: Uuid, body: Value| {
+            self.hub
+                .patch(&format!(
+                    "/v1/workspaces/{workspace}/members/{membership_id}"
+                ))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+        let update_key = new();
+        let update_body = json!({
+            "expected_revision": steward_revision,
+            "role": "viewer",
+            "reason": "narrow access"
+        });
+        let updated = json_ok(
+            patch_member(owner, &steward.principal, update_key, update_body.clone())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(updated["role"], "viewer");
+        assert_eq!(updated["status"], "active");
+        assert_eq!(updated["membership_id"], steward.principal);
+        let next_revision = updated["revision"].as_str().unwrap().to_owned();
+        let replay = patch_member(owner, &steward.principal, update_key, update_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.headers()["idempotent-replay"], "true");
+        assert_eq!(json_ok(replay, StatusCode::OK).await, updated);
+        json_error(
+            patch_member(
+                owner,
+                &steward.principal,
+                update_key,
+                json!({ "expected_revision": steward_revision, "role": "admin" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+        )
+        .await;
+        json_error(
+            self.hub
+                .patch(&format!(
+                    "/v1/workspaces/{workspace}/members/{}",
+                    steward.principal
+                ))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &owner.cookie)
+                .header("X-AW-CSRF", &owner.csrf)
+                .json(&json!({ "expected_revision": next_revision, "role": "admin" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_required",
+        )
+        .await;
+        json_error(
+            patch_member(
+                owner,
+                &steward.principal,
+                new(),
+                json!({ "expected_revision": steward_revision, "role": "admin" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "revision_conflict",
+        )
+        .await;
+        json_error(
+            patch_member(
+                owner,
+                &owner.principal,
+                new(),
+                json!({ "expected_revision": owner_revision, "role": "admin" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "last_owner",
+        )
+        .await;
+        json_error(
+            patch_member(
+                reader,
+                &steward.principal,
+                new(),
+                json!({ "expected_revision": next_revision, "role": "admin" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        json_error(
+            patch_member(
+                steward,
+                &steward.principal,
+                new(),
+                json!({ "expected_revision": next_revision, "role": "admin" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        json_error(
+            self.hub
+                .patch(&format!(
+                    "/v1/workspaces/{other_workspace}/members/{}",
+                    steward.principal
+                ))
+                .header("Origin", ORIGIN)
+                .header("Cookie", &owner.cookie)
+                .header("X-AW-CSRF", &owner.csrf)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": next_revision, "role": "admin" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let restored = json_ok(
+            patch_member(
+                owner,
+                &steward.principal,
+                new(),
+                json!({ "expected_revision": next_revision, "role": "admin" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(restored["role"], "admin");
+
+        let project = self.project(owner, "restricted").await;
+        let first = self
+            .granted(self.grant(owner, &project, &reader.principal, READ))
+            .await;
+        let second = self
+            .granted(self.grant(owner, &project, &steward.principal, MANAGE))
+            .await;
+        let listed = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/grants"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let ids: Vec<_> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["project_grant_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(ids.contains(&first));
+        assert!(ids.contains(&second));
+        assert!(
+            listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["status"] == "active" && item["project_id"] == project)
+        );
+        let page = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/grants?limit=1"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        let cursor = page["next_cursor"].as_str().unwrap();
+        let rest = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/grants?limit=1&page_cursor={cursor}"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+        json_error(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/grants"
+                ))
+                .header("Cookie", &reader.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        self.sql(ADMIN, &steward.principal).await;
+        // Drop the manage grant so the admin is undesignated again.
+        self.revoked(self.revoke(owner, &project, &second)).await;
+        json_error(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/grants"
+                ))
+                .header("Cookie", &steward.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        self.granted(self.grant(owner, &project, &steward.principal, MANAGE))
+            .await;
+        let designated = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/grants"
+                ))
+                .header("Cookie", &steward.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(!designated["items"].as_array().unwrap().is_empty());
+        json_error(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{other_workspace}/projects/{project}/grants"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let after_revoke = json_ok(
+            self.hub
+                .get(&format!(
+                    "/v1/workspaces/{workspace}/projects/{project}/grants"
+                ))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(
+            after_revoke["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["project_grant_id"] != second)
+        );
+        self.sql(ADMIN, &steward.principal).await;
+    }
 }
 
 #[tokio::test]
@@ -8430,6 +8755,7 @@ async fn identity_auth_acl_and_revocation() {
     check.workspace_receipts(&owner_password).await;
     check.service_principals(&workspace_b).await;
     check.project_repositories(&workspace_b).await;
+    check.member_grants(&workspace_b).await;
     check.owners().await;
 
     let _ = member_id;

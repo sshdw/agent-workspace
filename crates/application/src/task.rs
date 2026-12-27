@@ -50,6 +50,7 @@ pub enum TaskConflict {
     ConflictingReport,
     ExternalUnknown,
     ReviewRequired,
+    LastOwner,
 }
 
 impl TaskConflict {
@@ -72,6 +73,7 @@ impl TaskConflict {
             Self::ConflictingReport => "revision_conflict",
             Self::ExternalUnknown => "external_outcome_unknown",
             Self::ReviewRequired => "review_required",
+            Self::LastOwner => "last_owner",
         }
     }
 
@@ -99,6 +101,7 @@ impl TaskConflict {
                 "An external effect is unknown and blocks another dispatch until reconcile."
             }
             Self::ReviewRequired => "The current result does not have the required review.",
+            Self::LastOwner => "The workspace must keep at least one active owner.",
         }
     }
 }
@@ -243,6 +246,9 @@ pub enum TaskCollection {
         project_id: [u8; 16],
     },
     Repositories {
+        project_id: [u8; 16],
+    },
+    ProjectGrants {
         project_id: [u8; 16],
     },
     ExternalOperations {

@@ -1005,6 +1005,7 @@ enum CollectionRoute {
     Projects,
     Project(Uuid),
     Repositories(Uuid),
+    ProjectGrants(Uuid),
     ExternalOperations,
     Agents,
     Agent(Uuid),
@@ -1208,6 +1209,23 @@ pub(super) async fn list_external_operations(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::ExternalOperations)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_project_grants(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path.map_err(|_| TaskFailure::InvalidRequest).and_then(
+        |Path((workspace_id, project_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                CollectionRoute::ProjectGrants(page_uuid(&project_id)?),
+            ))
+        },
+    );
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1744,6 +1762,7 @@ async fn list_page(
             | CollectionRoute::Projects
             | CollectionRoute::Project(_)
             | CollectionRoute::Repositories(_)
+            | CollectionRoute::ProjectGrants(_)
             | CollectionRoute::ExternalOperations
             | CollectionRoute::Checkpoints(_)
             | CollectionRoute::Checkpoint(..)
@@ -1844,6 +1863,10 @@ fn page_command(
         }
     } else if let CollectionRoute::Repositories(project_id) = route {
         TaskCollection::Repositories {
+            project_id: *project_id.as_bytes(),
+        }
+    } else if let CollectionRoute::ProjectGrants(project_id) = route {
+        TaskCollection::ProjectGrants {
             project_id: *project_id.as_bytes(),
         }
     } else if matches!(route, CollectionRoute::ExternalOperations) {

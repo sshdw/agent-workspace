@@ -83,6 +83,16 @@ pub struct ConnectRepository {
     pub remote_url: Option<String>,
 }
 
+pub struct UpdateMember {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub membership_id: [u8; 16],
+    pub expected_revision: i64,
+    pub role: String,
+    pub reason: Option<String>,
+}
+
 pub struct ArchiveRepository {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -155,6 +165,13 @@ pub trait WorkspaceStore: Clone + Send + Sync + 'static {
         membership_id: [u8; 16],
         expected_revision: i64,
     ) -> impl Future<Output = Result<MemberRow, IdentityError>> + Send;
+
+    /// Change a member role. Requires a current human with `members.manage`.
+    /// Demoting the last active owner is `last_owner`.
+    fn update_member(
+        &self,
+        command: UpdateMember,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn create_invitation(
         &self,
