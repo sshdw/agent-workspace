@@ -1816,26 +1816,15 @@ impl OwnedTransitions<'_> {
 
         // The deadline ends ownership before any scanner does, and the refusal records it.
         let attempt = self.attempt(worker, "Past its deadline").await;
-        sqlx::query(
-            "UPDATE aw.task_leases SET issued_at = clock_timestamp() - interval '2 minutes',
-                 expires_at = clock_timestamp()
-             WHERE workspace_id = $1 AND task_id = $2",
-        )
-        .bind(self.id())
-        .bind(Uuid::parse_str(&attempt.task).unwrap())
-        .execute(self.admin)
-        .await
-        .unwrap();
-        self.refused(
-            bearer,
-            &format!("/tasks/{}/fail", attempt.task),
-            &json!({
-                "ownership": attempt.ownership,
-                "expected_revision": "2",
-                "reason": "Too late",
-            }),
-            conflict,
-            "stale_fence",
+        let fail_path = format!("/tasks/{}/fail", attempt.task);
+        let fail_body = json!({
+            "ownership": attempt.ownership,
+            "expected_revision": "2",
+            "reason": "Too late",
+        });
+        self.after_deadline(
+            &attempt.task,
+            self.refused(bearer, &fail_path, &fail_body, conflict, "stale_fence"),
         )
         .await;
         assert_eq!(
@@ -2109,17 +2098,62 @@ impl OwnedTransitions<'_> {
         context["context_version"].as_str().unwrap().to_owned()
     }
 
-    async fn overdue(&self, task: &str) {
-        sqlx::query(
-            "UPDATE aw.task_leases SET issued_at = clock_timestamp() - interval '2 minutes',
-                 expires_at = clock_timestamp()
-             WHERE workspace_id = $1 AND task_id = $2",
+    /// Runs `request` so that `task`'s live lease becomes overdue only after `request` is
+    /// already queued on the workspace clock. That keeps the Hub's background lease
+    /// maintenance loop from expiring the lease ahead of `request`, deterministically
+    /// exercising the in-request deadline path.
+    async fn after_deadline<T>(&self, task: &str, request: impl Future<Output = T>) -> T {
+        let mut clock = self.admin.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM aw.workspace_clocks WHERE workspace_id = $1 FOR UPDATE",
         )
         .bind(self.id())
-        .bind(Uuid::parse_str(task).unwrap())
-        .execute(self.admin)
+        .fetch_one(&mut *clock)
         .await
         .unwrap();
+        let release = async {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database()
+                               AND application_name = 'aw-hub-runtime'
+                               AND $1 = ANY(pg_blocking_pids(pid))
+                               AND query LIKE '%FROM aw.workspace_clocks%FOR UPDATE%'
+                         )",
+                    )
+                    .bind(blocker)
+                    .fetch_one(self.admin)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("request must wait on the workspace clock before the deadline passes");
+            let updated = sqlx::query(
+                "UPDATE aw.task_leases SET issued_at = clock_timestamp() - interval '2 minutes',
+                     expires_at = clock_timestamp() - interval '1 second'
+                 WHERE workspace_id = $1 AND task_id = $2 AND ended_at IS NULL",
+            )
+            .bind(self.id())
+            .bind(Uuid::parse_str(task).unwrap())
+            .execute(&mut *clock)
+            .await
+            .unwrap();
+            assert_eq!(
+                updated.rows_affected(),
+                1,
+                "expected one live lease to expire"
+            );
+            clock.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(request, release);
+        result
     }
 
     /// State and end reason of the only lease of a task.
@@ -2353,8 +2387,9 @@ impl OwnedTransitions<'_> {
 
         // The deadline came first, so the lease expired and was not revoked.
         let attempt = self.attempt(worker, "Cancelled past its deadline").await;
-        self.overdue(&attempt.task).await;
-        let (key, _) = self.decide(&attempt.task, "cancel", 2).await;
+        let (key, _) = self
+            .after_deadline(&attempt.task, self.decide(&attempt.task, "cancel", 2))
+            .await;
         assert_eq!(
             self.events(key).await,
             [
@@ -2497,7 +2532,6 @@ impl OwnedTransitions<'_> {
         assert_eq!(status, StatusCode::OK, "{value}");
         let overdue = self.attempt(worker, "Overdue").await;
         self.needs(&overdue.task, 2, &after).await;
-        self.overdue(&overdue.task).await;
         let (working, _) = self.produced("Working").await;
         self.needs(&working.task, 4, &after).await;
         assert_eq!(self.state(&working.task).await, ("working".to_owned(), 5));
@@ -2519,7 +2553,9 @@ impl OwnedTransitions<'_> {
             )
             .await;
         }
-        let (key, reopened) = self.decide(&done, "reopen", 5).await;
+        let (key, reopened) = self
+            .after_deadline(&overdue.task, self.decide(&done, "reopen", 5))
+            .await;
         assert_eq!(reopened["status"], "todo");
         assert_eq!(reopened["revision"], "6");
         assert!(reopened.get("result_id").is_none(), "nothing is current");
