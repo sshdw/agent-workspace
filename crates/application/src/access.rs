@@ -51,7 +51,8 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::WorkspaceManage
         | Action::ProjectsManage
         | Action::AgentsRegister
-        | Action::AgentsSpawn => {
+        | Action::AgentsSpawn
+        | Action::AgentsControl => {
             if actor.kind != PrincipalKind::Human {
                 Decision::Deny
             } else {

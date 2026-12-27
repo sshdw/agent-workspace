@@ -6132,6 +6132,477 @@ impl GrantCheck<'_> {
         .unwrap();
         assert_eq!(stored.as_deref(), Some("working"));
     }
+
+    async fn agent_registry_mutations(&self) {
+        let owner = &self.owner;
+        let workspace = self.workspace;
+        let new = Uuid::new_v4;
+        let project = json_ok(
+            self.signed(
+                owner,
+                "/projects",
+                json!({
+                    "name": "Registry",
+                    "review_policy": {},
+                    "visibility": "workspace"
+                }),
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["project_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let agent = json_ok(
+            self.signed(owner, "/agents", json!({ "display_name": "Mutable" }))
+                .header("Idempotency-Key", new().to_string())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        json_ok(
+            self.grant(
+                owner,
+                &project,
+                &agent,
+                &["tasks.read", "tasks.claim", "operations.read"],
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let issued = json_ok(
+            self.signed(
+                owner,
+                "/credentials",
+                json!({
+                    "principal_id": agent,
+                    "authority": { "scopes": [
+                        "agents.session", "agents.read", "tasks.read", "tasks.claim",
+                        "operations.read"
+                    ]},
+                    "expires_at": self.expires
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let token = issued["token"].as_str().unwrap().to_owned();
+        let agent_url = format!("/v1/workspaces/{workspace}/agents/{agent}");
+        let patch = |who: &Person, key: Uuid, body: Value| {
+            self.hub
+                .patch(&agent_url)
+                .header("Origin", ORIGIN)
+                .header("Cookie", &who.cookie)
+                .header("X-AW-CSRF", &who.csrf)
+                .header("Idempotency-Key", key.to_string())
+                .json(&body)
+        };
+        let update_key = new();
+        let updated = json_ok(
+            patch(
+                owner,
+                update_key,
+                json!({
+                    "expected_revision": "1",
+                    "display_name": "Narrowed",
+                    "authority": { "scopes": ["agents.session", "agents.read"] }
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(updated["display_name"], "Narrowed");
+        assert_eq!(updated["revision"], "2");
+        assert_eq!(
+            updated["authority"]["scopes"],
+            json!(["agents.session", "agents.read"])
+        );
+        let replay = patch(
+            owner,
+            update_key,
+            json!({
+                "expected_revision": "1",
+                "display_name": "Narrowed",
+                "authority": { "scopes": ["agents.session", "agents.read"] }
+            }),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(
+            replay
+                .headers()
+                .get("idempotent-replay")
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(json_ok(replay, StatusCode::OK).await, updated);
+        json_error(
+            patch(
+                owner,
+                update_key,
+                json!({ "expected_revision": "1", "display_name": "Other" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+        )
+        .await;
+        json_error(
+            patch(
+                owner,
+                new(),
+                json!({ "expected_revision": "9", "display_name": "Stale" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "revision_conflict",
+        )
+        .await;
+        json_error(
+            patch(
+                owner,
+                new(),
+                json!({
+                    "expected_revision": "2",
+                    "authority": { "scopes": ["agents.session", "agents.read", "tasks.claim"] }
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        json_error(
+            self.hub
+                .patch(&agent_url)
+                .bearer_auth(&token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": "2", "display_name": "Self" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        json_error(
+            patch(
+                &self.reader,
+                new(),
+                json!({ "expected_revision": "2", "display_name": "Peer" }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let directory = json_ok(
+            self.hub
+                .get(&agent_url)
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            directory["authority"]["scopes"],
+            json!(["agents.session", "agents.read"])
+        );
+        let opened = json_ok(
+            self.hub
+                .post(&format!("{agent_url}/sessions"))
+                .bearer_auth(&token)
+                .header("Idempotency-Key", new().to_string())
+                .json(
+                    &json!({"negotiation":{"client_kind":"cli","client_version":"1",
+                    "versions":["1.0"],"capabilities":["tasks.claim"]}}),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let session = opened["session_id"].as_str().unwrap().to_owned();
+        let task = json_ok(
+            self.signed(
+                owner,
+                "/tasks",
+                json!({
+                    "project_id": project,
+                    "title": "Held by agent",
+                    "description": "Deregister recovers this attempt.",
+                    "priority": 0,
+                    "acceptance_criteria": ["recovered"]
+                }),
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let task_id = task["task_id"].as_str().unwrap().to_owned();
+        json_error(
+            self.hub
+                .post(&format!("/v1/workspaces/{workspace}/tasks/{task_id}/claim"))
+                .bearer_auth(&token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": task["revision"], "session_id": session }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        json_error(
+            patch(
+                owner,
+                new(),
+                json!({
+                    "expected_revision": "2",
+                    "authority": { "scopes": [
+                        "agents.session", "agents.read", "tasks.read", "tasks.claim",
+                        "operations.read"
+                    ] }
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        let worker = json_ok(
+            self.signed(owner, "/agents", json!({ "display_name": "Worker" }))
+                .header("Idempotency-Key", new().to_string())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        json_ok(
+            self.grant(
+                owner,
+                &project,
+                &worker,
+                &["tasks.read", "tasks.claim", "operations.read"],
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        let worker_token = json_ok(
+            self.signed(
+                owner,
+                "/credentials",
+                json!({
+                    "principal_id": worker,
+                    "authority": { "scopes": [
+                        "agents.session", "tasks.read", "tasks.claim", "operations.read"
+                    ]},
+                    "expires_at": self.expires
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let worker_session = json_ok(
+            self.hub
+                .post(&format!(
+                    "/v1/workspaces/{workspace}/agents/{worker}/sessions"
+                ))
+                .bearer_auth(&worker_token)
+                .header("Idempotency-Key", new().to_string())
+                .json(
+                    &json!({"negotiation":{"client_kind":"cli","client_version":"1",
+                    "versions":["1.0"],"capabilities":["tasks.claim"]}}),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let claimed = json_ok(
+            self.hub
+                .post(&format!("/v1/workspaces/{workspace}/tasks/{task_id}/claim"))
+                .bearer_auth(&worker_token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({
+                    "expected_revision": task["revision"],
+                    "session_id": worker_session
+                }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let lease_id = claimed["lease"]["lease_id"].as_str().unwrap().to_owned();
+        let deregister_key = new();
+        let deregistered = json_ok(
+            self.signed(
+                owner,
+                &format!("/agents/{worker}/deregister"),
+                json!({ "expected_revision": "1", "reason": "retired" }),
+            )
+            .header("Idempotency-Key", deregister_key.to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(deregistered["lifecycle"], "stopped");
+        assert_eq!(deregistered["presence"], "offline");
+        assert_eq!(deregistered["revision"], "2");
+        let deregister_replay = self
+            .signed(
+                owner,
+                &format!("/agents/{worker}/deregister"),
+                json!({ "expected_revision": "1", "reason": "retired" }),
+            )
+            .header("Idempotency-Key", deregister_key.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            json_ok(deregister_replay, StatusCode::OK).await,
+            deregistered
+        );
+        json_error(
+            self.signed(
+                owner,
+                &format!("/agents/{worker}/deregister"),
+                json!({ "expected_revision": "2", "reason": "again" }),
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::CONFLICT,
+            "invalid_transition",
+        )
+        .await;
+        json_error(
+            self.hub
+                .post(&format!(
+                    "/v1/workspaces/{workspace}/agents/{worker}/sessions/{worker_session}/heartbeat"
+                ))
+                .bearer_auth(&worker_token)
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "work_state": "idle" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "invalid_credential",
+        )
+        .await;
+        let lost = json_ok(
+            self.hub
+                .get(&format!("/v1/workspaces/{workspace}/tasks/{task_id}"))
+                .header("Cookie", &owner.cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(lost["status"], "worker_lost");
+        let recovery: (String, String) = sqlx::query_as(
+            "SELECT state, observed_loss_cause FROM aw.recovery_packages
+             WHERE task_id = $1::uuid",
+        )
+        .bind(&task_id)
+        .fetch_one(self.admin)
+        .await
+        .unwrap();
+        assert_eq!(recovery.1, "agent_deregistered");
+        let lease_state: String =
+            sqlx::query_scalar("SELECT state FROM aw.task_leases WHERE lease_id = $1::uuid")
+                .bind(&lease_id)
+                .fetch_one(self.admin)
+                .await
+                .unwrap();
+        assert_eq!(lease_state, "revoked");
+        json_error(
+            self.signed(
+                &self.reader,
+                &format!("/agents/{agent}/deregister"),
+                json!({ "expected_revision": "2", "reason": "no" }),
+            )
+            .header("Idempotency-Key", new().to_string())
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        json_error(
+            self.hub
+                .post(&format!("{agent_url}/deregister"))
+                .header("Idempotency-Key", new().to_string())
+                .json(&json!({ "expected_revision": "2", "reason": "cookie missing csrf" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -9155,6 +9626,7 @@ async fn identity_auth_acl_and_revocation() {
     check.project_repositories(&workspace_b).await;
     check.member_grants(&workspace_b).await;
     check.session_lifecycle().await;
+    check.agent_registry_mutations().await;
     check.owners().await;
 
     let _ = member_id;

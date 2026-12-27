@@ -49,6 +49,26 @@ pub struct CloseSession {
     pub incarnation: [u8; 16],
 }
 
+pub struct UpdateAgent {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub agent_id: [u8; 16],
+    pub expected_revision: i64,
+    pub display_name: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub lifetime_expires_at: Option<String>,
+}
+
+pub struct DeregisterAgent {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub agent_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 pub trait RegistryStore: Clone + Send + Sync + 'static {
     /// The caller becomes the owner. Their proof is checked under the workspace clock.
     fn register_agent(
@@ -79,5 +99,17 @@ pub trait RegistryStore: Clone + Send + Sync + 'static {
     fn close_session(
         &self,
         command: CloseSession,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// Edit metadata or narrow the agent's stored authority ceiling.
+    fn update_agent(
+        &self,
+        command: UpdateAgent,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// End registry participation and recover live work owned by the agent.
+    fn deregister_agent(
+        &self,
+        command: DeregisterAgent,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

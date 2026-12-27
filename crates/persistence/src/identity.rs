@@ -7,7 +7,10 @@ use aw_application::{
         Login, MembershipRow, SessionOutcome, SessionRow, WorkspaceRow,
     },
     operation::{OperationKind, RECEIPT_DAYS},
-    registry::{AgentRow, AgentSessionRow, CloseSession, HeartbeatSession, RegistryStore},
+    registry::{
+        AgentRow, AgentSessionRow, CloseSession, DeregisterAgent, HeartbeatSession, RegistryStore,
+        UpdateAgent,
+    },
     task::{Proof, ProofClass, ReviewPolicy, TaskConflict, TaskFailure, TaskOutcome},
     workspace::{
         ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
@@ -1244,6 +1247,23 @@ impl IdentityStore for IdentityAdapter {
         else {
             return Err(IdentityError::InvalidCredential);
         };
+        let mut scopes = read_scopes(ceiling.0);
+        if kind == "agent" {
+            let agent_ceiling: Option<Value> = sqlx::query_scalar(
+                "SELECT permission_ceiling FROM aw.agents
+                 WHERE workspace_id = $1 AND agent_id = $2",
+            )
+            .bind(workspace_id)
+            .bind(principal_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err_sql)?
+            .flatten();
+            if let Some(value) = agent_ceiling {
+                let allowed = read_scopes(value);
+                scopes.retain(|scope| allowed.iter().any(|item| item == scope));
+            }
+        }
         Ok(BearerPrincipal {
             workspace_id: bytes(workspace_id),
             principal_id: bytes(principal_id),
@@ -1251,7 +1271,7 @@ impl IdentityStore for IdentityAdapter {
             kind,
             user_id: user_id.map(bytes),
             owner_principal_id: owner.map(bytes),
-            scopes: read_scopes(ceiling.0),
+            scopes,
         })
     }
 
@@ -3634,6 +3654,288 @@ impl RegistryStore for IdentityAdapter {
             replay: false,
         })
     }
+
+    async fn update_agent(&self, command: UpdateAgent) -> Result<TaskOutcome, TaskFailure> {
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        if command.display_name.is_none()
+            && command.scopes.is_none()
+            && command.lifetime_expires_at.is_none()
+        {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let display = match command.display_name.as_deref() {
+            Some(value) => Some(
+                display_name(value)
+                    .map_err(|_| TaskFailure::InvalidRequest)?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        if let Some(scopes) = command.scopes.as_deref() {
+            validate_scopes(scopes)?;
+        }
+        let lifetime = match command.lifetime_expires_at.as_deref() {
+            Some(value) => Some(
+                OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| TaskFailure::InvalidRequest)?,
+            ),
+            None => None,
+        };
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let agent_id = uuid_of(command.agent_id);
+        let digest = task::fingerprint(
+            OperationKind::UpdateAgent.as_str(),
+            &json!({
+                "agent_id": agent_id,
+                "display_name": display,
+                "expected_revision": command.expected_revision,
+                "lifetime_expires_at": command.lifetime_expires_at,
+                "scopes": command.scopes,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        require_human_agent_action(&access, Action::AgentsRegister)?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let agent =
+            load_owned_agent(&mut tx, workspace_id, agent_id, access.principal_id, at).await?;
+        if agent.disabled || agent.lifecycle != "active" {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        if agent.revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        if let Some(scopes) = command.scopes.as_deref() {
+            narrow_ceiling(agent.ceiling.as_ref(), scopes)?;
+        }
+        let next_lifetime = match lifetime {
+            Some(until) => Some(bound_lifetime(&mut tx, workspace_id, &agent, until, at).await?),
+            None => agent.lifetime_ends_at,
+        };
+        if lifetime.is_some()
+            && agent
+                .lifetime_ends_at
+                .is_some_and(|current| next_lifetime.is_some_and(|next| next > current))
+        {
+            return Err(TaskFailure::PermissionDenied);
+        }
+        let next_name = display.unwrap_or_else(|| agent.display_name.clone());
+        let next_ceiling = command
+            .scopes
+            .as_ref()
+            .map(|scopes| scopes_json(scopes))
+            .or(agent.ceiling.clone());
+        let next_revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.agents
+             SET display_name = $3, permission_ceiling = $4, lifetime_ends_at = $5,
+                 revision = revision + 1
+             WHERE workspace_id = $1 AND agent_id = $2
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(agent_id)
+        .bind(&next_name)
+        .bind(next_ceiling.as_ref().map(sqlx::types::Json))
+        .bind(next_lifetime)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        if command.scopes.is_some() || lifetime.is_some() {
+            bump_authz(&mut tx, workspace_id)
+                .await
+                .map_err(|_| TaskFailure::Unavailable)?;
+        }
+        let body = project_agent(&mut tx, workspace_id, agent_id, at).await?;
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::UpdateAgent,
+                fingerprint: &digest,
+                target_type: "agent",
+                target_id: agent_id,
+                project_id: None,
+                status: 200,
+                body,
+                succeeded: true,
+                action: Action::AgentsRegister.scope(),
+                version: next_revision,
+                reason: None,
+                event_type: Some("agent.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn deregister_agent(&self, command: DeregisterAgent) -> Result<TaskOutcome, TaskFailure> {
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        checked_reason(&command.reason)?;
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let agent_id = uuid_of(command.agent_id);
+        let digest = task::fingerprint(
+            OperationKind::DeregisterAgent.as_str(),
+            &json!({
+                "agent_id": agent_id,
+                "expected_revision": command.expected_revision,
+                "reason": command.reason,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        require_human_agent_action(&access, Action::AgentsControl)?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let agent =
+            load_owned_agent(&mut tx, workspace_id, agent_id, access.principal_id, at).await?;
+        if agent.disabled || agent.lifecycle != "active" {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        if agent.revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        let next_revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.agents SET lifecycle = 'stopped', revision = revision + 1
+             WHERE workspace_id = $1 AND agent_id = $2 AND lifecycle = 'active'
+             RETURNING revision",
+        )
+        .bind(workspace_id)
+        .bind(agent_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "UPDATE aw.principals SET disabled_at = $3
+             WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(agent_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        sqlx::query(
+            "UPDATE aw.agent_sessions
+             SET ended_at = GREATEST(created_at, $3), end_reason = $4,
+                 capability_revision = capability_revision + 1
+             WHERE workspace_id = $1 AND agent_id = $2 AND ended_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(agent_id)
+        .bind(at)
+        .bind(&command.reason)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        bump_authz(&mut tx, workspace_id)
+            .await
+            .map_err(|_| TaskFailure::Unavailable)?;
+        let body = json!({
+            "agent_id": agent_id,
+            "display_name": agent.display_name,
+            "owner_id": agent.owner_id,
+            "revision": next_revision.to_string(),
+            "presence": "offline",
+            "work_state": "unknown",
+            "lifecycle": "stopped",
+            "availability": "unknown",
+            "authority": { "scopes": agent.ceiling.clone().map(read_scopes).unwrap_or_default() },
+            "capabilities": [],
+            "parent_agent_id": agent.parent_agent_id,
+        });
+        outbox::insert_receipt(
+            &mut tx,
+            Receipt {
+                workspace_id,
+                actor_id: access.principal_id,
+                operation_id,
+                kind: OperationKind::DeregisterAgent,
+                fingerprint: &digest,
+                target_type: "agent",
+                target_id: agent_id,
+                status: 200,
+                body: &body,
+                succeeded: true,
+                at,
+            },
+        )
+        .await
+        .map_err(task::unavailable)?;
+        task::recover_agent_attempts(
+            &mut tx,
+            workspace_id,
+            agent_id,
+            at,
+            access.principal_id,
+            operation_id,
+        )
+        .await?;
+        outbox::insert_audit(
+            &mut tx,
+            Audit {
+                workspace_id,
+                project_id: None,
+                actor_id: access.principal_id,
+                session_id: None,
+                operation_id: Some(operation_id),
+                target_type: "agent",
+                target_id: agent_id,
+                target_version: next_revision,
+                action: Action::AgentsControl.scope(),
+                result: "succeeded",
+                reason: Some(command.reason.as_str()),
+                at,
+            },
+        )
+        .await
+        .map_err(task::unavailable)?;
+        let facts = [Fact {
+            event_type: "agent.changed",
+            aggregate_type: "agent",
+            aggregate_id: agent_id,
+            aggregate_version: next_revision,
+            change: "updated",
+        }];
+        outbox::insert_facts(
+            &mut tx,
+            outbox::OutboxWrite {
+                workspace_id,
+                project_id: None,
+                actor_id: access.principal_id,
+                session_id: None,
+                operation_id,
+                at,
+                facts: &facts,
+            },
+        )
+        .await
+        .map_err(task::unavailable)?;
+        let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+        tx.commit().await.map_err(task::unavailable)?;
+        Ok(TaskOutcome {
+            status: 200,
+            body_json,
+            replay: false,
+        })
+    }
 }
 
 fn require_bound_agent(access: &task::Access, agent_id: Uuid) -> Result<(), TaskFailure> {
@@ -3647,6 +3949,204 @@ fn require_bound_agent(access: &task::Access, agent_id: Uuid) -> Result<(), Task
         return Err(TaskFailure::NotFound);
     }
     Ok(())
+}
+
+fn require_human_agent_action(access: &task::Access, action: Action) -> Result<(), TaskFailure> {
+    if access.kind != PrincipalKind::Human || !access.allows(action) {
+        Err(TaskFailure::PermissionDenied)
+    } else {
+        Ok(())
+    }
+}
+
+struct OwnedAgent {
+    display_name: String,
+    owner_id: Uuid,
+    parent_agent_id: Option<Uuid>,
+    revision: i64,
+    lifecycle: String,
+    lifetime_ends_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    ceiling: Option<Value>,
+    disabled: bool,
+}
+
+type OwnedAgentRow = (
+    String,
+    Uuid,
+    Option<Uuid>,
+    i64,
+    String,
+    Option<OffsetDateTime>,
+    OffsetDateTime,
+    Option<Value>,
+    Option<OffsetDateTime>,
+);
+
+async fn load_owned_agent(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+    actor_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<OwnedAgent, TaskFailure> {
+    let row: Option<OwnedAgentRow> = sqlx::query_as(
+        "SELECT a.display_name, p.owner_principal_id, a.parent_agent_id, a.revision, a.lifecycle,
+                a.lifetime_ends_at, a.created_at, a.permission_ceiling, p.disabled_at
+         FROM aw.agents a
+         JOIN aw.principals p
+           ON p.workspace_id = a.workspace_id AND p.principal_id = a.agent_id
+         WHERE a.workspace_id = $1 AND a.agent_id = $2
+         FOR UPDATE OF a, p",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some((
+        display_name,
+        owner_id,
+        parent_agent_id,
+        revision,
+        lifecycle,
+        lifetime_ends_at,
+        created_at,
+        ceiling,
+        disabled_at,
+    )) = row
+    else {
+        return Err(TaskFailure::NotFound);
+    };
+    if owner_id != actor_id || lifetime_ends_at.is_some_and(|until| until <= at) {
+        return Err(TaskFailure::NotFound);
+    }
+    Ok(OwnedAgent {
+        display_name,
+        owner_id,
+        parent_agent_id,
+        revision,
+        lifecycle,
+        lifetime_ends_at,
+        created_at,
+        ceiling,
+        disabled: disabled_at.is_some(),
+    })
+}
+
+fn narrow_ceiling(current: Option<&Value>, next: &[String]) -> Result<(), TaskFailure> {
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let allowed = read_scopes(current.clone());
+    if next
+        .iter()
+        .all(|scope| allowed.iter().any(|item| item == scope))
+    {
+        Ok(())
+    } else {
+        Err(TaskFailure::PermissionDenied)
+    }
+}
+
+async fn bound_lifetime(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent: &OwnedAgent,
+    until: OffsetDateTime,
+    at: OffsetDateTime,
+) -> Result<OffsetDateTime, TaskFailure> {
+    if until <= at || until <= agent.created_at {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    if agent.parent_agent_id.is_none() {
+        return Ok(until);
+    }
+    let parent = task::live_agent(
+        tx,
+        workspace_id,
+        agent.parent_agent_id.ok_or(TaskFailure::NotFound)?,
+    )
+    .await
+    .map_err(task::unavailable)?
+    .ok_or(TaskFailure::NotFound)?;
+    let child_cap = agent.created_at + Duration::hours(registry::CHILD_LIFETIME_HOURS);
+    let bound = parent.until.map_or(child_cap, |end| end.min(child_cap));
+    if until > bound {
+        Err(TaskFailure::InvalidRequest)
+    } else {
+        Ok(until)
+    }
+}
+
+async fn project_agent(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+    at: OffsetDateTime,
+) -> Result<Value, TaskFailure> {
+    let row: (
+        String,
+        Uuid,
+        Option<Uuid>,
+        i64,
+        String,
+        Option<OffsetDateTime>,
+        Option<Value>,
+    ) = sqlx::query_as(
+        "SELECT a.display_name, p.owner_principal_id, a.parent_agent_id, a.revision, a.lifecycle,
+                a.lifetime_ends_at, a.permission_ceiling
+         FROM aw.agents a
+         JOIN aw.principals p
+           ON p.workspace_id = a.workspace_id AND p.principal_id = a.agent_id
+         WHERE a.workspace_id = $1 AND a.agent_id = $2",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let observed: Option<(String,)> = sqlx::query_as(
+        "SELECT s.reported_work_state
+         FROM aw.agent_sessions s
+         JOIN aw.api_tokens t
+           ON (t.workspace_id, t.principal_id, t.api_token_id)
+              = (s.workspace_id, s.agent_id, s.api_token_id)
+         WHERE s.workspace_id = $1 AND s.agent_id = $2
+           AND s.ended_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > $3
+           AND s.reported_work_state IS NOT NULL
+         ORDER BY s.last_seen_at DESC NULLS LAST
+         LIMIT 1",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .bind(at)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let (presence, work_state) = match observed {
+        Some((work_state,)) => ("online", work_state),
+        None => ("unknown", "unknown".to_owned()),
+    };
+    let mut body = json!({
+        "agent_id": agent_id,
+        "display_name": row.0,
+        "owner_id": row.1,
+        "revision": row.3.to_string(),
+        "presence": presence,
+        "work_state": work_state,
+        "lifecycle": row.4,
+        "availability": "unknown",
+        "authority": { "scopes": row.6.clone().map(read_scopes).unwrap_or_default() },
+        "capabilities": [],
+    });
+    if let Some(parent) = row.2 {
+        body["parent_agent_id"] = json!(parent);
+    }
+    if let Some(until) = row.5 {
+        body["lifetime_expires_at"] = json!(ts(until));
+    }
+    Ok(body)
 }
 
 struct BoundSession {

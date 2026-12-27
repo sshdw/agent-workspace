@@ -175,7 +175,7 @@ pub(super) async fn project(
             "revision": row.try_get::<i64,_>("revision").map_err(unavailable)?.to_string(),
             "lifecycle": row.try_get::<String,_>("lifecycle").map_err(unavailable)?,
             "presence": observed.0, "work_state": observed.1, "availability":"unknown",
-            "authority":{"scopes":[]}, "capabilities":[]
+            "authority":{"scopes": stored_scopes(tx, query.workspace, id).await?}, "capabilities":[]
         }));
         last = Some(Key(0, until, id));
     }
@@ -249,11 +249,28 @@ async fn children(
             "revision": row.try_get::<i64, _>("revision").map_err(unavailable)?.to_string(),
             "lifecycle": row.try_get::<String, _>("lifecycle").map_err(unavailable)?,
             "presence": observed.0, "work_state": observed.1, "availability": "unknown",
-            "authority": {"scopes": []}, "capabilities": []
+            "authority": {"scopes": stored_scopes(tx, query.workspace, id).await?}, "capabilities": []
         }));
         last = Some(Key(0, until, id));
     }
     Ok(page.finish(items, if more { last.as_ref() } else { None }))
+}
+
+async fn stored_scopes(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: Uuid,
+    agent: Uuid,
+) -> Result<Vec<String>, TaskFailure> {
+    let ceiling: Option<Value> = sqlx::query_scalar(
+        "SELECT permission_ceiling FROM aw.agents WHERE workspace_id = $1 AND agent_id = $2",
+    )
+    .bind(workspace)
+    .bind(agent)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?
+    .flatten();
+    Ok(ceiling.as_ref().map(read_scopes).unwrap_or_default())
 }
 
 /// Latest heartbeat on a live session. Open alone is not an observation.

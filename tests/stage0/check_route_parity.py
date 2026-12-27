@@ -160,7 +160,6 @@ def fixture_bindings(source):
 KNOWN_MISSING = {
     ("acquireTaskLocks", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/resource-locks"): 'TASK-04-COORDINATION',
     ("decideSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage/{salvage_id}/decide"): 'TASK-05-RELIABILITY',
-    ("deregisterAgent", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/deregister"): 'TASK-02-IDENTITY',
     ("exportAudit", "GET", "/v1/workspaces/{workspace_id}/audit/export"): 'P1.5',
     ("getAgentControl", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}"): 'TASK-05-RELIABILITY',
     ("handoffTask", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/handoff"): 'TASK-05-RELIABILITY',
@@ -178,7 +177,6 @@ KNOWN_MISSING = {
     ("reportIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations/{integration_id}/report"): 'P3.1',
     ("requestAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
     ("sendMessage", "POST", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',
-    ("updateAgent", "PATCH", "/v1/workspaces/{workspace_id}/agents/{agent_id}"): 'TASK-02-IDENTITY',
     ("updateIntegration", "PATCH", "/v1/workspaces/{workspace_id}/integrations/{integration_id}"): 'P3.1',
 }
 

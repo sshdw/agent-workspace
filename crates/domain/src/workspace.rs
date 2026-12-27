@@ -34,9 +34,10 @@ impl Role {
         match action {
             Action::SessionSelf | Action::WorkspaceCreate => false,
             Action::WorkspaceRead | Action::ProjectsRead | Action::AgentsRead => true,
-            Action::AgentsRegister | Action::AgentsSpawn | Action::AgentsSession => {
-                matches!(self, Self::Owner | Self::Admin | Self::Member)
-            }
+            Action::AgentsRegister
+            | Action::AgentsSpawn
+            | Action::AgentsSession
+            | Action::AgentsControl => matches!(self, Self::Owner | Self::Admin | Self::Member),
             Action::ProjectsManage => matches!(self, Self::Owner | Self::Admin),
             Action::MembersManage | Action::WorkspaceManage => self == Self::Owner,
             Action::CredentialsManage => matches!(self, Self::Owner | Self::Admin | Self::Member),
