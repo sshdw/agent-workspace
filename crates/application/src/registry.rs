@@ -2,7 +2,10 @@
 
 use std::future::Future;
 
-use crate::{identity::IdentityError, task::Proof};
+use crate::{
+    identity::IdentityError,
+    task::{Proof, TaskFailure, TaskOutcome},
+};
 
 #[derive(Clone, Debug)]
 pub struct AgentRow {
@@ -21,6 +24,29 @@ pub struct AgentSessionRow {
     pub agent_id: [u8; 16],
     pub last_seen_at: String,
     pub ended_at: Option<String>,
+}
+
+pub struct HeartbeatSession {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub agent_id: [u8; 16],
+    pub session_id: [u8; 16],
+    pub work_state: String,
+    pub active_task_ids: Vec<[u8; 16]>,
+    pub active_operation_ids: Vec<[u8; 16]>,
+    pub incarnation: [u8; 16],
+}
+
+pub struct CloseSession {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub agent_id: [u8; 16],
+    pub session_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+    pub incarnation: [u8; 16],
 }
 
 pub trait RegistryStore: Clone + Send + Sync + 'static {
@@ -42,4 +68,16 @@ pub trait RegistryStore: Clone + Send + Sync + 'static {
         agent_id: [u8; 16],
         capabilities: String,
     ) -> impl Future<Output = Result<AgentSessionRow, IdentityError>> + Send;
+
+    /// Record observed presence. Does not renew a lease.
+    fn heartbeat_session(
+        &self,
+        command: HeartbeatSession,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    /// End the bound session and recover live work owned by that session.
+    fn close_session(
+        &self,
+        command: CloseSession,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

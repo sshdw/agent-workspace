@@ -7,7 +7,7 @@ use aw_application::{
         Login, MembershipRow, SessionOutcome, SessionRow, WorkspaceRow,
     },
     operation::{OperationKind, RECEIPT_DAYS},
-    registry::{AgentRow, AgentSessionRow, RegistryStore},
+    registry::{AgentRow, AgentSessionRow, CloseSession, HeartbeatSession, RegistryStore},
     task::{Proof, ProofClass, ReviewPolicy, TaskConflict, TaskFailure, TaskOutcome},
     workspace::{
         ArchiveGroup, ArchiveRepository, ConnectRepository, CreateGroup, CreateServicePrincipal,
@@ -32,6 +32,7 @@ use crate::{
     artifact::checked_reason,
     credential::{CredentialKind, OpaqueProof, PasswordRecord},
     mutate::{self, Mutation},
+    outbox::{self, Audit, Fact, Receipt},
     task::{self, disclosure::action_list_only},
 };
 
@@ -3406,6 +3407,319 @@ impl RegistryStore for IdentityAdapter {
             ended_at: None,
         })
     }
+
+    async fn heartbeat_session(
+        &self,
+        command: HeartbeatSession,
+    ) -> Result<TaskOutcome, TaskFailure> {
+        if !matches!(
+            command.work_state.as_str(),
+            "idle" | "working" | "blocked" | "waiting" | "reviewing" | "unknown"
+        ) {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let agent_id = uuid_of(command.agent_id);
+        let session_id = uuid_of(command.session_id);
+        let digest = task::fingerprint(
+            OperationKind::HeartbeatAgentSession.as_str(),
+            &json!({
+                "active_operation_ids": command.active_operation_ids,
+                "active_task_ids": command.active_task_ids,
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "work_state": command.work_state,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        require_bound_agent(&access, agent_id)?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let session =
+            load_bound_session(&mut tx, workspace_id, agent_id, session_id, access.token_id)
+                .await?;
+        if session.ended_at.is_some() {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        sqlx::query(
+            "UPDATE aw.agent_sessions
+             SET last_seen_at = GREATEST(created_at, $4), reported_work_state = $5
+             WHERE workspace_id = $1 AND agent_id = $2 AND session_id = $3 AND ended_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(agent_id)
+        .bind(session_id)
+        .bind(at)
+        .bind(&command.work_state)
+        .execute(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let body = session_document(
+            session_id,
+            agent_id,
+            session.revision,
+            "online",
+            "active",
+            at,
+            None,
+            None,
+            uuid_of(command.incarnation),
+        );
+        mutate::commit(
+            tx,
+            &access,
+            workspace_id,
+            operation_id,
+            Mutation {
+                kind: OperationKind::HeartbeatAgentSession,
+                fingerprint: &digest,
+                target_type: "session",
+                target_id: session_id,
+                project_id: None,
+                status: 200,
+                body,
+                succeeded: true,
+                action: Action::AgentsSession.scope(),
+                version: session.revision,
+                reason: None,
+                event_type: Some("session.changed"),
+                change: "updated",
+            },
+            at,
+        )
+        .await
+    }
+
+    async fn close_session(&self, command: CloseSession) -> Result<TaskOutcome, TaskFailure> {
+        if command.expected_revision < 1 {
+            return Err(TaskFailure::InvalidRequest);
+        }
+        checked_reason(&command.reason)?;
+        let workspace_id = uuid_of(command.workspace_id);
+        let operation_id = uuid_of(command.operation_id);
+        let agent_id = uuid_of(command.agent_id);
+        let session_id = uuid_of(command.session_id);
+        let digest = task::fingerprint(
+            OperationKind::CloseAgentSession.as_str(),
+            &json!({
+                "agent_id": agent_id,
+                "expected_revision": command.expected_revision,
+                "reason": command.reason,
+                "session_id": session_id,
+            }),
+        )?;
+        let (mut tx, access, at, _) =
+            task::begin(&self.pool, &command.proof, workspace_id, true).await?;
+        require_bound_agent(&access, agent_id)?;
+        if let Some(prior) =
+            task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
+        {
+            tx.commit().await.map_err(task::unavailable)?;
+            return Ok(prior);
+        }
+        let session =
+            load_bound_session(&mut tx, workspace_id, agent_id, session_id, access.token_id)
+                .await?;
+        if session.ended_at.is_some() {
+            return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+        }
+        if session.revision != command.expected_revision {
+            return Err(TaskFailure::Conflict(TaskConflict::Revision));
+        }
+        let next_revision: i64 = sqlx::query_scalar(
+            "UPDATE aw.agent_sessions
+             SET ended_at = GREATEST(created_at, $4), end_reason = $5,
+                 capability_revision = capability_revision + 1
+             WHERE workspace_id = $1 AND agent_id = $2 AND session_id = $3 AND ended_at IS NULL
+             RETURNING capability_revision",
+        )
+        .bind(workspace_id)
+        .bind(agent_id)
+        .bind(session_id)
+        .bind(at)
+        .bind(&command.reason)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(task::unavailable)?;
+        let seen = session.last_seen_at.unwrap_or(at);
+        let body = session_document(
+            session_id,
+            agent_id,
+            next_revision,
+            "offline",
+            "stopped",
+            seen,
+            Some(at),
+            Some(command.reason.as_str()),
+            uuid_of(command.incarnation),
+        );
+        outbox::insert_receipt(
+            &mut tx,
+            Receipt {
+                workspace_id,
+                actor_id: access.principal_id,
+                operation_id,
+                kind: OperationKind::CloseAgentSession,
+                fingerprint: &digest,
+                target_type: "session",
+                target_id: session_id,
+                status: 200,
+                body: &body,
+                succeeded: true,
+                at,
+            },
+        )
+        .await
+        .map_err(task::unavailable)?;
+        task::recover_closed_session(
+            &mut tx,
+            workspace_id,
+            session_id,
+            at,
+            access.principal_id,
+            operation_id,
+        )
+        .await?;
+        outbox::insert_audit(
+            &mut tx,
+            Audit {
+                workspace_id,
+                project_id: None,
+                actor_id: access.principal_id,
+                session_id: Some(session_id),
+                operation_id: Some(operation_id),
+                target_type: "session",
+                target_id: session_id,
+                target_version: next_revision,
+                action: Action::AgentsSession.scope(),
+                result: "succeeded",
+                reason: Some(command.reason.as_str()),
+                at,
+            },
+        )
+        .await
+        .map_err(task::unavailable)?;
+        let facts = [Fact {
+            event_type: "session.changed",
+            aggregate_type: "session",
+            aggregate_id: session_id,
+            aggregate_version: next_revision,
+            change: "updated",
+        }];
+        outbox::insert_facts(
+            &mut tx,
+            outbox::OutboxWrite {
+                workspace_id,
+                project_id: None,
+                actor_id: access.principal_id,
+                session_id: Some(session_id),
+                operation_id,
+                at,
+                facts: &facts,
+            },
+        )
+        .await
+        .map_err(task::unavailable)?;
+        let body_json = serde_json::to_string(&body).map_err(|_| TaskFailure::Unavailable)?;
+        tx.commit().await.map_err(task::unavailable)?;
+        Ok(TaskOutcome {
+            status: 200,
+            body_json,
+            replay: false,
+        })
+    }
+}
+
+fn require_bound_agent(access: &task::Access, agent_id: Uuid) -> Result<(), TaskFailure> {
+    if access.class != ProofClass::Bearer
+        || access.kind != PrincipalKind::Agent
+        || !access.allows(Action::AgentsSession)
+    {
+        return Err(TaskFailure::PermissionDenied);
+    }
+    if access.principal_id != agent_id {
+        return Err(TaskFailure::NotFound);
+    }
+    Ok(())
+}
+
+struct BoundSession {
+    revision: i64,
+    last_seen_at: Option<OffsetDateTime>,
+    ended_at: Option<OffsetDateTime>,
+}
+
+async fn load_bound_session(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    agent_id: Uuid,
+    session_id: Uuid,
+    token_id: Option<Uuid>,
+) -> Result<BoundSession, TaskFailure> {
+    let Some(token_id) = token_id else {
+        return Err(TaskFailure::PermissionDenied);
+    };
+    let row: Option<(i64, Option<OffsetDateTime>, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT capability_revision, last_seen_at, ended_at
+         FROM aw.agent_sessions
+         WHERE workspace_id = $1 AND agent_id = $2 AND session_id = $3 AND api_token_id = $4
+         FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(agent_id)
+    .bind(session_id)
+    .bind(token_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(task::unavailable)?;
+    let Some((revision, last_seen_at, ended_at)) = row else {
+        return Err(TaskFailure::NotFound);
+    };
+    Ok(BoundSession {
+        revision,
+        last_seen_at,
+        ended_at,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session_document(
+    session_id: Uuid,
+    agent_id: Uuid,
+    revision: i64,
+    presence: &str,
+    lifecycle: &str,
+    last_seen_at: OffsetDateTime,
+    ended_at: Option<OffsetDateTime>,
+    cause: Option<&str>,
+    incarnation: Uuid,
+) -> Value {
+    let mut body = json!({
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "revision": revision.to_string(),
+        "presence": presence,
+        "lifecycle": lifecycle,
+        "capabilities": {
+            "selected_version": aw_application::task::SESSION_VERSION,
+            "capabilities": {},
+            "deployment_incarnation": incarnation,
+        },
+        "last_seen_at": ts(last_seen_at),
+    });
+    if let Some(ended_at) = ended_at {
+        body["ended_at"] = json!(ts(ended_at));
+    }
+    if let Some(cause) = cause {
+        body["cause"] = json!(cause);
+    }
+    body
 }
 
 /// Materialize only authorized projects and the public policy fields. The legacy
