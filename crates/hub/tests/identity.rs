@@ -4419,7 +4419,7 @@ impl GrantCheck<'_> {
         const OWNER: &str =
             "UPDATE aw.memberships SET role = 'owner' WHERE principal_id = $1::uuid";
 
-        let (owner, steward, peer, reader) = (&self.owner, &self.steward, &self.peer, &self.reader);
+        let (owner, steward, reader) = (&self.owner, &self.steward, &self.reader);
         // `rechecks` promotes `steward` to `owner` and leaves that role in place.
         self.sql(ADMIN, &steward.principal).await;
         let workspace = Uuid::parse_str(self.workspace).unwrap();
@@ -4944,18 +4944,19 @@ impl GrantCheck<'_> {
             .unwrap();
         json_error(bearer_revoke, StatusCode::FORBIDDEN, "permission_denied").await;
 
-        // Demoting `peer` from owner to admin while its revoke waits for the clock refuses it.
-        self.sql(OWNER, &peer.principal).await;
+        // `rechecks` revokes `peer` as a member. Use the still-active `steward`.
+        // Demoting `steward` from owner to admin while its revoke waits for the clock refuses it.
+        self.sql(OWNER, &steward.principal).await;
         let raced = self
             .race(
                 revoke(
-                    peer,
+                    steward,
                     self.workspace,
                     &second_id,
                     new(),
                     json!({ "expected_revision": "1", "reason": "raced" }),
                 ),
-                Some((ADMIN, &peer.principal)),
+                Some((ADMIN, &steward.principal)),
             )
             .await;
         json_error(raced, StatusCode::FORBIDDEN, "permission_denied").await;
