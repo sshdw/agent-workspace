@@ -1000,6 +1000,7 @@ enum CollectionRoute {
     ExternalOperations,
     Agents,
     Agent(Uuid),
+    AgentChildren(Uuid),
     AgentSessions(Uuid),
     AgentSession(Uuid, Uuid),
     Tasks,
@@ -1242,6 +1243,23 @@ pub(super) async fn get_agent(
             Ok((
                 page_uuid(&workspace)?,
                 CollectionRoute::Agent(page_uuid(&agent)?),
+            ))
+        });
+    list_page(&state, &headers, &uri, ids).await
+}
+
+pub(super) async fn list_child_agents(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path((workspace, agent))| {
+            Ok((
+                page_uuid(&workspace)?,
+                CollectionRoute::AgentChildren(page_uuid(&agent)?),
             ))
         });
     list_page(&state, &headers, &uri, ids).await
@@ -1709,6 +1727,7 @@ async fn list_page(
             | CollectionRoute::Checkpoints(_)
             | CollectionRoute::Checkpoint(..)
             | CollectionRoute::Agent(_)
+            | CollectionRoute::AgentChildren(_)
             | CollectionRoute::AgentSessions(_)
             | CollectionRoute::AgentSession(..)
             | CollectionRoute::ArtifactUpload(_)
@@ -1810,6 +1829,10 @@ fn page_command(
         }
     } else if let CollectionRoute::Agent(id) = route {
         TaskCollection::Agent {
+            agent_id: *id.as_bytes(),
+        }
+    } else if let CollectionRoute::AgentChildren(id) = route {
+        TaskCollection::AgentChildren {
             agent_id: *id.as_bytes(),
         }
     } else if let CollectionRoute::AgentSessions(id) = route {

@@ -5604,6 +5604,177 @@ async fn identity_auth_acl_and_revocation() {
     assert_eq!(ended["lifecycle"], "stopped");
     assert!(ended["ended_at"].is_string());
     assert!(!ended.to_string().contains("private-reason"));
+    // Direct child agents follow the parent's visibility and also require
+    // direct-owner/self visibility on each returned child.
+    let children_url = format!("{agent_url}/children");
+    let first_child_id = child["agent_id"].as_str().unwrap().to_owned();
+    let second_child = json_ok(
+        hub.post(&children_url)
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({ "display_name": "Second child" }))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let second_child_id = second_child["agent_id"].as_str().unwrap().to_owned();
+    let grandchild = json_ok(
+        hub.post(&format!("{agents_url}/{first_child_id}/children"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({ "display_name": "Grandchild" }))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let grandchild_id = grandchild["agent_id"].as_str().unwrap().to_owned();
+    let mut expected_children = [first_child_id.clone(), second_child_id.clone()];
+    expected_children.sort();
+    let child_page_1 = json_ok(
+        read(format!("{children_url}?limit=1")).await,
+        StatusCode::OK,
+    )
+    .await;
+    let child_next = child_page_1["next_cursor"].as_str().unwrap();
+    let child_page_2 = json_ok(
+        read(format!("{children_url}?limit=1&page_cursor={child_next}")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(child_page_2["next_cursor"], Value::Null);
+    for (page, expected_id) in [
+        (&child_page_1, &expected_children[0]),
+        (&child_page_2, &expected_children[1]),
+    ] {
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["agent_id"], expected_id.as_str());
+        assert_eq!(items[0]["parent_agent_id"], agent_id.as_str());
+        assert_eq!(items[0]["lifecycle"], "active");
+        assert_eq!(items[0]["presence"], "unknown");
+        assert_eq!(items[0]["work_state"], "unknown");
+        assert_eq!(items[0]["availability"], "unknown");
+        assert_eq!(items[0]["authority"], json!({ "scopes": [] }));
+        assert_eq!(items[0]["capabilities"], json!([]));
+    }
+    // Invalid cursor and replaying under a different parent are rejected.
+    json_error(
+        read(format!(
+            "{children_url}?limit=1&page_cursor=not-a-valid-cursor"
+        ))
+        .await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    json_error(
+        read(format!(
+            "{second_url}/children?limit=1&page_cursor={child_next}"
+        ))
+        .await,
+        StatusCode::BAD_REQUEST,
+        "cursor_invalid",
+    )
+    .await;
+    // Hidden parent, unknown parent, child-as-parent, and cross-workspace return 404.
+    for (url, session) in [
+        (children_url.clone(), &member_cookie),
+        (format!("{agents_url}/{}/children", Uuid::new_v4()), &cookie),
+        (format!("{agents_url}/{first_child_id}/children"), &cookie),
+        (
+            format!("/v1/workspaces/{workspace_b}/agents/{agent_id}/children"),
+            &cookie,
+        ),
+    ] {
+        let denied = hub
+            .get(&url)
+            .header("Cookie", session)
+            .send()
+            .await
+            .unwrap();
+        json_error(denied, StatusCode::NOT_FOUND, "not_found").await;
+    }
+    // Wrong-action token is forbidden; unauthenticated is 401.
+    json_error(
+        hub.get(&children_url)
+            .bearer_auth(&rotating_token)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    json_error(
+        hub.get(&children_url).send().await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    )
+    .await;
+    // The parent agent itself satisfies self-read on the parent, but direct-owner/self
+    // visibility does not disclose its child agents.
+    let self_children = json_ok(
+        hub.get(&children_url)
+            .bearer_auth(selfread)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(self_children["items"], json!([]));
+    assert_eq!(self_children["next_cursor"], Value::Null);
+    // A visible parent's child owned by another principal is excluded (grandchild already excluded).
+    let (other_owner, original_owner): (Uuid, Uuid) = (
+        sqlx::query_scalar(
+            "SELECT principal_id FROM aw.principals
+             WHERE workspace_id = $1::uuid AND kind = 'human' AND principal_id <> (
+                 SELECT owner_principal_id FROM aw.principals WHERE principal_id = $2::uuid
+             ) LIMIT 1",
+        )
+        .bind(&workspace_a)
+        .bind(&second_child_id)
+        .fetch_one(&admin)
+        .await
+        .unwrap(),
+        sqlx::query_scalar(
+            "SELECT owner_principal_id FROM aw.principals WHERE principal_id = $1::uuid",
+        )
+        .bind(&second_child_id)
+        .fetch_one(&admin)
+        .await
+        .unwrap(),
+    );
+    sqlx::query("UPDATE aw.principals SET owner_principal_id = $1 WHERE principal_id = $2::uuid")
+        .bind(other_owner)
+        .bind(&second_child_id)
+        .execute(&admin)
+        .await
+        .unwrap();
+    let filtered = json_ok(read(children_url.clone()).await, StatusCode::OK).await;
+    let filtered_ids: Vec<&str> = filtered["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["agent_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(filtered_ids, vec![first_child_id.as_str()]);
+    assert!(!filtered_ids.contains(&second_child_id.as_str()));
+    assert!(!filtered_ids.contains(&grandchild_id.as_str()));
+    sqlx::query("UPDATE aw.principals SET owner_principal_id = $1 WHERE principal_id = $2::uuid")
+        .bind(original_owner)
+        .bind(&second_child_id)
+        .execute(&admin)
+        .await
+        .unwrap();
     // Inserted directly: the archived group and the fixed IDs have no write route.
     let groups_url = format!("/v1/workspaces/{workspace_a}/groups");
     let other_groups_url = format!("/v1/workspaces/{workspace_b}/groups");

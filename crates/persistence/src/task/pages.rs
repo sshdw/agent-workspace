@@ -174,6 +174,7 @@ impl Page {
             } => json!(["git-operations", project_id, task_id]),
             TaskCollection::Agents { project_id } => json!(["agents", project_id]),
             TaskCollection::Agent { agent_id } => json!(["agent", agent_id]),
+            TaskCollection::AgentChildren { agent_id } => json!(["agent-children", agent_id]),
             TaskCollection::AgentSessions { agent_id } => json!(["agent-sessions", agent_id]),
             TaskCollection::AgentSession {
                 agent_id,
@@ -283,6 +284,7 @@ impl Page {
             TaskCollection::ExternalOperations { .. } => &[Action::GitRead],
             TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
+            | TaskCollection::AgentChildren { .. }
             | TaskCollection::AgentSessions { .. }
             | TaskCollection::AgentSession { .. } => &[Action::AgentsRead],
             TaskCollection::Knowledge { .. } | TaskCollection::KnowledgeVersions { .. } => {
@@ -329,6 +331,7 @@ impl Page {
             self.target,
             TaskCollection::Agents { .. }
                 | TaskCollection::Agent { .. }
+                | TaskCollection::AgentChildren { .. }
                 | TaskCollection::AgentSessions { .. }
                 | TaskCollection::AgentSession { .. }
         ) {
@@ -442,6 +445,7 @@ impl Page {
             | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
+            | TaskCollection::AgentChildren { .. }
             | TaskCollection::AgentSessions { .. }
             | TaskCollection::AgentSession { .. } => {
                 return Err(TaskFailure::InvalidRequest);
@@ -783,6 +787,7 @@ impl Page {
             | TaskCollection::Credentials
             | TaskCollection::Agents { .. }
             | TaskCollection::Agent { .. }
+            | TaskCollection::AgentChildren { .. }
             | TaskCollection::AgentSessions { .. }
             | TaskCollection::AgentSession { .. } => Err(TaskFailure::InvalidRequest),
             TaskCollection::Tasks {

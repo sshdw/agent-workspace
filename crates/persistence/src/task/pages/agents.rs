@@ -73,6 +73,7 @@ pub(super) async fn project(
     let (project, only) = match query.target {
         TaskCollection::Agents { project_id } => (project_id.map(uuid_of), None),
         TaskCollection::Agent { agent_id }
+        | TaskCollection::AgentChildren { agent_id }
         | TaskCollection::AgentSessions { agent_id }
         | TaskCollection::AgentSession { agent_id, .. } => (None, Some(uuid_of(agent_id))),
         _ => return Err(TaskFailure::InvalidRequest),
@@ -93,12 +94,16 @@ pub(super) async fn project(
         .transpose()?;
     let mut until = cursor_until(query, after.as_ref(), at)?;
     *deadline = (*deadline).min(until);
-    // A session cursor seeks over session IDs, never over the owning agent.
+    // A child or session cursor seeks over child/session IDs, never over the parent agent.
+    let children_of = matches!(query.target, TaskCollection::AgentChildren { .. });
     let sessions_of = matches!(
         query.target,
         TaskCollection::AgentSessions { .. } | TaskCollection::AgentSession { .. }
     );
-    let agent_after = after.as_ref().filter(|_| !sessions_of).map(|key| key.2);
+    let agent_after = after
+        .as_ref()
+        .filter(|_| !children_of && !sessions_of)
+        .map(|key| key.2);
     // Current direct ownership/self is the same safe relationship used by the
     // existing task assignee filter. Do not expand private owners or descend
     // through a lineage whose delegation closure cannot yet be established.
@@ -145,6 +150,14 @@ pub(super) async fn project(
             until = until.min(expiry);
         }
     }
+    if children_of {
+        // Direct children are readable only when getAgent would disclose the parent.
+        if rows.is_empty() {
+            return Err(TaskFailure::NotFound);
+        }
+        let parent = only.ok_or(TaskFailure::InvalidRequest)?;
+        return children(query, tx, &page, actor, parent, after, until, at, deadline).await;
+    }
     if sessions_of {
         // Sessions are readable exactly when getAgent would disclose the agent.
         if rows.is_empty() {
@@ -171,6 +184,72 @@ pub(super) async fn project(
             .pop()
             .map(|item| item.to_string())
             .ok_or(TaskFailure::NotFound);
+    }
+    Ok(page.finish(items, if more { last.as_ref() } else { None }))
+}
+
+/// Project direct child agents of a visible parent. Each child must also satisfy
+/// the same direct-owner/self visibility predicate so children owned by another
+/// principal are never disclosed.
+#[allow(clippy::too_many_arguments)]
+async fn children(
+    query: &Page,
+    tx: &mut Transaction<'_, Postgres>,
+    page: &BoundPage<'_>,
+    actor: &Access,
+    parent: Uuid,
+    after: Option<Key>,
+    mut until: OffsetDateTime,
+    at: OffsetDateTime,
+    deadline: &mut OffsetDateTime,
+) -> Result<String, TaskFailure> {
+    let rows = sqlx::query(
+        "SELECT a.agent_id, a.display_name, a.lifecycle, a.revision, p.owner_principal_id,
+                a.lifetime_ends_at
+         FROM aw.agents a JOIN aw.principals p
+           ON (p.workspace_id, p.principal_id) = (a.workspace_id, a.agent_id)
+         WHERE a.workspace_id = $1 AND p.disabled_at IS NULL
+           AND a.parent_agent_id = $2 AND a.lifecycle = 'active'
+           AND (a.lifetime_ends_at IS NULL OR a.lifetime_ends_at > $5)
+           AND ((p.owner_principal_id = $3 AND $4) OR (a.agent_id = $3 AND NOT $4))
+           AND ($6::uuid IS NULL OR a.agent_id > $6)
+         ORDER BY a.agent_id LIMIT $7",
+    )
+    .bind(query.workspace)
+    .bind(parent)
+    .bind(actor.principal_id)
+    .bind(actor.kind == PrincipalKind::Human)
+    .bind(at)
+    .bind(after.map(|key| key.2))
+    .bind(query.limit + 1)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let more = rows.len() > query.limit as usize;
+    for row in &rows {
+        if let Some(expiry) = row
+            .try_get::<Option<OffsetDateTime>, _>("lifetime_ends_at")
+            .map_err(unavailable)?
+        {
+            *deadline = (*deadline).min(expiry);
+            until = until.min(expiry);
+        }
+    }
+    let mut items = Vec::new();
+    let mut last = None;
+    for row in rows.into_iter().take(query.limit as usize) {
+        let id: Uuid = row.try_get("agent_id").map_err(unavailable)?;
+        items.push(json!({
+            "agent_id": id,
+            "display_name": row.try_get::<String, _>("display_name").map_err(unavailable)?,
+            "owner_id": row.try_get::<Uuid, _>("owner_principal_id").map_err(unavailable)?,
+            "parent_agent_id": parent,
+            "revision": row.try_get::<i64, _>("revision").map_err(unavailable)?.to_string(),
+            "lifecycle": row.try_get::<String, _>("lifecycle").map_err(unavailable)?,
+            "presence": "unknown", "work_state": "unknown", "availability": "unknown",
+            "authority": {"scopes": []}, "capabilities": []
+        }));
+        last = Some(Key(0, until, id));
     }
     Ok(page.finish(items, if more { last.as_ref() } else { None }))
 }
@@ -327,6 +406,36 @@ mod tests {
         );
         assert!(matches!(
             cursor_until(&continuation, Some(&key), cutoff),
+            Err(TaskFailure::Gone("cursor_expired"))
+        ));
+
+        // Child-agent cursors use the same database-sampled cutoff and scope binding.
+        let child_page = Page::new(
+            ListTaskPage {
+                proof: Proof {
+                    class: ProofClass::WebSession,
+                    hex: String::new(),
+                },
+                workspace_id: [2; 16],
+                target: TaskCollection::AgentChildren { agent_id: [9; 16] },
+                limit: 1,
+                cursor: None,
+                cursor_key: [3; 32],
+                incarnation: [4; 16],
+            },
+            &access,
+            0,
+            Uuid::from_u128(5),
+            &CredentialDigest::from_storage([6; 32]),
+            prepared,
+        )
+        .expect("prepare child page");
+        assert_eq!(
+            cursor_until(&child_page, None, prepared).expect("child initial"),
+            cutoff
+        );
+        assert!(matches!(
+            cursor_until(&child_page, None, cutoff),
             Err(TaskFailure::Gone("cursor_expired"))
         ));
     }

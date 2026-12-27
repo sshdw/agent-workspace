@@ -255,6 +255,9 @@ pub enum TaskCollection {
     Agent {
         agent_id: [u8; 16],
     },
+    AgentChildren {
+        agent_id: [u8; 16],
+    },
     AgentSessions {
         agent_id: [u8; 16],
     },
