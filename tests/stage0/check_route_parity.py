@@ -173,7 +173,6 @@ KNOWN_MISSING = {
     ("reportAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}/report"): 'TASK-05-RELIABILITY',
     ("reportIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations/{integration_id}/report"): 'P3.1',
     ("requestAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
-    ("sendMessage", "POST", "/v1/workspaces/{workspace_id}/messages"): 'TASK-05-RELIABILITY',
     ("updateIntegration", "PATCH", "/v1/workspaces/{workspace_id}/integrations/{integration_id}"): 'P3.1',
 }
 

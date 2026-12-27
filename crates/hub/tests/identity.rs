@@ -8569,7 +8569,7 @@ async fn identity_auth_acl_and_revocation() {
     )
     .await;
 
-    // Messages have no write route yet, so the rows are inserted directly.
+    // Historical rows stay inserted so list and get keep covering stored audiences.
     let messages_url = format!("/v1/workspaces/{workspace_a}/messages");
     let message = |ordinal: u128| Uuid::from_u128(0x5000 + ordinal);
     // The member stayed in `current`, left `left` and joined `late` after its send.
@@ -8927,6 +8927,169 @@ async fn identity_auth_acl_and_revocation() {
         )
         .await;
     }
+
+    let send = |session: &str, csrf: &str, key: Uuid, body: Value| {
+        hub.post(&messages_url)
+            .header("Origin", ORIGIN)
+            .header("Cookie", session)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", key.to_string())
+            .json(&body)
+    };
+    let workspace_key = Uuid::new_v4();
+    let workspace_body = json!({
+        "scope": {"kind": "workspace"},
+        "kind": "text",
+        "body": "workspace hello"
+    });
+    let sent = json_ok(
+        send(&cookie, &csrf, workspace_key, workspace_body.clone())
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(sent["scope"]["kind"], "workspace");
+    assert_eq!(sent["body"], "workspace hello");
+    let sent_id = sent["message_id"].as_str().unwrap().to_owned();
+    json_ok(
+        history(format!("/{sent_id}"), &member_cookie).await,
+        StatusCode::OK,
+    )
+    .await;
+    let replayed = send(&cookie, &csrf, workspace_key, workspace_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed
+            .headers()
+            .get("idempotent-replay")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    let replayed = json_ok(replayed, StatusCode::CREATED).await;
+    assert_eq!(replayed["message_id"], sent_id);
+    json_error(
+        send(
+            &cookie,
+            &csrf,
+            workspace_key,
+            json!({"scope":{"kind":"workspace"},"kind":"text","body":"other"}),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::CONFLICT,
+        "idempotency_conflict",
+    )
+    .await;
+    json_ok(
+        send(
+            &member_cookie,
+            &member_csrf,
+            Uuid::new_v4(),
+            json!({
+                "scope": {"kind": "project", "project_id": open_project},
+                "kind": "text",
+                "body": "project hello",
+                "mentions": [{"kind": "task", "id": open_task, "project_id": open_project}]
+            }),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    let direct = json_ok(
+        send(
+            &cookie,
+            &csrf,
+            Uuid::new_v4(),
+            json!({
+                "scope": {"kind": "direct", "recipient_ids": [member_principal]},
+                "kind": "request",
+                "body": "please review"
+            }),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    json_ok(
+        history(
+            format!("/{}", direct["message_id"].as_str().unwrap()),
+            &member_cookie,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    json_error(
+        send(
+            &cookie,
+            &csrf,
+            Uuid::new_v4(),
+            json!({
+                "scope": {"kind": "direct", "recipient_ids": [Uuid::new_v4()]},
+                "kind": "text",
+                "body": "nobody"
+            }),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_reference",
+    )
+    .await;
+    json_error(
+        send(
+            &member_cookie,
+            &member_csrf,
+            Uuid::new_v4(),
+            json!({
+                "scope": {"kind": "project", "project_id": closed_project},
+                "kind": "text",
+                "body": "hidden project"
+            }),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await;
+    let writer = json_ok(
+        hub.post(&format!("/v1/workspaces/{workspace_a}/credentials"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .json(&json!({"principal_id":owner_principal,
+                "authority":{"scopes":["messages.read"]},"expires_at":expires}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    json_error(
+        hub.post(&messages_url)
+            .bearer_auth(writer["token"].as_str().unwrap())
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({"scope":{"kind":"workspace"},"kind":"text","body":"no write"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
 
     // Credential metadata: the caller's own and directly owned agents' only.
     let credentials_url = format!("/v1/workspaces/{workspace_a}/credentials");

@@ -692,6 +692,33 @@ pub struct MarkInbox {
     pub mark: InboxMark,
 }
 
+pub struct MessageReference {
+    pub kind: String,
+    pub id: [u8; 16],
+    pub project_id: Option<[u8; 16]>,
+    pub revision: Option<i64>,
+}
+
+pub struct MessageScope {
+    pub kind: String,
+    pub project_id: Option<[u8; 16]>,
+    pub task_id: Option<[u8; 16]>,
+    pub recipient_ids: Vec<[u8; 16]>,
+    pub group_ids: Vec<[u8; 16]>,
+}
+
+pub struct SendMessage {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub scope: MessageScope,
+    pub kind: String,
+    pub body: String,
+    pub reply_to_id: Option<[u8; 16]>,
+    pub mentions: Vec<MessageReference>,
+    pub related: Vec<MessageReference>,
+}
+
 /// `Selected` names the events by the listed targets and types.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventScope {
@@ -940,5 +967,10 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn mark_inbox(
         &self,
         command: MarkInbox,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn send_message(
+        &self,
+        command: SendMessage,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 }

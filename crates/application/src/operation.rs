@@ -76,6 +76,7 @@ pub enum OperationKind {
     MarkInboxDelivered,
     MarkInboxRead,
     AckInboxEvent,
+    SendMessage,
 }
 
 impl OperationKind {
@@ -155,6 +156,7 @@ impl OperationKind {
             Self::MarkInboxDelivered => "markInboxDelivered",
             Self::MarkInboxRead => "markInboxRead",
             Self::AckInboxEvent => "ackInboxEvent",
+            Self::SendMessage => "sendMessage",
         }
     }
 }
