@@ -137,7 +137,7 @@ pub(in crate::task) async fn send(
 
 fn checked(command: &SendMessage) -> Result<(), TaskFailure> {
     if !matches!(command.kind.as_str(), "text" | "request" | "notice")
-        || command.body.is_empty()
+        || command.body.trim().is_empty()
         || command.body.chars().count() > BODY_MAX
         || command.mentions.len() > LINK_MAX
         || command.related.len() > LINK_MAX
@@ -187,11 +187,15 @@ fn checked(command: &SendMessage) -> Result<(), TaskFailure> {
 }
 
 fn canonical(command: &SendMessage) -> Value {
+    let mut mentions: Vec<Value> = command.mentions.iter().map(reference_json).collect();
+    mentions.sort_by_key(std::string::ToString::to_string);
+    let mut related: Vec<Value> = command.related.iter().map(reference_json).collect();
+    related.sort_by_key(std::string::ToString::to_string);
     json!({
         "body": command.body,
         "kind": command.kind,
-        "mentions": command.mentions.iter().map(reference_json).collect::<Vec<_>>(),
-        "related": command.related.iter().map(reference_json).collect::<Vec<_>>(),
+        "mentions": mentions,
+        "related": related,
         "reply_to_id": command.reply_to_id.map(|id| uuid_of(id).to_string()),
         "scope": {
             "group_ids": command.scope.group_ids.iter().map(|id| uuid_of(*id).to_string()).collect::<Vec<_>>(),

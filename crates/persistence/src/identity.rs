@@ -1574,8 +1574,11 @@ impl WorkspaceStore for IdentityAdapter {
             return Err(IdentityError::RevisionConflict);
         }
         let owners: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM aw.memberships
-             WHERE workspace_id = $1 AND role = 'owner' AND removed_at IS NULL",
+            "SELECT count(*) FROM aw.memberships m
+             JOIN aw.principals p
+               ON p.workspace_id = m.workspace_id AND p.principal_id = m.principal_id
+             WHERE m.workspace_id = $1 AND m.role = 'owner'
+               AND m.removed_at IS NULL AND p.disabled_at IS NULL",
         )
         .bind(uuid_of(workspace_id))
         .fetch_one(&mut *tx)
@@ -2343,8 +2346,11 @@ impl WorkspaceStore for IdentityAdapter {
             return Err(TaskFailure::Conflict(TaskConflict::Revision));
         }
         let owners: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM aw.memberships
-             WHERE workspace_id = $1 AND role = 'owner' AND removed_at IS NULL",
+            "SELECT count(*) FROM aw.memberships m
+             JOIN aw.principals p
+               ON p.workspace_id = m.workspace_id AND p.principal_id = m.principal_id
+             WHERE m.workspace_id = $1 AND m.role = 'owner'
+               AND m.removed_at IS NULL AND p.disabled_at IS NULL",
         )
         .bind(workspace_id)
         .fetch_one(&mut *tx)
@@ -2445,12 +2451,18 @@ impl WorkspaceStore for IdentityAdapter {
                 "expected_revision": command.expected_revision,
                 "name": name,
                 "project_id": project_id,
-                "review_policy": command.review_policy.as_ref().map(|policy| json!({
-                    "allowed_reviewer_kinds": policy.allowed_reviewer_kinds,
-                    "critical": policy.critical,
-                    "require_review": policy.require_review,
-                    "required_check_ids": policy.required_check_ids,
-                })),
+                "review_policy": command.review_policy.as_ref().map(|policy| {
+                    let mut allowed_reviewer_kinds = policy.allowed_reviewer_kinds.clone();
+                    allowed_reviewer_kinds.sort();
+                    let mut required_check_ids = policy.required_check_ids.clone();
+                    required_check_ids.sort();
+                    json!({
+                        "allowed_reviewer_kinds": allowed_reviewer_kinds,
+                        "critical": policy.critical,
+                        "require_review": policy.require_review,
+                        "required_check_ids": required_check_ids,
+                    })
+                }),
                 "visibility": visibility,
             }),
         )?;
@@ -3498,17 +3510,18 @@ impl RegistryStore for IdentityAdapter {
         if session.ended_at.is_some() {
             return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
         }
-        sqlx::query(
+        let seen_at: OffsetDateTime = sqlx::query_scalar(
             "UPDATE aw.agent_sessions
              SET last_seen_at = GREATEST(created_at, $4), reported_work_state = $5
-             WHERE workspace_id = $1 AND agent_id = $2 AND session_id = $3 AND ended_at IS NULL",
+             WHERE workspace_id = $1 AND agent_id = $2 AND session_id = $3 AND ended_at IS NULL
+             RETURNING last_seen_at",
         )
         .bind(workspace_id)
         .bind(agent_id)
         .bind(session_id)
         .bind(at)
         .bind(&command.work_state)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(task::unavailable)?;
         let body = session_document(
@@ -3517,7 +3530,7 @@ impl RegistryStore for IdentityAdapter {
             session.revision,
             "online",
             "active",
-            at,
+            Some(seen_at),
             None,
             None,
             uuid_of(command.incarnation),
@@ -3583,12 +3596,12 @@ impl RegistryStore for IdentityAdapter {
         if session.revision != command.expected_revision {
             return Err(TaskFailure::Conflict(TaskConflict::Revision));
         }
-        let next_revision: i64 = sqlx::query_scalar(
+        let (next_revision, ended_at): (i64, OffsetDateTime) = sqlx::query_as(
             "UPDATE aw.agent_sessions
              SET ended_at = GREATEST(created_at, $4), end_reason = $5,
                  capability_revision = capability_revision + 1
              WHERE workspace_id = $1 AND agent_id = $2 AND session_id = $3 AND ended_at IS NULL
-             RETURNING capability_revision",
+             RETURNING capability_revision, ended_at",
         )
         .bind(workspace_id)
         .bind(agent_id)
@@ -3598,15 +3611,14 @@ impl RegistryStore for IdentityAdapter {
         .fetch_one(&mut *tx)
         .await
         .map_err(task::unavailable)?;
-        let seen = session.last_seen_at.unwrap_or(at);
         let body = session_document(
             session_id,
             agent_id,
             next_revision,
             "offline",
             "stopped",
-            seen,
-            Some(at),
+            session.last_seen_at,
+            Some(ended_at),
             Some(command.reason.as_str()),
             uuid_of(command.incarnation),
         );
@@ -3717,27 +3729,31 @@ impl RegistryStore for IdentityAdapter {
         let workspace_id = uuid_of(command.workspace_id);
         let operation_id = uuid_of(command.operation_id);
         let agent_id = uuid_of(command.agent_id);
+        let normalized_lifetime = lifetime
+            .map(|value| value.format(&time::format_description::well_known::Rfc3339))
+            .transpose()
+            .map_err(|_| TaskFailure::InvalidRequest)?;
         let digest = task::fingerprint(
             OperationKind::UpdateAgent.as_str(),
             &json!({
                 "agent_id": agent_id,
                 "display_name": display,
                 "expected_revision": command.expected_revision,
-                "lifetime_expires_at": command.lifetime_expires_at,
+                "lifetime_expires_at": normalized_lifetime,
                 "scopes": command.scopes,
             }),
         )?;
         let (mut tx, access, at, _) =
             task::begin(&self.pool, &command.proof, workspace_id, true).await?;
         require_human_agent_action(&access, Action::AgentsRegister)?;
+        let agent =
+            load_owned_agent(&mut tx, workspace_id, agent_id, access.principal_id, at).await?;
         if let Some(prior) =
             task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
         {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        let agent =
-            load_owned_agent(&mut tx, workspace_id, agent_id, access.principal_id, at).await?;
         if agent.disabled || agent.lifecycle != "active" {
             return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
         }
@@ -3829,14 +3845,14 @@ impl RegistryStore for IdentityAdapter {
         let (mut tx, access, at, _) =
             task::begin(&self.pool, &command.proof, workspace_id, true).await?;
         require_human_agent_action(&access, Action::AgentsControl)?;
+        let agent =
+            load_owned_agent(&mut tx, workspace_id, agent_id, access.principal_id, at).await?;
         if let Some(prior) =
             task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
         {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        let agent =
-            load_owned_agent(&mut tx, workspace_id, agent_id, access.principal_id, at).await?;
         if agent.disabled || agent.lifecycle != "active" {
             return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
         }
@@ -3879,7 +3895,7 @@ impl RegistryStore for IdentityAdapter {
         bump_authz(&mut tx, workspace_id)
             .await
             .map_err(|_| TaskFailure::Unavailable)?;
-        let body = json!({
+        let mut body = json!({
             "agent_id": agent_id,
             "display_name": agent.display_name,
             "owner_id": agent.owner_id,
@@ -3890,8 +3906,13 @@ impl RegistryStore for IdentityAdapter {
             "availability": "unknown",
             "authority": { "scopes": agent.ceiling.clone().map(read_scopes).unwrap_or_default() },
             "capabilities": [],
-            "parent_agent_id": agent.parent_agent_id,
         });
+        if let Some(parent_agent_id) = agent.parent_agent_id {
+            body["parent_agent_id"] = json!(parent_agent_id);
+        }
+        if let Some(lifetime_ends_at) = agent.lifetime_ends_at {
+            body["lifetime_expires_at"] = json!(ts(lifetime_ends_at));
+        }
         outbox::insert_receipt(
             &mut tx,
             Receipt {
@@ -4226,7 +4247,7 @@ fn session_document(
     revision: i64,
     presence: &str,
     lifecycle: &str,
-    last_seen_at: OffsetDateTime,
+    last_seen_at: Option<OffsetDateTime>,
     ended_at: Option<OffsetDateTime>,
     cause: Option<&str>,
     incarnation: Uuid,
@@ -4242,8 +4263,10 @@ fn session_document(
             "capabilities": {},
             "deployment_incarnation": incarnation,
         },
-        "last_seen_at": ts(last_seen_at),
     });
+    if let Some(last_seen_at) = last_seen_at {
+        body["last_seen_at"] = json!(ts(last_seen_at));
+    }
     if let Some(ended_at) = ended_at {
         body["ended_at"] = json!(ts(ended_at));
     }

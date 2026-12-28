@@ -56,6 +56,7 @@ struct Hit {
 
 pub(crate) struct Acquisition {
     pub conflicts: Vec<RecordedConflict>,
+    pub lock_ids: Vec<Uuid>,
     pub blocked: bool,
 }
 
@@ -123,6 +124,7 @@ pub(crate) async fn commit(
     if decided.prepared.is_empty() {
         return Ok(Acquisition {
             conflicts: Vec::new(),
+            lock_ids: Vec::new(),
             blocked: false,
         });
     }
@@ -181,13 +183,16 @@ pub(crate) async fn commit(
     if blocked {
         return Ok(Acquisition {
             conflicts,
+            lock_ids: Vec::new(),
             blocked: true,
         });
     }
     let (Some(lease_id), Some(expires_at)) = (grant.lease_id, grant.expires_at) else {
         return Err(TaskFailure::Unavailable);
     };
+    let mut lock_ids = Vec::with_capacity(claim_ids.len());
     for claim_id in &claim_ids {
+        let lock_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO aw.resource_locks (
                 workspace_id, resource_lock_id, task_id, resource_claim_id, lease_id,
@@ -195,7 +200,7 @@ pub(crate) async fn commit(
              ) VALUES ($1,$2,$3,$4,$5,'advisory',$6,$7)",
         )
         .bind(workspace_id)
-        .bind(Uuid::new_v4())
+        .bind(lock_id)
         .bind(task_id)
         .bind(claim_id)
         .bind(lease_id)
@@ -204,9 +209,11 @@ pub(crate) async fn commit(
         .execute(&mut **tx)
         .await
         .map_err(|_| TaskFailure::Unavailable)?;
+        lock_ids.push(lock_id);
     }
     Ok(Acquisition {
         conflicts,
+        lock_ids,
         blocked: false,
     })
 }
