@@ -79,7 +79,7 @@ const GRANT_PREDICATE: &str = "
 /// `$19` caller, `$20` workspace.read, `$21` messages.read, `$22` inbox.read,
 /// `$23` agents.read, `$24` credentials.manage, `$25` members.manage,
 /// `$26` knowledge.read, `$27` artifacts.read, `$28` quota.read, `$29` git.read,
-/// `$30` tasks.read, `$31` owner or admin. `$14` is the audit-reader flag.
+/// `$30` tasks.read, `$31` owner or admin, `$32` quota.manage. `$14` is the audit-reader flag.
 const TARGET_OK: &str = "
   a.target_id IS NULL
   OR CASE a.target_type
@@ -119,13 +119,13 @@ const TARGET_OK: &str = "
     WHEN 'task' THEN $30 AND EXISTS (
       SELECT 1 FROM aw.tasks t
       WHERE t.workspace_id = a.workspace_id AND t.task_id = a.target_id
-        AND t.archived_at IS NULL
+        AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
         AND t.project_id IN (SELECT project_id FROM visible))
     WHEN 'lease' THEN $30 AND EXISTS (
       SELECT 1 FROM aw.task_leases l
       JOIN aw.tasks t ON t.workspace_id = l.workspace_id AND t.task_id = l.task_id
       WHERE l.workspace_id = a.workspace_id AND l.lease_id = a.target_id
-        AND t.archived_at IS NULL
+        AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
         AND t.project_id IN (SELECT project_id FROM visible))
     WHEN 'resource_lock' THEN $30 AND EXISTS (
       SELECT 1 FROM aw.resource_locks l
@@ -143,21 +143,25 @@ const TARGET_OK: &str = "
       SELECT 1 FROM aw.checkpoints k
       JOIN aw.tasks t ON t.workspace_id = k.workspace_id AND t.task_id = k.task_id
       WHERE k.workspace_id = a.workspace_id AND k.checkpoint_id = a.target_id
+        AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
         AND t.project_id IN (SELECT project_id FROM visible))
     WHEN 'recovery' THEN $30 AND EXISTS (
       SELECT 1 FROM aw.recovery_packages r
       JOIN aw.tasks t ON t.workspace_id = r.workspace_id AND t.task_id = r.task_id
       WHERE r.workspace_id = a.workspace_id AND r.recovery_package_id = a.target_id
+        AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
         AND t.project_id IN (SELECT project_id FROM visible))
     WHEN 'result' THEN $30 AND EXISTS (
       SELECT 1 FROM aw.task_results r
       JOIN aw.tasks t ON t.workspace_id = r.workspace_id AND t.task_id = r.task_id
       WHERE r.workspace_id = a.workspace_id AND r.result_id = a.target_id
+        AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
         AND t.project_id IN (SELECT project_id FROM visible))
     WHEN 'review' THEN $30 AND EXISTS (
       SELECT 1 FROM aw.reviews v
       JOIN aw.tasks t ON t.workspace_id = v.workspace_id AND t.task_id = v.task_id
       WHERE v.workspace_id = a.workspace_id AND v.review_id = a.target_id
+        AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
         AND t.project_id IN (SELECT project_id FROM visible))
     WHEN 'message' THEN $21 AND EXISTS (
       SELECT 1 FROM aw.messages m
@@ -174,7 +178,8 @@ const TARGET_OK: &str = "
               AND (m.task_id IS NULL OR EXISTS (
                 SELECT 1 FROM aw.tasks t
                 WHERE t.workspace_id = m.workspace_id AND t.task_id = m.task_id
-                  AND t.archived_at IS NULL AND t.project_id = m.project_id)))
+                  AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
+                  AND t.project_id = m.project_id)))
           OR (m.audience = 'addressed' AND (
             m.author_principal_id = $19
             OR EXISTS (
@@ -190,7 +195,32 @@ const TARGET_OK: &str = "
                 ON g.workspace_id = s.workspace_id AND g.group_id = s.group_id
                AND g.archived_at IS NULL
               WHERE s.workspace_id = m.workspace_id AND s.message_id = m.message_id
-                AND s.recipient_principal_id = $19)))))
+                AND s.recipient_principal_id = $19))))
+        AND NOT EXISTS (
+          SELECT 1 FROM (
+            SELECT target_type, target_id FROM aw.message_links
+            WHERE workspace_id = m.workspace_id AND message_id = m.message_id
+            UNION ALL
+            SELECT target_type, target_id FROM aw.message_mentions
+            WHERE workspace_id = m.workspace_id AND message_id = m.message_id
+          ) l
+          WHERE NOT EXISTS (
+            SELECT 1 FROM aw.workspace_objects o
+            WHERE o.workspace_id = m.workspace_id AND o.object_type = l.target_type
+              AND o.object_id = l.target_id AND o.archived_at IS NULL
+              AND (
+                (l.target_type = 'workspace' AND l.target_id = $1 AND $20
+                 AND o.project_id IS NULL)
+                OR (l.target_type = 'project'
+                    AND l.target_id IN (SELECT project_id FROM visible)
+                    AND (o.project_id IS NOT DISTINCT FROM l.target_id
+                         OR o.project_id IS NULL))
+                OR (l.target_type = 'task' AND EXISTS (
+                  SELECT 1 FROM aw.tasks t
+                  WHERE t.workspace_id = m.workspace_id AND t.task_id = l.target_id
+                    AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
+                    AND t.project_id IN (SELECT project_id FROM visible)
+                    AND o.project_id IS NOT DISTINCT FROM t.project_id))))))
     WHEN 'inbox_item' THEN $22 AND EXISTS (
       SELECT 1 FROM aw.inbox_items i
       WHERE i.workspace_id = a.workspace_id AND i.inbox_item_id = a.target_id
@@ -215,6 +245,11 @@ const TARGET_OK: &str = "
       SELECT 1 FROM aw.artifacts f
       WHERE f.workspace_id = a.workspace_id AND f.artifact_id = a.target_id
         AND f.archived_at IS NULL
+        AND (f.folder_id IS NULL OR EXISTS (
+          SELECT 1 FROM aw.folders d
+          WHERE d.workspace_id = f.workspace_id AND d.folder_id = f.folder_id
+            AND d.archived_at IS NULL
+            AND d.project_id IS NOT DISTINCT FROM f.project_id))
         AND (f.project_id IS NULL AND $20
              OR f.project_id IN (SELECT project_id FROM visible)))
     WHEN 'git_link' THEN $29 AND EXISTS (
@@ -228,10 +263,26 @@ const TARGET_OK: &str = "
              OR e.project_id IN (SELECT project_id FROM visible)))
     WHEN 'quota_pool' THEN $28 AND EXISTS (
       SELECT 1 FROM aw.quota_pools q
-      WHERE q.workspace_id = a.workspace_id AND q.pool_id = a.target_id)
+      WHERE q.workspace_id = a.workspace_id AND q.pool_id = a.target_id
+        AND q.retired_at IS NULL
+        AND ($32 OR q.owner_principal_id = $19
+             OR q.visibility IN ('workspace_detail', 'workspace_availability')
+             OR EXISTS (
+               SELECT 1 FROM aw.quota_pool_agents m
+               WHERE m.workspace_id = q.workspace_id AND m.pool_id = q.pool_id
+                 AND m.agent_id = $19 AND m.ended_at IS NULL)))
     WHEN 'quota_observation' THEN $28 AND EXISTS (
-      SELECT 1 FROM aw.usage_observations q
-      WHERE q.workspace_id = a.workspace_id AND q.observation_id = a.target_id)
+      SELECT 1 FROM aw.usage_observations o
+      JOIN aw.quota_pools q
+        ON q.workspace_id = o.workspace_id AND q.pool_id = o.pool_id
+      WHERE o.workspace_id = a.workspace_id AND o.observation_id = a.target_id
+        AND q.retired_at IS NULL
+        AND ($32 OR q.owner_principal_id = $19
+             OR q.visibility IN ('workspace_detail', 'workspace_availability')
+             OR EXISTS (
+               SELECT 1 FROM aw.quota_pool_agents m
+               WHERE m.workspace_id = q.workspace_id AND m.pool_id = q.pool_id
+                 AND m.agent_id = $19 AND m.ended_at IS NULL)))
     WHEN 'budget' THEN $28 AND EXISTS (
       SELECT 1 FROM aw.workspace_budgets b
       WHERE b.workspace_id = a.workspace_id AND b.budget_id = a.target_id
@@ -302,6 +353,7 @@ struct Sight {
     knowledge_read: bool,
     artifacts_read: bool,
     quota_read: bool,
+    quota_manage: bool,
     git_read: bool,
     tasks_read: bool,
     audit_reader: bool,
@@ -321,6 +373,7 @@ impl Sight {
             knowledge_read: holds(access, Action::KnowledgeRead),
             artifacts_read: holds(access, Action::ArtifactsRead),
             quota_read: holds(access, Action::QuotaRead),
+            quota_manage: holds(access, Action::QuotaManage),
             git_read: holds(access, Action::GitRead),
             tasks_read: holds(access, Action::TasksRead),
             audit_reader,
@@ -547,6 +600,7 @@ impl ActivityQuery {
             .bind(self.sight.git_read)
             .bind(self.sight.tasks_read)
             .bind(self.sight.owner_admin)
+            .bind(self.sight.quota_manage)
             .fetch_all(&mut **tx)
             .await
             .map_err(super::unavailable)?;
@@ -979,6 +1033,7 @@ async fn entity_visible(
         .bind(sight.tasks_read)
         .bind(sight.audit_reader)
         .bind(sight.owner_admin)
+        .bind(sight.quota_manage)
         .fetch_all(&mut **tx)
         .await
         .map_err(super::unavailable)?;
@@ -1161,11 +1216,13 @@ SELECT scope, project_id FROM (
     WHERE workspace_id = $1 AND session_id = $2 AND $7
     UNION ALL
     SELECT 'project', project_id FROM aw.tasks
-    WHERE workspace_id = $1 AND task_id = $2 AND archived_at IS NULL AND $14
+    WHERE workspace_id = $1 AND task_id = $2 AND archived_at IS NULL
+      AND task_scope = '{}'::jsonb AND $14
     UNION ALL
     SELECT 'project', t.project_id FROM aw.task_leases l
     JOIN aw.tasks t ON t.workspace_id = l.workspace_id AND t.task_id = l.task_id
-    WHERE l.workspace_id = $1 AND l.lease_id = $2
+    WHERE l.workspace_id = $1 AND l.lease_id = $2 AND $14
+      AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
     UNION ALL
     SELECT 'project', c.project_id FROM aw.resource_locks l
     JOIN aw.resource_claims c
@@ -1179,19 +1236,23 @@ SELECT scope, project_id FROM (
     UNION ALL
     SELECT 'project', t.project_id FROM aw.checkpoints k
     JOIN aw.tasks t ON t.workspace_id = k.workspace_id AND t.task_id = k.task_id
-    WHERE k.workspace_id = $1 AND k.checkpoint_id = $2
+    WHERE k.workspace_id = $1 AND k.checkpoint_id = $2 AND $14
+      AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
     UNION ALL
     SELECT 'project', t.project_id FROM aw.recovery_packages r
     JOIN aw.tasks t ON t.workspace_id = r.workspace_id AND t.task_id = r.task_id
-    WHERE r.workspace_id = $1 AND r.recovery_package_id = $2
+    WHERE r.workspace_id = $1 AND r.recovery_package_id = $2 AND $14
+      AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
     UNION ALL
     SELECT 'project', t.project_id FROM aw.task_results r
     JOIN aw.tasks t ON t.workspace_id = r.workspace_id AND t.task_id = r.task_id
-    WHERE r.workspace_id = $1 AND r.result_id = $2
+    WHERE r.workspace_id = $1 AND r.result_id = $2 AND $14
+      AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
     UNION ALL
     SELECT 'project', t.project_id FROM aw.reviews v
     JOIN aw.tasks t ON t.workspace_id = v.workspace_id AND t.task_id = v.task_id
-    WHERE v.workspace_id = $1 AND v.review_id = $2
+    WHERE v.workspace_id = $1 AND v.review_id = $2 AND $14
+      AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
     UNION ALL
     SELECT CASE WHEN m.project_id IS NULL THEN 'workspace' ELSE 'project' END, m.project_id
     FROM aw.messages m
@@ -1203,7 +1264,12 @@ SELECT scope, project_id FROM (
           AND o.object_id = m.message_id AND o.archived_at IS NOT NULL)
       AND (
         (m.audience = 'scope' AND m.project_id IS NULL AND $4)
-        OR m.project_id IS NOT NULL
+        OR (m.project_id IS NOT NULL
+            AND (m.task_id IS NULL OR EXISTS (
+              SELECT 1 FROM aw.tasks t
+              WHERE t.workspace_id = m.workspace_id AND t.task_id = m.task_id
+                AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
+                AND t.project_id = m.project_id)))
         OR (m.audience = 'addressed' AND (
           m.author_principal_id = $3
           OR EXISTS (
@@ -1220,6 +1286,32 @@ SELECT scope, project_id FROM (
              AND g.archived_at IS NULL
             WHERE s.workspace_id = m.workspace_id AND s.message_id = m.message_id
               AND s.recipient_principal_id = $3))))
+      AND NOT EXISTS (
+        SELECT 1 FROM (
+          SELECT target_type, target_id FROM aw.message_links
+          WHERE workspace_id = m.workspace_id AND message_id = m.message_id
+          UNION ALL
+          SELECT target_type, target_id FROM aw.message_mentions
+          WHERE workspace_id = m.workspace_id AND message_id = m.message_id
+        ) l
+        WHERE NOT EXISTS (
+          SELECT 1 FROM aw.workspace_objects o
+          WHERE o.workspace_id = m.workspace_id AND o.object_type = l.target_type
+            AND o.object_id = l.target_id AND o.archived_at IS NULL
+            AND (
+              (l.target_type = 'workspace' AND l.target_id = $1 AND $4
+               AND o.project_id IS NULL)
+              OR (l.target_type = 'project' AND EXISTS (
+                SELECT 1 FROM aw.projects p
+                WHERE p.workspace_id = m.workspace_id AND p.project_id = l.target_id
+                  AND p.archived_at IS NULL)
+                AND (o.project_id IS NOT DISTINCT FROM l.target_id
+                     OR o.project_id IS NULL))
+              OR (l.target_type = 'task' AND EXISTS (
+                SELECT 1 FROM aw.tasks t
+                WHERE t.workspace_id = m.workspace_id AND t.task_id = l.target_id
+                  AND t.archived_at IS NULL AND t.task_scope = '{}'::jsonb
+                  AND o.project_id IS NOT DISTINCT FROM t.project_id)))))
     UNION ALL
     SELECT 'workspace', NULL::uuid FROM aw.inbox_items
     WHERE workspace_id = $1 AND inbox_item_id = $2
@@ -1238,10 +1330,15 @@ SELECT scope, project_id FROM (
     WHERE workspace_id = $1 AND folder_id = $2 AND archived_at IS NULL AND $10
       AND (project_id IS NOT NULL OR $4)
     UNION ALL
-    SELECT CASE WHEN project_id IS NULL THEN 'workspace' ELSE 'project' END, project_id
-    FROM aw.artifacts
-    WHERE workspace_id = $1 AND artifact_id = $2 AND archived_at IS NULL AND $11
-      AND (project_id IS NOT NULL OR $4)
+    SELECT CASE WHEN a.project_id IS NULL THEN 'workspace' ELSE 'project' END, a.project_id
+    FROM aw.artifacts a
+    WHERE a.workspace_id = $1 AND a.artifact_id = $2 AND a.archived_at IS NULL AND $11
+      AND (a.project_id IS NOT NULL OR $4)
+      AND (a.folder_id IS NULL OR EXISTS (
+        SELECT 1 FROM aw.folders d
+        WHERE d.workspace_id = a.workspace_id AND d.folder_id = a.folder_id
+          AND d.archived_at IS NULL
+          AND d.project_id IS NOT DISTINCT FROM a.project_id))
     UNION ALL
     SELECT 'project', project_id FROM aw.git_links
     WHERE workspace_id = $1 AND git_link_id = $2 AND $13
@@ -1251,11 +1348,27 @@ SELECT scope, project_id FROM (
     WHERE workspace_id = $1 AND external_operation_id = $2
       AND (project_id IS NOT NULL OR $4)
     UNION ALL
-    SELECT 'workspace', NULL::uuid FROM aw.quota_pools
-    WHERE workspace_id = $1 AND pool_id = $2 AND $12
+    SELECT 'workspace', NULL::uuid FROM aw.quota_pools q
+    WHERE q.workspace_id = $1 AND q.pool_id = $2 AND $12
+      AND q.retired_at IS NULL
+      AND ($17 OR q.owner_principal_id = $3
+           OR q.visibility IN ('workspace_detail', 'workspace_availability')
+           OR EXISTS (
+             SELECT 1 FROM aw.quota_pool_agents m
+             WHERE m.workspace_id = q.workspace_id AND m.pool_id = q.pool_id
+               AND m.agent_id = $3 AND m.ended_at IS NULL))
     UNION ALL
-    SELECT 'workspace', NULL::uuid FROM aw.usage_observations
-    WHERE workspace_id = $1 AND observation_id = $2 AND $12
+    SELECT 'workspace', NULL::uuid FROM aw.usage_observations o
+    JOIN aw.quota_pools q
+      ON q.workspace_id = o.workspace_id AND q.pool_id = o.pool_id
+    WHERE o.workspace_id = $1 AND o.observation_id = $2 AND $12
+      AND q.retired_at IS NULL
+      AND ($17 OR q.owner_principal_id = $3
+           OR q.visibility IN ('workspace_detail', 'workspace_availability')
+           OR EXISTS (
+             SELECT 1 FROM aw.quota_pool_agents m
+             WHERE m.workspace_id = q.workspace_id AND m.pool_id = q.pool_id
+               AND m.agent_id = $3 AND m.ended_at IS NULL))
     UNION ALL
     SELECT CASE WHEN project_id IS NULL THEN 'workspace' ELSE 'project' END, project_id
     FROM aw.workspace_budgets

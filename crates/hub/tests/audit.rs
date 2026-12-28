@@ -353,6 +353,88 @@ fn target_ids(page: &Value) -> Vec<String> {
         .collect()
 }
 
+async fn insert_target_row(
+    admin: &PgPool,
+    workspace: &str,
+    actor: &str,
+    target_type: &str,
+    target_id: &str,
+    project_id: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO aw.audit_records (
+            workspace_id, audit_id, actor_principal_id, source_kind, correlation_id,
+            project_id, target_type, target_id, action, result, metadata, occurred_at
+         ) VALUES ($1, $2, $3, 'hub', $4, $5, $6, $7, 'workspace.read', 'succeeded', '{}'::jsonb, clock_timestamp())",
+    )
+    .bind(Uuid::parse_str(workspace).unwrap())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::parse_str(actor).unwrap())
+    .bind(Uuid::new_v4())
+    .bind(project_id.map(|id| Uuid::parse_str(id).unwrap()))
+    .bind(target_type)
+    .bind(Uuid::parse_str(target_id).unwrap())
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
+async fn assert_hidden_target(
+    hub: &Hub,
+    cookie: &str,
+    workspace: &str,
+    entity_id: &str,
+    audit_ok: bool,
+) {
+    let timeline = json_at(
+        get_cookie(
+            hub,
+            cookie,
+            &format!("/v1/workspaces/{workspace}/timeline?limit=200"),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        !target_ids(&timeline).iter().any(|id| id == entity_id),
+        "timeline leaked {entity_id}"
+    );
+    let filtered = json_at(
+        get_cookie(
+            hub,
+            cookie,
+            &format!("/v1/workspaces/{workspace}/timeline?entity_id={entity_id}"),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(filtered["items"], json!([]), "timeline filter {entity_id}");
+    assert!(filtered["next_cursor"].is_null());
+    if !audit_ok {
+        return;
+    }
+    for path in [
+        format!("/v1/workspaces/{workspace}/audit?limit=200"),
+        format!("/v1/workspaces/{workspace}/audit/export?limit=200"),
+    ] {
+        let page = json_at(get_cookie(hub, cookie, &path).await, StatusCode::OK).await;
+        assert!(
+            !target_ids(&page).iter().any(|id| id == entity_id),
+            "{path} leaked {entity_id}"
+        );
+    }
+    for path in [
+        format!("/v1/workspaces/{workspace}/audit?entity_id={entity_id}"),
+        format!("/v1/workspaces/{workspace}/audit/export?entity_id={entity_id}"),
+    ] {
+        let page = json_at(get_cookie(hub, cookie, &path).await, StatusCode::OK).await;
+        assert_eq!(page["items"], json!([]), "{path}");
+        assert!(page["next_cursor"].is_null(), "{path}");
+    }
+}
+
 fn bearer_digest(token_hex: &str) -> Vec<u8> {
     let raw: Vec<u8> = (0..token_hex.len())
         .step_by(2)
@@ -823,6 +905,291 @@ async fn timeline_audit_export_enforce_denial_concealment_and_export_audit() {
         assert_eq!(page["items"], json!([]), "{path}");
         assert!(page["next_cursor"].is_null(), "{path}");
     }
+
+    let project = json_at(
+        post_cookie(
+            &hub,
+            &owner_cookie,
+            &owner_csrf,
+            &format!("/v1/workspaces/{workspace}/projects"),
+            json!({ "name": "Core", "review_policy": {} }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let project_id = project["project_id"].as_str().unwrap().to_owned();
+    let task = json_at(
+        post_cookie(
+            &hub,
+            &owner_cookie,
+            &owner_csrf,
+            &format!("/v1/workspaces/{workspace}/tasks"),
+            json!({
+                "project_id": project_id,
+                "title": "Scoped work",
+                "description": "Visibility fixture",
+                "priority": 0,
+                "acceptance_criteria": ["stay hidden when scoped"]
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    insert_target_row(
+        &admin,
+        &workspace,
+        &owner_id,
+        "task",
+        &task_id,
+        Some(&project_id),
+    )
+    .await;
+    let (owner_user, owner_session): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT p.user_id, s.web_session_id
+         FROM aw.principals p
+         JOIN aw.web_sessions s ON s.user_id = p.user_id
+         WHERE p.workspace_id = $1 AND p.principal_id = $2
+         ORDER BY s.created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(&owner_id).unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let attempt_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.task_attempts (
+            workspace_id, attempt_id, task_id, owner_principal_id, user_id, web_session_id,
+            generation, started_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 1, clock_timestamp())",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(attempt_id)
+    .bind(Uuid::parse_str(&task_id).unwrap())
+    .bind(Uuid::parse_str(&owner_id).unwrap())
+    .bind(owner_user)
+    .bind(owner_session)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let result_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.task_results (
+            workspace_id, result_id, task_id, attempt_id, version,
+            published_by_principal_id, summary, published_at
+         ) VALUES ($1, $2, $3, $4, 1, $5, 'fixture', clock_timestamp())",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(result_id)
+    .bind(Uuid::parse_str(&task_id).unwrap())
+    .bind(attempt_id)
+    .bind(Uuid::parse_str(&owner_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let result_id = result_id.to_string();
+    insert_target_row(
+        &admin,
+        &workspace,
+        &owner_id,
+        "result",
+        &result_id,
+        Some(&project_id),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE aw.tasks SET task_scope = '{\"restricted\":true}'::jsonb
+         WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(&task_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert_hidden_target(&hub, &viewer_cookie, &workspace, &task_id, false).await;
+    assert_hidden_target(&hub, &member_cookie, &workspace, &task_id, true).await;
+    assert_hidden_target(&hub, &owner_cookie, &workspace, &task_id, true).await;
+    assert_hidden_target(&hub, &member_cookie, &workspace, &result_id, true).await;
+    sqlx::query(
+        "UPDATE aw.tasks SET task_scope = '{}'::jsonb, archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(&task_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert_hidden_target(&hub, &member_cookie, &workspace, &result_id, true).await;
+    assert_hidden_target(&hub, &owner_cookie, &workspace, &result_id, true).await;
+
+    let visible_task = json_at(
+        post_cookie(
+            &hub,
+            &owner_cookie,
+            &owner_csrf,
+            &format!("/v1/workspaces/{workspace}/tasks"),
+            json!({
+                "project_id": project_id,
+                "title": "Linked work",
+                "description": "Message link fixture",
+                "priority": 0,
+                "acceptance_criteria": ["stay hidden when scoped"]
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let visible_task_id = visible_task["task_id"].as_str().unwrap().to_owned();
+    let linked = json_at(
+        post_cookie(
+            &hub,
+            &owner_cookie,
+            &owner_csrf,
+            &format!("/v1/workspaces/{workspace}/messages"),
+            json!({
+                "scope": { "kind": "project", "project_id": project_id },
+                "kind": "text",
+                "body": "see linked task"
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let linked_id = linked["message_id"].as_str().unwrap().to_owned();
+    sqlx::query("INSERT INTO aw.message_links VALUES ($1, $2, 'task', $3)")
+        .bind(Uuid::parse_str(&workspace).unwrap())
+        .bind(Uuid::parse_str(&linked_id).unwrap())
+        .bind(Uuid::parse_str(&visible_task_id).unwrap())
+        .execute(&admin)
+        .await
+        .unwrap();
+    insert_target_row(
+        &admin,
+        &workspace,
+        &owner_id,
+        "message",
+        &linked_id,
+        Some(&project_id),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE aw.tasks SET task_scope = '{\"restricted\":true}'::jsonb
+         WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(Uuid::parse_str(&visible_task_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert_hidden_target(&hub, &viewer_cookie, &workspace, &linked_id, false).await;
+    assert_hidden_target(&hub, &member_cookie, &workspace, &linked_id, true).await;
+    assert_hidden_target(&hub, &owner_cookie, &workspace, &linked_id, true).await;
+
+    let private_pool = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.quota_pools (
+            workspace_id, pool_id, owner_principal_id, provider, account_pseudonym,
+            scope_key, metric, unit, window_kind, visibility, created_at
+         ) VALUES ($1, $2, $3, 'fixture', 'acct', 'private-pool', 'tokens', 'count',
+                   'rolling', 'private', clock_timestamp())",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(private_pool)
+    .bind(Uuid::parse_str(&owner_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let private_pool = private_pool.to_string();
+    insert_target_row(
+        &admin,
+        &workspace,
+        &owner_id,
+        "quota_pool",
+        &private_pool,
+        None,
+    )
+    .await;
+    assert_hidden_target(&hub, &viewer_cookie, &workspace, &private_pool, false).await;
+    assert_hidden_target(&hub, &member_cookie, &workspace, &private_pool, true).await;
+    let retired_pool = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.quota_pools (
+            workspace_id, pool_id, owner_principal_id, provider, account_pseudonym,
+            scope_key, metric, unit, window_kind, visibility, created_at, retired_at
+         ) VALUES ($1, $2, $3, 'fixture', 'acct', 'retired-pool', 'tokens', 'count',
+                   'rolling', 'workspace_detail', clock_timestamp(), clock_timestamp())",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(retired_pool)
+    .bind(Uuid::parse_str(&owner_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let retired_pool = retired_pool.to_string();
+    insert_target_row(
+        &admin,
+        &workspace,
+        &owner_id,
+        "quota_pool",
+        &retired_pool,
+        None,
+    )
+    .await;
+    assert_hidden_target(&hub, &owner_cookie, &workspace, &retired_pool, true).await;
+    assert_hidden_target(&hub, &member_cookie, &workspace, &retired_pool, true).await;
+
+    let folder_id = Uuid::new_v4();
+    let artifact_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.folders (workspace_id, folder_id, project_id, name)
+         VALUES ($1, $2, $3, 'vault')",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(folder_id)
+    .bind(Uuid::parse_str(&project_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.artifacts (
+            workspace_id, artifact_id, project_id, folder_id, created_by_principal_id, name, created_at
+         ) VALUES ($1, $2, $3, $4, $5, 'secret.bin', clock_timestamp())",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(artifact_id)
+    .bind(Uuid::parse_str(&project_id).unwrap())
+    .bind(folder_id)
+    .bind(Uuid::parse_str(&owner_id).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE aw.folders SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND folder_id = $2",
+    )
+    .bind(Uuid::parse_str(&workspace).unwrap())
+    .bind(folder_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let artifact_id = artifact_id.to_string();
+    insert_target_row(
+        &admin,
+        &workspace,
+        &owner_id,
+        "artifact",
+        &artifact_id,
+        Some(&project_id),
+    )
+    .await;
+    assert_hidden_target(&hub, &viewer_cookie, &workspace, &artifact_id, false).await;
+    assert_hidden_target(&hub, &member_cookie, &workspace, &artifact_id, true).await;
+    assert_hidden_target(&hub, &owner_cookie, &workspace, &artifact_id, true).await;
 
     let export_response = get_cookie(&hub, &owner_cookie, &export).await;
     let request_id = export_response.headers()["x-request-id"]
