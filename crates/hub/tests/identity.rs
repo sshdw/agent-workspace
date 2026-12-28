@@ -9098,26 +9098,6 @@ async fn identity_auth_acl_and_revocation() {
         "not_found",
     )
     .await;
-    let closed_task = json_ok(
-        hub.post(&format!("/v1/workspaces/{workspace_a}/tasks"))
-            .header("Origin", ORIGIN)
-            .header("Cookie", &cookie)
-            .header("X-AW-CSRF", &csrf)
-            .header("Idempotency-Key", Uuid::new_v4().to_string())
-            .json(&json!({
-                "project_id": closed_project,
-                "title": "Hidden task",
-                "description": "restricted",
-                "priority": 0,
-                "acceptance_criteria": ["concealed"]
-            }))
-            .send()
-            .await
-            .unwrap(),
-        StatusCode::CREATED,
-    )
-    .await;
-    let closed_task_id = closed_task["task_id"].as_str().unwrap();
     for named_project in [open_project, closed_project] {
         json_error(
             send(
@@ -9128,7 +9108,7 @@ async fn identity_auth_acl_and_revocation() {
                     "scope": {
                         "kind": "task",
                         "project_id": named_project,
-                        "task_id": closed_task_id
+                        "task_id": closed_task
                     },
                     "kind": "text",
                     "body": "probe restricted task"
