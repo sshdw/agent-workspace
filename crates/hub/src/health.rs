@@ -137,7 +137,7 @@ pub fn new_state(
     let now = Instant::now();
     let pool = datastore.pool();
     let store = IdentityAdapter::new(pool.clone());
-    let tasks = TaskAdapter::new(pool.clone());
+    let tasks = TaskAdapter::new(pool.clone()).with_artifact_root(artifact_root.clone());
     let knowledge = KnowledgeAdapter::new(pool.clone());
     let quota = QuotaAdapter::new(pool.clone());
     let git = GitAdapter::new(pool.clone());

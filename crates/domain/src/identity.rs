@@ -61,6 +61,7 @@ pub enum Action {
     GitManage,
     TasksReview,
     TasksApprove,
+    RecoverySalvage,
     RecoveryReconcile,
 }
 
@@ -118,6 +119,7 @@ impl Action {
             Self::GitManage => "git.manage",
             Self::TasksReview => "tasks.review",
             Self::TasksApprove => "tasks.approve",
+            Self::RecoverySalvage => "recovery.salvage",
             Self::RecoveryReconcile => "recovery.reconcile",
         }
     }
@@ -175,6 +177,7 @@ impl Action {
             "git.manage" => Some(Self::GitManage),
             "tasks.review" => Some(Self::TasksReview),
             "tasks.approve" => Some(Self::TasksApprove),
+            "recovery.salvage" => Some(Self::RecoverySalvage),
             "recovery.reconcile" => Some(Self::RecoveryReconcile),
             _ => None,
         }
@@ -327,6 +330,7 @@ mod tests {
             Action::GitManage,
             Action::TasksReview,
             Action::TasksApprove,
+            Action::RecoverySalvage,
             Action::RecoveryReconcile,
         ];
         for action in all {

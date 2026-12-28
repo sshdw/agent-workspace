@@ -658,6 +658,57 @@ pub struct ReadRecovery {
     pub recovery_id: [u8; 16],
 }
 
+#[derive(Clone, Debug)]
+pub struct SalvageGit {
+    pub repository_id: [u8; 16],
+    pub worktree_id: Option<[u8; 16]>,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub dirty_paths: Option<Vec<String>>,
+    pub evidence_id: Option<[u8; 16]>,
+}
+
+pub struct ProposeSalvage {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub path_recovery_id: [u8; 16],
+    pub body_recovery_id: [u8; 16],
+    pub artifact_id: [u8; 16],
+    pub artifact_version_id: [u8; 16],
+    pub reason: String,
+    pub git: Option<SalvageGit>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SalvageDecisionKind {
+    Accepted,
+    Rejected,
+}
+
+impl SalvageDecisionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+pub struct DecideSalvage {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub recovery_id: [u8; 16],
+    pub salvage_id: [u8; 16],
+    pub expected_revision: i64,
+    pub expected_recovery_revision: i64,
+    pub decision: SalvageDecisionKind,
+    pub reason: String,
+}
+
 pub struct EventSnapshot {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -942,6 +993,16 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn get_recovery(
         &self,
         command: ReadRecovery,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn propose_salvage(
+        &self,
+        command: ProposeSalvage,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn decide_salvage(
+        &self,
+        command: DecideSalvage,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn event_snapshot(

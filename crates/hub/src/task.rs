@@ -1,6 +1,7 @@
 //! REST task baseline. Authentication, CSRF and ceilings match the identity routes.
 
 mod lifecycle;
+mod salvage;
 
 use aw_application::{
     context::CheckContext,
@@ -142,6 +143,14 @@ pub fn routes() -> Router<health::HubState> {
         .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}",
             get(get_recovery),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage",
+            post(salvage::propose_salvage),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage/{salvage_id}/decide",
+            post(salvage::decide_salvage),
         )
         .route(
             "/v1/workspaces/{workspace_id}/events/snapshot",
