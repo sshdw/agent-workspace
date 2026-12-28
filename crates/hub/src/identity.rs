@@ -2242,27 +2242,32 @@ async fn heartbeat_session(
     )
 }
 
-#[derive(Deserialize)]
-struct AgentEditBody {
-    #[serde(deserialize_with = "revision")]
-    expected_revision: i64,
-    #[serde(default)]
-    display_name: Option<String>,
-    #[serde(default)]
-    authority: Option<AuthorityBody>,
-    #[serde(default)]
-    lifetime_expires_at: Option<String>,
-    #[serde(flatten)]
-    unknown: Unknown,
+fn present_authority<'de, D>(deserializer: D) -> Result<Option<AuthorityBody>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(AuthorityBody::deserialize(deserializer)?))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentEditBody {
+    #[serde(deserialize_with = "revision")]
+    expected_revision: i64,
+    #[serde(default, deserialize_with = "present_name")]
+    display_name: Option<String>,
+    #[serde(default, deserialize_with = "present_authority")]
+    authority: Option<AuthorityBody>,
+    #[serde(default, deserialize_with = "present_name")]
+    lifetime_expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AgentDeregisterBody {
     #[serde(deserialize_with = "revision")]
     expected_revision: i64,
     reason: String,
-    #[serde(flatten)]
-    unknown: Unknown,
 }
 
 async fn update_agent(
@@ -2280,9 +2285,6 @@ async fn update_agent(
         Ok(body) => body,
         Err(error) => return crate::task::task_fail(&request_id, error),
     };
-    if !body.unknown.is_empty() {
-        return crate::task::task_fail(&request_id, TaskFailure::InvalidRequest);
-    }
     let scopes = match body.authority {
         Some(authority) => match requested_scopes(authority, &Unknown::new()) {
             Ok(scopes) => Some(scopes),
@@ -2323,9 +2325,6 @@ async fn deregister_agent(
         Ok(body) => body,
         Err(error) => return crate::task::task_fail(&request_id, error),
     };
-    if !body.unknown.is_empty() {
-        return crate::task::task_fail(&request_id, TaskFailure::InvalidRequest);
-    }
     crate::task::into_response(
         &request_id,
         state

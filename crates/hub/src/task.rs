@@ -621,6 +621,7 @@ async fn read_task(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResourceBody {
     repository_id: Uuid,
     kind: String,
@@ -737,6 +738,7 @@ pub(super) struct OwnedBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OwnershipBody {
     attempt_id: Uuid,
     lease_id: Uuid,

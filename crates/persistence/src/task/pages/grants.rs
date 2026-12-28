@@ -104,6 +104,9 @@ pub(super) async fn project(
     let mut last = None;
     let mut items = Vec::new();
     for (grant_id, principal_id, revision, scope) in rows.into_iter().take(bound.limit as usize) {
+        if !action_list_only(&scope.0) {
+            return Err(TaskFailure::Unavailable);
+        }
         let scopes = scope
             .0
             .get("scopes")
