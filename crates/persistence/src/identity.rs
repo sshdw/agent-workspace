@@ -2623,7 +2623,38 @@ impl WorkspaceStore for IdentityAdapter {
         let (repository_id, stored_name) =
             if let Some((repository_id, stored_name, archived_at)) = existing {
                 if archived_at.is_some() {
-                    return Err(TaskFailure::Unprocessable("invalid_reference"));
+                    return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
+                }
+                let linked_projects: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT project_id FROM aw.project_repositories
+                     WHERE workspace_id = $1 AND repository_id = $2 AND archived_at IS NULL",
+                )
+                .bind(workspace_id)
+                .bind(repository_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(task::unavailable)?;
+                let mut can_see_existing = false;
+                for linked_project_id in linked_projects {
+                    if task::apply_gate(
+                        task::gate_project(
+                            &mut tx,
+                            &access,
+                            workspace_id,
+                            linked_project_id,
+                            Action::ProjectsRead,
+                            at,
+                        )
+                        .await?,
+                    )
+                    .is_ok()
+                    {
+                        can_see_existing = true;
+                        break;
+                    }
+                }
+                if !can_see_existing {
+                    return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
                 }
                 let link: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
                     "SELECT archived_at FROM aw.project_repositories
@@ -3455,15 +3486,15 @@ impl RegistryStore for IdentityAdapter {
         let (mut tx, access, at, _) =
             task::begin(&self.pool, &command.proof, workspace_id, true).await?;
         require_bound_agent(&access, agent_id)?;
+        let session =
+            load_bound_session(&mut tx, workspace_id, agent_id, session_id, access.token_id)
+                .await?;
         if let Some(prior) =
             task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
         {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        let session =
-            load_bound_session(&mut tx, workspace_id, agent_id, session_id, access.token_id)
-                .await?;
         if session.ended_at.is_some() {
             return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
         }
@@ -3537,15 +3568,15 @@ impl RegistryStore for IdentityAdapter {
         let (mut tx, access, at, _) =
             task::begin(&self.pool, &command.proof, workspace_id, true).await?;
         require_bound_agent(&access, agent_id)?;
+        let session =
+            load_bound_session(&mut tx, workspace_id, agent_id, session_id, access.token_id)
+                .await?;
         if let Some(prior) =
             task::replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await?
         {
             tx.commit().await.map_err(task::unavailable)?;
             return Ok(prior);
         }
-        let session =
-            load_bound_session(&mut tx, workspace_id, agent_id, session_id, access.token_id)
-                .await?;
         if session.ended_at.is_some() {
             return Err(TaskFailure::Conflict(TaskConflict::InvalidTransition));
         }
