@@ -1887,9 +1887,9 @@ paths:
   /v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage/{salvage_id}/decide:
     post:
       operationId: decideSalvage
-      summary: Apply or reject a verified salvage proposal against current recovery state
+      summary: Accept verified salvage evidence into the recovery package (never applies a patch) or reject it
       x-required-permissions: [recovery.reconcile]
-      x-error-codes: [revision_conflict, invalid_transition, integrity_mismatch]
+      x-error-codes: [revision_conflict, invalid_transition, integrity_mismatch, invalid_reference]
       security: [{hubBearer: []}, {webSession: [], webCsrf: []}]
       parameters: [*ParametersContractVersion, *ParametersIdempotencyKey]
       responses:
@@ -3199,7 +3199,7 @@ paths:
   /v1/workspaces/{workspace_id}/timeline:
     get:
       operationId: listTimeline
-      summary: Read the ACL-filtered activity projection; distinct from the audit log
+      summary: Read the redacted ACL-filtered activity projection (omits denied/hidden targets and sensitive actor fields); distinct from the audit log
       x-required-permissions: [events.read]
       x-error-codes: [cursor_invalid, cursor_expired, scope_changed]
       security: [{hubBearer: []}, {webSession: []}]

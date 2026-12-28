@@ -3536,6 +3536,17 @@
         "dead_letter_id": {"$ref": "./common.schema.json#/$defs/Id"},
         "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
         "event_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
         "attempts": {"type": "integer", "minimum": 1},
         "safe_reason": {"type": "string", "minLength": 1, "maxLength": 1000},
         "recorded_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},

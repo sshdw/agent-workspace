@@ -38,11 +38,11 @@ A later additive migration, not this ADR, adds nullable `aw.audit_records.reques
 
 | Operation | Action | Eligible caller | Extra rule |
 | --- | --- | --- | --- |
-| `listTimeline` | `events.read` | Owner, admin, member, viewer within current visibility; agent or service with an explicit read grant | Distinct from audit. Hidden targets are omitted. `request_id` follows D7 A. |
+| `listTimeline` | `events.read` | Owner, admin, member, viewer within current visibility; agent or service with an explicit read grant | Distinct from audit. Hidden targets are omitted. For ordinary members/viewers/agents/services, omit `result: "denied"` security denials and redact `actor.session_id` and `actor.owner_id` unless the caller holds `audit.read` or owns that actor. Filters referencing a hidden/restricted `project_id`, `AuditActor` or `AuditEntity` return an empty page (never a `403` or existence oracle). `request_id` follows D7 A. |
 | `listAudit` | `audit.read` | Owner, admin, or a designated human auditor with an explicit `audit.read` grant | Target-safe redaction. Agents and services are denied by default. `events.read` grants no audit access. |
-| `exportAudit` | `audit.read` | Same callers and projection as `listAudit` | Same filters, ACL, redaction and page shape. The export itself writes an audit record with the real ingress `request_id`. |
-| `listDeadLetters` | `audit.read` | Same callers as `listAudit` | Operator-visible DLQ metadata only. No hidden payload. |
-| `redriveDeadLetter` | `events.redrive` | Designated human operator with a grant for the delivery target | Reason required. Recheck current original-recipient authorization. Preserve `event_id`. Agents and services denied. |
+| `exportAudit` | `audit.read` | Same callers and projection as `listAudit` | Same filters, ACL, redaction and page shape. Each exported page writes an audit record with the real ingress `request_id` before returning rows; if that audit write fails, fail closed with `503` and return zero rows. Reuse the standard pagination bound (`limit` 1..200) and workspace rate limit. |
+| `listDeadLetters` | `audit.read` | Same callers as `listAudit` | Operator-visible DLQ metadata only (`project_id` and `target` included only when visible to the caller). Dead letters bound to restricted projects or targets hidden from the caller are omitted (never disclose hidden payloads, target UUIDs or `safe_reason` strings). |
+| `redriveDeadLetter` | `events.redrive` | Designated human operator with a grant for the delivery target | Reason required. Recheck current original-recipient authorization. Hidden/restricted delivery targets or dead letters outside the caller's scope return `404 not_found` (concealing existence); unauthorized visible targets return `403 permission_denied`; dead letters whose original recipient lost access return `422 invalid_reference`. Preserve `event_id`. Agents and services denied. |
 
 Dead-letter status is `dead`, `redrive_queued` or `resolved`. Only `dead` may be redriven. `expected_revision` must match. A second concurrent redrive, or a redrive while status is `redrive_queued`, returns `revision_conflict` or `invalid_transition` and does not enqueue a second retry. Success sets `redrive_queued`, keeps the same `event_id`, issues a fresh execution fence, and audits the action. Unknown external outcome stays `external_outcome_unknown` until reconciled. A later additive migration may add `aw.dead_letters` matching the `DeadLetter` DTO; this ADR does not add that table.
 
@@ -60,7 +60,7 @@ The Hub re-reads current authorized evidence. It does not trust a stale job clai
 | Completeness `unknown`, missing required evidence, or unsafe resource quarantine | `blocked` | `worker_lost` | `recovery_blocked` |
 | Any unfinished external operation with unknown outcome | `blocked` | `worker_lost` | `external_outcome_unknown` |
 
-`allow_partial_recovery_restart` is an optional project boolean. Omitted or false means partial reclaim is refused. Stale recovery jobs may update a package only while their job claim UUID, ended attempt and expected package revision still match. They cannot overwrite a newer package, a replacement claim, or canonical task state.
+`allow_partial_recovery_restart` is an optional project boolean. Omitted or false means partial reclaim is refused. Only a human `owner` or designated project manager with `projects.manage` (and never an agent or service) may change `allow_partial_recovery_restart`; every change writes an audit record with the actor, prior/new value and optional reason (required when enabling on a restricted or critical project). A later additive migration adds nullable/default-false `aw.projects.allow_partial_recovery_restart` (see `DATABASE-SCHEMA.md`). `reconcileTaskRecovery` returns `404 not_found` for missing, archived or restricted-project tasks hidden from the caller. Stale recovery jobs may update a package only while their job claim UUID, ended attempt and expected package revision still match. They cannot overwrite a newer package, a replacement claim, or canonical task state.
 
 A recovery claim remains `claimTask` from `available_for_recovery` with a new generation. Reconcile never restores the old generation.
 
@@ -98,14 +98,15 @@ These values copy the constants already used by the current Hub and persistence 
 | Task lease TTL | 120 seconds | `crates/domain/src/task.rs` `LEASE_SECONDS`; `docs/05-reliability-security/CONCURRENCY-SPEC.md` |
 | Absolute lease ceiling | 12 hours | `crates/domain/src/task.rs` `ABSOLUTE_LEASE_SECONDS` |
 | Heartbeat target | 30 seconds | `CONCURRENCY-SPEC.md` initial test configuration |
-| Missed-heartbeat presence timeout | 90 seconds | Proposed as three heartbeat targets. Presence stays independent of lease expiry. |
+| Missed-heartbeat presence timeout | 90 seconds | Proposed as three heartbeat targets (no code constant exists yet; pending owner sign-off). Presence stays independent of lease expiry. |
 | Lease expiry scan | at least every 15 seconds | `CONCURRENCY-SPEC.md`; `crates/hub/src/maintenance.rs` `TICK_BUDGET` 10s + `TICK_PAUSE` 5s |
 | Recovery / job claim TTL | 60 seconds | `RECOVERY-SPEC.md`; recovery job insert uses `max_attempts` 5 in `crates/persistence/src/task.rs` |
 | Job retry | 5 attempts, exponential 1s to 60s, bounded jitter | `RECOVERY-SPEC.md`; `max_attempts` 5 |
+| Manual DLQ redrive ceiling | at most 3 manual redrives per `dead_letter_id` before escalation | Proposed default; prevents indefinite operator retry loops |
 | In-request DB retry | at most 3 attempts, about 100 ms, 400 ms, 1 s | `CONCURRENCY-SPEC.md` |
 | Checkpoint target | 3 minutes, plus save on side effects, stages, result, handoff and stop | `RECOVERY-SPEC.md` |
 | Checkpoint size | 256 KiB JSON and 64 evidence references | `RECOVERY-SPEC.md` |
-| Dead-letter retention | 90 days after terminal disposition | `STORAGE-RETENTION.md` |
+| Dead-letter retention | 90 days after `resolved`; `dead` / `redrive_queued` retained until operator disposition (proposed escalation review at 30 days) | `STORAGE-RETENTION.md` (status split proposed for owner sign-off) |
 | Security audit retention | 365 days | `STORAGE-RETENTION.md` |
 | Replay / inbox pending retention | 30 days | `STORAGE-RETENTION.md` |
 

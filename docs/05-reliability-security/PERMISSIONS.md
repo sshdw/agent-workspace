@@ -49,11 +49,11 @@ An actor with only `tasks.read` or an assignment may see authorized task/context
 
 | Operation | Required action | Who may call | Disclosure and extra checks |
 | --- | --- | --- | --- |
-| `listTimeline` | `events.read` | Owner, admin, member or viewer within current visibility. An agent or service needs an explicit read grant. | ACL-filtered `TimelineRecord` rows only. Hidden targets are omitted. `events.read` does not grant audit, export or dead-letter access. |
+| `listTimeline` | `events.read` | Owner, admin, member or viewer within current visibility. An agent or service needs an explicit read grant. | ACL-filtered `TimelineRecord` rows only. Hidden targets and security-only `result: "denied"` rows are omitted for callers without `audit.read`; `actor.session_id` and `actor.owner_id` are redacted unless the caller holds `audit.read` or owns the actor. Filters on hidden targets return an empty page. `events.read` does not grant audit, export or dead-letter access. |
 | `listAudit` | `audit.read` | Owner, admin, or a designated human auditor with an explicit `audit.read` grant. | Integrity-controlled `AuditRecord` rows with target-safe redaction. Agents and services are denied by default. |
-| `exportAudit` | `audit.read` | The same callers as `listAudit`. | The same authorized projection, filters and redaction as `listAudit`. The export writes its own audit record. |
-| `listDeadLetters` | `audit.read` | The same callers as `listAudit`. | Operator-visible dead-letter metadata only. |
-| `redriveDeadLetter` | `events.redrive` | A designated human operator with a grant for the delivery target. | Require a reason, current original-recipient authorization, matching revision, status `dead`, stable `event_id`, and audit. A competing retry is refused. Agents and services are denied. |
+| `exportAudit` | `audit.read` | The same callers as `listAudit`. | The same authorized projection, filters, pagination bounds and redaction as `listAudit`. Each exported page writes its own audit record before returning rows; fail closed with `503` (zero rows returned) if the audit write fails. |
+| `listDeadLetters` | `audit.read` | The same callers as `listAudit`. | Operator-visible dead-letter metadata only; omit rows whose delivery target or `project_id` is hidden from the caller. |
+| `redriveDeadLetter` | `events.redrive` | A designated human operator with a grant for the delivery target. | Require a reason, current original-recipient authorization, matching revision, status `dead`, stable `event_id`, and audit. Hidden/restricted targets return `404 not_found`; unauthorized visible targets return `403 permission_denied`; ineligible original recipients return `422 invalid_reference`. A competing retry is refused. Agents and services are denied. |
 
 A designated auditor or redrive operator is a human principal with the named grant. Role membership alone does not create that grant for a member or viewer. Owner and admin keep the workspace administrative duties already listed above.
 
@@ -61,7 +61,7 @@ A designated auditor or redrive operator is a human principal with the named gra
 
 | Operation | Required action | Who may call | Extra checks |
 | --- | --- | --- | --- |
-| `reconcileTaskRecovery` | `recovery.reconcile` | A designated human with task write and recovery policy. | Current recovery revision, task `worker_lost`, ended attempt, current evidence. Stale jobs and former workers cannot overwrite canonical state. |
+| `reconcileTaskRecovery` | `recovery.reconcile` | A designated human with task write and recovery policy. | Return `404 not_found` for missing, archived or restricted-project tasks hidden from the caller. Current recovery revision, task `worker_lost`, ended attempt, current evidence. Changing `allow_partial_recovery_restart` requires human `owner` or `projects.manage` and is audited. Stale jobs and former workers cannot overwrite canonical state. |
 | `proposeSalvage` | `recovery.salvage` | The former worker of the ended attempt with current ACL. | Quarantine write only. No canonical checkpoint, result, lease or generation change. |
 | `decideSalvage` | `recovery.reconcile` | A designated human with task write and recovery policy. | Matching salvage and recovery revisions. Accept only verified evidence into the recovery package. Suspect evidence stays quarantined. Acceptance never applies a patch to canonical work. |
 
