@@ -86,19 +86,18 @@ struct Hub {
 }
 
 impl Hub {
-    async fn launch(database: &str, artifacts: &str) -> Self {
-        let mut child = RunningChild(Some(
-            command(&["serve"])
-                .env(RUNTIME_DSN, database)
-                .env(LISTEN_ADDR, "127.0.0.1:0")
-                .env("AW_HUB_BOOTSTRAP_SECRET_DIGEST", bootstrap_digest())
-                .env("AW_HUB_TRUSTED_ORIGIN", ORIGIN)
-                .env("AW_HUB_CSRF_HMAC_KEY", CSRF_KEY)
-                .env("AW_HUB_DEPLOYMENT_INCARNATION", INCARNATION)
-                .env(ARTIFACT_ROOT, artifacts)
-                .spawn()
-                .expect("start the product Hub binary"),
-        ));
+    async fn launch(database: &str, artifacts: Option<&str>) -> Self {
+        let mut cmd = command(&["serve"]);
+        cmd.env(RUNTIME_DSN, database)
+            .env(LISTEN_ADDR, "127.0.0.1:0")
+            .env("AW_HUB_BOOTSTRAP_SECRET_DIGEST", bootstrap_digest())
+            .env("AW_HUB_TRUSTED_ORIGIN", ORIGIN)
+            .env("AW_HUB_CSRF_HMAC_KEY", CSRF_KEY)
+            .env("AW_HUB_DEPLOYMENT_INCARNATION", INCARNATION);
+        if let Some(artifacts) = artifacts {
+            cmd.env(ARTIFACT_ROOT, artifacts);
+        }
+        let mut child = RunningChild(Some(cmd.spawn().expect("start the product Hub binary")));
         let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
         let announcement = tokio::task::spawn_blocking(move || {
             let mut line = String::new();
@@ -442,7 +441,7 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
     let (admin, runtime_url) = database_fixture().await;
     let root = TempRoot(env::temp_dir().join(format!("aw-salvage-{}", Uuid::new_v4())));
     fs::create_dir(&root.0).unwrap();
-    let hub = Hub::launch(runtime_url.as_str(), root.0.to_str().unwrap()).await;
+    let hub = Hub::launch(runtime_url.as_str(), Some(root.0.to_str().unwrap())).await;
 
     // 1. Bootstrap owner and workspace.
     let created = hub
@@ -478,7 +477,7 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
         .unwrap()
         .to_owned();
 
-    // 2. Invite a member (former worker) and a viewer.
+    // 2. Invite a member (former worker), a viewer, and an admin (for restricted-project checks).
     let (worker_cookie, worker_csrf, _worker_id) = invite_user(
         &hub,
         &workspace,
@@ -497,6 +496,16 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
         "viewer@example.test",
         "viewer",
         "Viewer",
+    )
+    .await;
+    let (admin_cookie, admin_csrf, _admin_id) = invite_user(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "admin@example.test",
+        "admin",
+        "Admin",
     )
     .await;
 
@@ -631,7 +640,7 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
     let task_state_before = released["task"]["status"].as_str().unwrap().to_owned();
     assert_eq!(task_state_before, "worker_lost");
 
-    // 5. Publish three artifacts: one verified, one to corrupt/mark unavailable, one to withdraw.
+    // 5. Publish artifacts: verified, DB-unavailable, withdrawn, corrupted-on-disk, missing-on-disk.
     let (good_art, good_ver) = publish_artifact(
         &hub,
         &workspace,
@@ -660,6 +669,28 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
         &worker_csrf,
         "withdrawn.patch",
         b"diff --git a/c b/c\n+withdrawn\n",
+    )
+    .await;
+    let corrupt_disk_payload = b"diff --git a/d b/d\n+corrupt-on-disk\n";
+    let (corrupt_disk_art, corrupt_disk_ver) = publish_artifact(
+        &hub,
+        &workspace,
+        &project_id,
+        &worker_cookie,
+        &worker_csrf,
+        "corrupt-disk.patch",
+        corrupt_disk_payload,
+    )
+    .await;
+    let missing_disk_payload = b"diff --git a/e b/e\n+missing-on-disk\n";
+    let (missing_disk_art, missing_disk_ver) = publish_artifact(
+        &hub,
+        &workspace,
+        &project_id,
+        &worker_cookie,
+        &worker_csrf,
+        "missing-disk.patch",
+        missing_disk_payload,
     )
     .await;
 
@@ -755,6 +786,79 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
     )
     .await;
     assert_eq!(nonexistent_recovery.status(), StatusCode::NOT_FOUND);
+
+    // Wrong workspace_id -> 404 not_found on proposeSalvage.
+    let wrong_ws_propose = post_cookie(
+        &hub,
+        &worker_cookie,
+        &worker_csrf,
+        &format!(
+            "/v1/workspaces/{}/tasks/{task_id}/recovery/{recovery_id}/salvage",
+            Uuid::new_v4()
+        ),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "recovery_id": recovery_id,
+            "patch_or_snapshot": { "artifact_id": good_art, "artifact_version_id": good_ver },
+            "reason": "wrong workspace"
+        }),
+    )
+    .await;
+    assert_eq!(wrong_ws_propose.status(), StatusCode::NOT_FOUND);
+
+    // Wrong task_id (nonexistent and mismatched visible task) -> 404 not_found on proposeSalvage.
+    let wrong_task_propose = post_cookie(
+        &hub,
+        &worker_cookie,
+        &worker_csrf,
+        &format!(
+            "/v1/workspaces/{workspace}/tasks/{}/recovery/{recovery_id}/salvage",
+            Uuid::new_v4()
+        ),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "recovery_id": recovery_id,
+            "patch_or_snapshot": { "artifact_id": good_art, "artifact_version_id": good_ver },
+            "reason": "wrong task"
+        }),
+    )
+    .await;
+    assert_eq!(wrong_task_propose.status(), StatusCode::NOT_FOUND);
+
+    let other_task_id = json_at(
+        post_cookie(
+            &hub,
+            &owner_cookie,
+            &owner_csrf,
+            &format!("/v1/workspaces/{workspace}/tasks"),
+            &Uuid::new_v4().to_string(),
+            json!({
+                "project_id": project_id,
+                "title": "Other visible task",
+                "description": "Task that does not own recovery_id"
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mismatched_task_propose = post_cookie(
+        &hub,
+        &worker_cookie,
+        &worker_csrf,
+        &format!("/v1/workspaces/{workspace}/tasks/{other_task_id}/recovery/{recovery_id}/salvage"),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "recovery_id": recovery_id,
+            "patch_or_snapshot": { "artifact_id": good_art, "artifact_version_id": good_ver },
+            "reason": "mismatched task"
+        }),
+    )
+    .await;
+    assert_eq!(mismatched_task_propose.status(), StatusCode::NOT_FOUND);
 
     // Hidden restricted project task -> 404 not_found for worker.
     let secret_task_id = json_at(
@@ -963,6 +1067,69 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
         .unwrap()
         .to_owned();
 
+    let corrupt_disk_salvage_id = json_at(
+        post_cookie(
+            &hub,
+            &worker_cookie,
+            &worker_csrf,
+            &salvage_path,
+            &Uuid::new_v4().to_string(),
+            json!({
+                "recovery_id": recovery_id,
+                "patch_or_snapshot": {
+                    "artifact_id": corrupt_disk_art,
+                    "artifact_version_id": corrupt_disk_ver
+                },
+                "reason": "Blob will be corrupted on disk"
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await["salvage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let missing_disk_salvage_id = json_at(
+        post_cookie(
+            &hub,
+            &worker_cookie,
+            &worker_csrf,
+            &salvage_path,
+            &Uuid::new_v4().to_string(),
+            json!({
+                "recovery_id": recovery_id,
+                "patch_or_snapshot": {
+                    "artifact_id": missing_disk_art,
+                    "artifact_version_id": missing_disk_ver
+                },
+                "reason": "Blob will be deleted on disk"
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await["salvage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Corrupt one blob on disk and delete another on disk while DB metadata remains 'available'.
+    let corrupt_disk_sha = sha256_hex(corrupt_disk_payload);
+    let corrupt_disk_path = root.0.join(format!(
+        "blobs/{workspace}/sha256/{}/{corrupt_disk_sha}",
+        &corrupt_disk_sha[..2]
+    ));
+    fs::write(&corrupt_disk_path, b"corrupted-on-disk-bytes").unwrap();
+
+    let missing_disk_sha = sha256_hex(missing_disk_payload);
+    let missing_disk_path = root.0.join(format!(
+        "blobs/{workspace}/sha256/{}/{missing_disk_sha}",
+        &missing_disk_sha[..2]
+    ));
+    fs::remove_file(&missing_disk_path).unwrap();
+
     // Mark bad artifact blob as unavailable in DB, and withdraw withdrawn_ver.
     sqlx::query(
         "UPDATE aw.artifact_blobs b
@@ -983,7 +1150,8 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
     .await
     .unwrap();
 
-    // 9. Register an agent and verify an agent bearer CANNOT call decideSalvage.
+    // 9. Register an agent: verify former-worker agent CAN proposeSalvage with recovery.salvage
+    //    bearer scope, and verify agent bearer CANNOT call decideSalvage.
     let agent = json_at(
         post_cookie(
             &hub,
@@ -1008,7 +1176,14 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
             json!({
                 "principal_id": agent_id,
                 "authority": {
-                    "scopes": ["recovery.reconcile", "recovery.salvage", "artifacts.read", "tasks.read"]
+                    "scopes": [
+                        "recovery.reconcile",
+                        "recovery.salvage",
+                        "artifacts.read",
+                        "tasks.read",
+                        "tasks.claim",
+                        "tasks.handoff"
+                    ]
                 },
                 "expires_at": credential_expiry()
             }),
@@ -1018,6 +1193,84 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
     )
     .await;
     let agent_token = cred["token"].as_str().unwrap().to_owned();
+
+    // Agent claims other_task_id, releases its lease, and proposes salvage as former worker.
+    let agent_claimed = json_at(
+        post_bearer(
+            &hub,
+            &agent_token,
+            &format!("/v1/workspaces/{workspace}/tasks/{other_task_id}/claim"),
+            &Uuid::new_v4().to_string(),
+            json!({ "expected_revision": "1" }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let agent_attempt_id = agent_claimed["ownership"]["attempt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let agent_lease_id = agent_claimed["ownership"]["lease_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let agent_generation = agent_claimed["ownership"]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let agent_claimed_rev = agent_claimed["task"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let agent_released = json_at(
+        post_bearer(
+            &hub,
+            &agent_token,
+            &format!(
+                "/v1/workspaces/{workspace}/tasks/{other_task_id}/leases/{agent_lease_id}/release"
+            ),
+            &Uuid::new_v4().to_string(),
+            json!({
+                "expected_revision": agent_claimed_rev,
+                "ownership": {
+                    "attempt_id": agent_attempt_id,
+                    "lease_id": agent_lease_id,
+                    "generation": agent_generation
+                },
+                "reason": "agent disconnecting"
+            }),
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let agent_recovery_id = agent_released["recovery"]["recovery_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let agent_proposed = json_at(
+        post_bearer(
+            &hub,
+            &agent_token,
+            &format!(
+                "/v1/workspaces/{workspace}/tasks/{other_task_id}/recovery/{agent_recovery_id}/salvage"
+            ),
+            &Uuid::new_v4().to_string(),
+            json!({
+                "recovery_id": agent_recovery_id,
+                "patch_or_snapshot": { "artifact_id": good_art, "artifact_version_id": good_ver },
+                "reason": "Agent former-worker salvage proposal"
+            }),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(agent_proposed["status"], "proposed");
+    assert_eq!(agent_proposed["revision"], "1");
 
     let agent_decide = post_bearer(
         &hub,
@@ -1035,6 +1288,176 @@ async fn salvage_quarantine_authz_idempotency_verified_accept_and_reject() {
     )
     .await;
     assert_eq!(agent_decide.status(), StatusCode::FORBIDDEN);
+
+    // 9b. Wrong workspace_id / wrong task_id / wrong recovery_id / restricted project -> 404 on decideSalvage.
+    let wrong_ws_decide = post_cookie(
+        &hub,
+        &owner_cookie,
+        &owner_csrf,
+        &format!(
+            "/v1/workspaces/{}/tasks/{task_id}/recovery/{recovery_id}/salvage/{good_salvage_id}/decide",
+            Uuid::new_v4()
+        ),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "expected_revision": "1",
+            "expected_recovery_revision": "1",
+            "decision": "accepted",
+            "reason": "wrong workspace"
+        }),
+    )
+    .await;
+    assert_eq!(wrong_ws_decide.status(), StatusCode::NOT_FOUND);
+
+    let wrong_task_decide = post_cookie(
+        &hub,
+        &owner_cookie,
+        &owner_csrf,
+        &format!(
+            "/v1/workspaces/{workspace}/tasks/{other_task_id}/recovery/{recovery_id}/salvage/{good_salvage_id}/decide"
+        ),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "expected_revision": "1",
+            "expected_recovery_revision": "1",
+            "decision": "accepted",
+            "reason": "wrong task"
+        }),
+    )
+    .await;
+    assert_eq!(wrong_task_decide.status(), StatusCode::NOT_FOUND);
+
+    let wrong_recovery_decide = post_cookie(
+        &hub,
+        &owner_cookie,
+        &owner_csrf,
+        &format!(
+            "/v1/workspaces/{workspace}/tasks/{task_id}/recovery/{agent_recovery_id}/salvage/{good_salvage_id}/decide"
+        ),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "expected_revision": "1",
+            "expected_recovery_revision": "1",
+            "decision": "accepted",
+            "reason": "wrong recovery"
+        }),
+    )
+    .await;
+    assert_eq!(wrong_recovery_decide.status(), StatusCode::NOT_FOUND);
+
+    let hidden_decide = post_cookie(
+        &hub,
+        &admin_cookie,
+        &admin_csrf,
+        &format!(
+            "/v1/workspaces/{workspace}/tasks/{secret_task_id}/recovery/{recovery_id}/salvage/{good_salvage_id}/decide"
+        ),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "expected_revision": "1",
+            "expected_recovery_revision": "1",
+            "decision": "accepted",
+            "reason": "restricted project probe"
+        }),
+    )
+    .await;
+    assert_eq!(hidden_decide.status(), StatusCode::NOT_FOUND);
+
+    // 10b. Corrupted-on-disk blob and missing-on-disk blob fail with 422 integrity_mismatch and stay quarantined.
+    let corrupt_disk_err = json_at(
+        post_cookie(
+            &hub,
+            &owner_cookie,
+            &owner_csrf,
+            &format!(
+                "/v1/workspaces/{workspace}/tasks/{task_id}/recovery/{recovery_id}/salvage/{corrupt_disk_salvage_id}/decide"
+            ),
+            &Uuid::new_v4().to_string(),
+            json!({
+                "expected_revision": "1",
+                "expected_recovery_revision": "1",
+                "decision": "accepted",
+                "reason": "attempt accept corrupted on-disk blob"
+            }),
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(corrupt_disk_err["error"]["code"], "integrity_mismatch");
+    let corrupt_disk_state: String =
+        sqlx::query_scalar("SELECT state FROM aw.salvage_proposals WHERE salvage_id = $1")
+            .bind(Uuid::parse_str(&corrupt_disk_salvage_id).unwrap())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(corrupt_disk_state, "proposed");
+
+    let missing_disk_err = json_at(
+        post_cookie(
+            &hub,
+            &owner_cookie,
+            &owner_csrf,
+            &format!(
+                "/v1/workspaces/{workspace}/tasks/{task_id}/recovery/{recovery_id}/salvage/{missing_disk_salvage_id}/decide"
+            ),
+            &Uuid::new_v4().to_string(),
+            json!({
+                "expected_revision": "1",
+                "expected_recovery_revision": "1",
+                "decision": "accepted",
+                "reason": "attempt accept missing on-disk blob"
+            }),
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(missing_disk_err["error"]["code"], "integrity_mismatch");
+    let missing_disk_state: String =
+        sqlx::query_scalar("SELECT state FROM aw.salvage_proposals WHERE salvage_id = $1")
+            .bind(Uuid::parse_str(&missing_disk_salvage_id).unwrap())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(missing_disk_state, "proposed");
+
+    // 10c. When artifact_root is None, decideSalvage accept fails closed (503) and keeps proposal quarantined.
+    let hub_no_root = Hub::launch(runtime_url.as_str(), None).await;
+    let no_root_decide = post_cookie(
+        &hub_no_root,
+        &owner_cookie,
+        &owner_csrf,
+        &format!(
+            "/v1/workspaces/{workspace}/tasks/{task_id}/recovery/{recovery_id}/salvage/{good_salvage_id}/decide"
+        ),
+        &Uuid::new_v4().to_string(),
+        json!({
+            "expected_revision": "1",
+            "expected_recovery_revision": "1",
+            "decision": "accepted",
+            "reason": "must fail closed without artifact root"
+        }),
+    )
+    .await;
+    assert_eq!(no_root_decide.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(hub_no_root);
+    let good_state_after_no_root: String =
+        sqlx::query_scalar("SELECT state FROM aw.salvage_proposals WHERE salvage_id = $1")
+            .bind(Uuid::parse_str(&good_salvage_id).unwrap())
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(good_state_after_no_root, "proposed");
+    let salvage_components_before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM aw.recovery_components
+         WHERE recovery_package_id = $1 AND component_kind = 'salvage_candidate'",
+    )
+    .bind(Uuid::parse_str(&recovery_id).unwrap())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(salvage_components_before, 0);
 
     // 10. Accepting suspect/unavailable evidence fails with 422 integrity_mismatch and stays quarantined.
     let suspect_err = json_at(

@@ -501,7 +501,6 @@ pub(super) async fn decide_salvage(
     }
 }
 
-#[allow(clippy::type_complexity)]
 async fn verify_salvage_artifact(
     tx: &mut Transaction<'_, Postgres>,
     access: &Access,
@@ -510,26 +509,15 @@ async fn verify_salvage_artifact(
     artifact_root: Option<&Path>,
     at: OffsetDateTime,
 ) -> Result<Uuid, TaskFailure> {
-    let row: Option<(
-        Uuid,
-        Option<Uuid>,
-        bool,
-        bool,
-        Vec<u8>,
-        i64,
-        Option<String>,
-        Option<i64>,
-    )> = sqlx::query_as(
+    type ArtifactVersionRow = (Uuid, Option<Uuid>, bool, bool, Vec<u8>, i64);
+    let row: Option<ArtifactVersionRow> = sqlx::query_as(
         "SELECT v.artifact_id, a.project_id, a.archived_at IS NOT NULL,
-                v.withdrawn_at IS NOT NULL, v.sha256, v.byte_count,
-                b.state, b.byte_count
+                v.withdrawn_at IS NOT NULL, v.sha256, v.byte_count
          FROM aw.artifact_versions v
          JOIN aw.artifacts a
            ON a.workspace_id = v.workspace_id AND a.artifact_id = v.artifact_id
-         LEFT JOIN aw.artifact_blobs b
-           ON b.workspace_id = v.workspace_id AND b.sha256 = v.sha256
          WHERE v.workspace_id = $1 AND v.artifact_version_id = $2
-         FOR SHARE",
+         FOR SHARE OF v, a",
     )
     .bind(workspace_id)
     .bind(artifact_version_id)
@@ -537,17 +525,7 @@ async fn verify_salvage_artifact(
     .await
     .map_err(unavailable)?;
 
-    let Some((
-        artifact_id,
-        artifact_project_id,
-        archived,
-        withdrawn,
-        sha,
-        byte_count,
-        blob_state,
-        blob_bytes,
-    )) = row
-    else {
+    let Some((artifact_id, artifact_project_id, archived, withdrawn, sha, byte_count)) = row else {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     };
 
@@ -568,23 +546,40 @@ async fn verify_salvage_artifact(
         return Err(TaskFailure::Unprocessable("invalid_reference"));
     }
 
-    if blob_state.as_deref() != Some("available") || blob_bytes != Some(byte_count) {
+    let blob: Option<(String, i64)> = sqlx::query_as(
+        "SELECT state, byte_count
+         FROM aw.artifact_blobs
+         WHERE workspace_id = $1 AND sha256 = $2
+         FOR SHARE",
+    )
+    .bind(workspace_id)
+    .bind(&sha)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+
+    let Some((blob_state, blob_bytes)) = blob else {
+        return Err(TaskFailure::Unprocessable("integrity_mismatch"));
+    };
+    if blob_state != "available" || blob_bytes != byte_count {
         return Err(TaskFailure::Unprocessable("integrity_mismatch"));
     }
 
-    if let Some(root) = artifact_root {
-        let key = local_store::blob_key(workspace_id, &hex_encode(&sha))
-            .map_err(|_| TaskFailure::Unprocessable("integrity_mismatch"))?;
-        local_store::read_digest(root, &key, &sha, byte_count as u64).map_err(
-            |error| match error {
-                StoreError::Mismatch
-                | StoreError::Rejected
-                | StoreError::Failed("open")
-                | StoreError::Failed("read") => TaskFailure::Unprocessable("integrity_mismatch"),
-                _ => TaskFailure::Unavailable,
-            },
-        )?;
-    }
+    let root = artifact_root.ok_or(TaskFailure::Unavailable)?;
+    let expect_len =
+        u64::try_from(byte_count).map_err(|_| TaskFailure::Unprocessable("integrity_mismatch"))?;
+    let key = local_store::blob_key(workspace_id, &hex_encode(&sha))
+        .map_err(|_| TaskFailure::Unprocessable("integrity_mismatch"))?;
+    local_store::read_digest(root, &key, &sha, expect_len).map_err(|error| match error {
+        StoreError::Mismatch
+        | StoreError::Rejected
+        | StoreError::TooLarge
+        | StoreError::Failed("read-meta")
+        | StoreError::Failed("open")
+        | StoreError::Failed("open-meta")
+        | StoreError::Failed("read") => TaskFailure::Unprocessable("integrity_mismatch"),
+        _ => TaskFailure::Unavailable,
+    })?;
 
     Ok(artifact_id)
 }
