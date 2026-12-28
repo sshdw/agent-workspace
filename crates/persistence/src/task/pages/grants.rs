@@ -41,11 +41,9 @@ pub(super) async fn project(
         .fetch_all(&mut **tx)
         .await
         .map_err(unavailable)?;
-        let designated = grants.into_iter().any(|(scope, expires)| {
-            if let Some(expires) = expires {
-                *deadline = (*deadline).min(expires);
-            }
-            action_list_only(&scope.0)
+        let mut matching_expiry: Option<Option<OffsetDateTime>> = None;
+        for (scope, expires) in grants {
+            let allows_manage = action_list_only(&scope.0)
                 && scope
                     .0
                     .get("scopes")
@@ -54,10 +52,20 @@ pub(super) async fn project(
                         items
                             .iter()
                             .any(|item| item.as_str() == Some(Action::ProjectsManage.scope()))
-                    })
-        });
-        if !designated {
+                    });
+            if allows_manage {
+                matching_expiry = match (matching_expiry, expires) {
+                    (None, next) => Some(next),
+                    (Some(None), _) | (Some(_), None) => Some(None),
+                    (Some(Some(prev)), Some(next)) => Some(Some(prev.max(next))),
+                };
+            }
+        }
+        let Some(expires) = matching_expiry else {
             return Err(TaskFailure::NotFound);
+        };
+        if let Some(expires) = expires {
+            *deadline = (*deadline).min(expires);
         }
     }
     let bound = BoundPage {
@@ -80,12 +88,14 @@ pub(super) async fn project(
         "SELECT grant_id, principal_id, revision, permission_scope
          FROM aw.project_grants
          WHERE workspace_id = $1 AND project_id = $2 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > $4)
            AND ($3::uuid IS NULL OR grant_id > $3)
-         ORDER BY grant_id LIMIT $4",
+         ORDER BY grant_id LIMIT $5",
     )
     .bind(bound.workspace)
     .bind(project_id)
     .bind(after.map(|key| key.2))
+    .bind(at)
     .bind(bound.limit + 1)
     .fetch_all(&mut **tx)
     .await
@@ -94,6 +104,9 @@ pub(super) async fn project(
     let mut last = None;
     let mut items = Vec::new();
     for (grant_id, principal_id, revision, scope) in rows.into_iter().take(bound.limit as usize) {
+        if !action_list_only(&scope.0) {
+            return Err(TaskFailure::Unavailable);
+        }
         let scopes = scope
             .0
             .get("scopes")

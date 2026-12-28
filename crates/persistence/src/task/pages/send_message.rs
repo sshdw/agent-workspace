@@ -137,7 +137,7 @@ pub(in crate::task) async fn send(
 
 fn checked(command: &SendMessage) -> Result<(), TaskFailure> {
     if !matches!(command.kind.as_str(), "text" | "request" | "notice")
-        || command.body.is_empty()
+        || command.body.trim().is_empty()
         || command.body.chars().count() > BODY_MAX
         || command.mentions.len() > LINK_MAX
         || command.related.len() > LINK_MAX
@@ -187,11 +187,15 @@ fn checked(command: &SendMessage) -> Result<(), TaskFailure> {
 }
 
 fn canonical(command: &SendMessage) -> Value {
+    let mut mentions: Vec<Value> = command.mentions.iter().map(reference_json).collect();
+    mentions.sort_by_key(std::string::ToString::to_string);
+    let mut related: Vec<Value> = command.related.iter().map(reference_json).collect();
+    related.sort_by_key(std::string::ToString::to_string);
     json!({
         "body": command.body,
         "kind": command.kind,
-        "mentions": command.mentions.iter().map(reference_json).collect::<Vec<_>>(),
-        "related": command.related.iter().map(reference_json).collect::<Vec<_>>(),
+        "mentions": mentions,
+        "related": related,
         "reply_to_id": command.reply_to_id.map(|id| uuid_of(id).to_string()),
         "scope": {
             "group_ids": command.scope.group_ids.iter().map(|id| uuid_of(*id).to_string()).collect::<Vec<_>>(),
@@ -258,6 +262,11 @@ async fn authorize_scope(
             let Some(project) = project else {
                 return Err(TaskFailure::NotFound);
             };
+            live_project(tx, workspace, project).await?;
+            apply_gate(
+                gate_project(tx, access, workspace, project, Action::MessagesWrite, at).await?,
+            )?;
+            apply_gate(gate_project(tx, access, workspace, project, Action::TasksRead, at).await?)?;
             if command
                 .scope
                 .project_id
@@ -265,11 +274,6 @@ async fn authorize_scope(
             {
                 return Err(TaskFailure::InvalidRequest);
             }
-            live_project(tx, workspace, project).await?;
-            apply_gate(
-                gate_project(tx, access, workspace, project, Action::MessagesWrite, at).await?,
-            )?;
-            apply_gate(gate_project(tx, access, workspace, project, Action::TasksRead, at).await?)?;
             Ok(Some(project))
         }
         _ => Err(TaskFailure::InvalidRequest),
@@ -512,7 +516,10 @@ async fn insert_audience(
              FROM aw.workspace_group_members m
              JOIN aw.principals p
                ON p.workspace_id=m.workspace_id AND p.principal_id=m.principal_id
-             WHERE m.workspace_id=$1 AND m.group_id=$3 AND p.disabled_at IS NULL",
+             LEFT JOIN aw.memberships mem
+               ON mem.workspace_id=p.workspace_id AND mem.principal_id=p.principal_id
+             WHERE m.workspace_id=$1 AND m.group_id=$3 AND p.disabled_at IS NULL
+               AND (p.kind <> 'human' OR mem.removed_at IS NULL)",
         )
         .bind(workspace)
         .bind(message_id)

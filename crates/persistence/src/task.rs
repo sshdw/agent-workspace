@@ -2102,12 +2102,13 @@ impl TaskStore for TaskAdapter {
             )
             .await;
         }
-        let override_lock = match command.override_id {
+        let override_binding = match command.override_id {
             Some(id) => Some(
                 resource::load_override(&mut tx, workspace_id, uuid_of(id), task_id, at).await?,
             ),
             None => None,
         };
+        let override_lock = override_binding.as_ref().map(|binding| binding.lock_id);
         let raw: Vec<RawDeclaration<'_>> = command
             .resources
             .iter()
@@ -2129,8 +2130,7 @@ impl TaskStore for TaskAdapter {
                 record.project_id,
                 at,
                 &raw,
-                override_lock,
-                None,
+                override_binding.as_ref(),
             )
             .await?;
             if decided.blocked {
@@ -2150,7 +2150,12 @@ impl TaskStore for TaskAdapter {
                 .await?;
                 let failure = TaskFailure::Conflict(aw_application::task::TaskConflict::Resource);
                 let mut body = failure_body(failure);
-                if let Some(conflict) = acquisition.conflicts.first() {
+                if let Some(conflict) = acquisition
+                    .conflicts
+                    .iter()
+                    .find(|conflict| conflict.blocked_hit)
+                    .or_else(|| acquisition.conflicts.first())
+                {
                     body["error"]["details"] =
                         json!({ "conflict_id": conflict.conflict_id.to_string() });
                 }
@@ -2239,11 +2244,27 @@ impl TaskStore for TaskAdapter {
             if acquisition.blocked {
                 return Err(TaskFailure::Unavailable);
             }
-            acquisition
-                .conflicts
-                .iter()
-                .map(|conflict| resource::conflict_value(conflict, false))
-                .collect()
+            let mut rendered = Vec::with_capacity(acquisition.conflicts.len());
+            for conflict in &acquisition.conflicts {
+                let visible = if conflict.lock_project_id == record.project_id {
+                    true
+                } else {
+                    apply_gate(
+                        gate_project(
+                            &mut tx,
+                            &access,
+                            workspace_id,
+                            conflict.lock_project_id,
+                            Action::ProjectsRead,
+                            at,
+                        )
+                        .await?,
+                    )
+                    .is_ok()
+                };
+                rendered.push(resource::conflict_value(conflict, false, visible));
+            }
+            rendered
         } else {
             Vec::new()
         };
@@ -4560,6 +4581,7 @@ struct LockView {
     kind: String,
     selector: String,
     access_mode: String,
+    protection: String,
     expires_at: OffsetDateTime,
     status: &'static str,
 }
@@ -4584,7 +4606,7 @@ impl LockView {
             "lease_id": self.lease_id.to_string(),
             "revision": self.claim_revision.to_string(),
             "resource": resource,
-            "protection": "advisory",
+            "protection": self.protection,
             "expires_at": format_ts(self.expires_at),
             "status": self.status,
         })
@@ -4632,7 +4654,7 @@ async fn list_task_locks(
         .await?,
     )?;
     let cursor_lock = if let Some(cursor) = &command.cursor {
-        let mut parts = cursor.strip_prefix("rlk.").unwrap_or("").splitn(3, '.');
+        let mut parts = cursor.strip_prefix("rlk.").unwrap_or("").split('.');
         let cursor_epoch: i64 = parts
             .next()
             .unwrap_or("")
@@ -4643,10 +4665,12 @@ async fn list_task_locks(
                 aw_application::task::TaskConflict::ScopeChanged,
             ));
         }
-        Some(
-            Uuid::parse_str(parts.next().ok_or(TaskFailure::Cursor)?)
-                .map_err(|_| TaskFailure::Cursor)?,
-        )
+        let lock_id = Uuid::parse_str(parts.next().ok_or(TaskFailure::Cursor)?)
+            .map_err(|_| TaskFailure::Cursor)?;
+        if parts.next().is_some() {
+            return Err(TaskFailure::Cursor);
+        }
+        Some(lock_id)
     } else {
         None
     };
@@ -4660,28 +4684,33 @@ async fn list_task_locks(
         String,
         String,
         String,
+        String,
         OffsetDateTime,
         Option<OffsetDateTime>,
     );
     let rows: Vec<LockRow> = sqlx::query_as(
         "SELECT l.resource_lock_id, l.lease_id, c.revision, c.repository_id, c.worktree_id,
-                c.canonical_branch, c.resource_kind, c.selector, c.access_mode, l.expires_at,
-                l.released_at
+                c.canonical_branch, c.resource_kind, c.selector, c.access_mode, l.protection,
+                l.expires_at, l.released_at
          FROM aw.resource_locks l
          JOIN aw.resource_claims c
            ON c.workspace_id = l.workspace_id AND c.resource_claim_id = l.resource_claim_id
          WHERE l.workspace_id = $1 AND l.task_id = $2
-         ORDER BY l.resource_lock_id ASC",
+           AND ($3::uuid IS NULL OR l.resource_lock_id > $3)
+           AND c.repository_id IS NOT NULL
+         ORDER BY l.resource_lock_id ASC
+         LIMIT $4",
     )
     .bind(workspace_id)
     .bind(task_id)
+    .bind(cursor_lock)
+    .bind(command.limit + 1)
     .fetch_all(&mut *tx)
     .await
     .map_err(unavailable)?;
+    let overflow = rows.len() > usize::try_from(command.limit).unwrap_or(usize::MAX);
     let mut items = Vec::new();
     let mut last = None;
-    let mut overflow = false;
-    let mut passed = cursor_lock.is_none();
     for (
         lock_id,
         lease_id,
@@ -4692,23 +4721,16 @@ async fn list_task_locks(
         kind,
         selector,
         access_mode,
+        protection,
         expires_at,
         released_at,
     ) in rows
+        .into_iter()
+        .take(usize::try_from(command.limit).unwrap_or(usize::MAX))
     {
-        if !passed {
-            if Some(lock_id) == cursor_lock {
-                passed = true;
-            }
-            continue;
-        }
         let Some(repository_id) = repository_id else {
             continue;
         };
-        if items.len() == usize::try_from(command.limit).unwrap_or(usize::MAX) {
-            overflow = true;
-            break;
-        }
         items.push(
             LockView {
                 lock_id,
@@ -4721,6 +4743,7 @@ async fn list_task_locks(
                 kind,
                 selector,
                 access_mode,
+                protection,
                 expires_at,
                 status: lock_status(released_at, expires_at, at),
             }
@@ -4784,10 +4807,6 @@ async fn acquire_task_locks(
     });
     let digest = fingerprint(OperationKind::AcquireTaskLocks.as_str(), &canonical)?;
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
-    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
-        tx.commit().await.map_err(unavailable)?;
-        return Ok(prior);
-    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
     };
@@ -4805,6 +4824,10 @@ async fn acquire_task_locks(
         )
         .await?,
     )?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
     let reject = |tx, failure: TaskFailure, details: Option<Value>, facts| {
         let mut body = failure_body(failure);
         if let Some(details) = details {
@@ -4884,12 +4907,13 @@ async fn acquire_task_locks(
         )
         .await;
     }
-    let override_lock = match command.override_id {
+    let override_binding = match command.override_id {
         Some(id) => {
             Some(resource::load_override(&mut tx, workspace_id, uuid_of(id), task_id, at).await?)
         }
         None => None,
     };
+    let override_lock = override_binding.as_ref().map(|binding| binding.lock_id);
     let raw: Vec<RawDeclaration<'_>> = command
         .resources
         .iter()
@@ -4908,8 +4932,7 @@ async fn acquire_task_locks(
         record.project_id,
         at,
         &raw,
-        override_lock,
-        Some(task_id),
+        override_binding.as_ref(),
     )
     .await?;
     if decided.blocked {
@@ -4929,7 +4952,9 @@ async fn acquire_task_locks(
         .await?;
         let details = acquisition
             .conflicts
-            .first()
+            .iter()
+            .find(|conflict| conflict.blocked_hit)
+            .or_else(|| acquisition.conflicts.first())
             .map(|conflict| json!({ "conflict_id": conflict.conflict_id.to_string() }));
         return reject(
             tx,
@@ -4966,22 +4991,20 @@ async fn acquire_task_locks(
         String,
         String,
         String,
+        String,
         OffsetDateTime,
     );
     let rows: Vec<LockRow> = sqlx::query_as(
         "SELECT l.resource_lock_id, c.revision, c.repository_id, c.worktree_id, c.canonical_branch,
-                c.resource_kind, c.selector, c.access_mode, l.expires_at
+                c.resource_kind, c.selector, c.access_mode, l.protection, l.expires_at
          FROM aw.resource_locks l
          JOIN aw.resource_claims c
            ON c.workspace_id = l.workspace_id AND c.resource_claim_id = l.resource_claim_id
-         WHERE l.workspace_id = $1 AND l.task_id = $2 AND l.lease_id = $3
-           AND l.acquired_at = $4 AND l.released_at IS NULL
+         WHERE l.workspace_id = $1 AND l.resource_lock_id = ANY($2)
          ORDER BY l.resource_lock_id ASC",
     )
     .bind(workspace_id)
-    .bind(task_id)
-    .bind(lease.lease_id)
-    .bind(at)
+    .bind(&acquisition.lock_ids)
     .fetch_all(&mut *tx)
     .await
     .map_err(unavailable)?;
@@ -4995,6 +5018,7 @@ async fn acquire_task_locks(
         kind,
         selector,
         access_mode,
+        protection,
         expires_at,
     ) in rows
     {
@@ -5013,6 +5037,7 @@ async fn acquire_task_locks(
                 kind,
                 selector,
                 access_mode,
+                protection,
                 expires_at,
                 status: "active",
             }
@@ -5022,11 +5047,26 @@ async fn acquire_task_locks(
     if locks.len() != command.resources.len() {
         return Err(TaskFailure::Unavailable);
     }
-    let warnings: Vec<Value> = acquisition
-        .conflicts
-        .iter()
-        .map(|conflict| resource::conflict_value(conflict, false))
-        .collect();
+    let mut warnings = Vec::with_capacity(acquisition.conflicts.len());
+    for conflict in &acquisition.conflicts {
+        let visible = if conflict.lock_project_id == record.project_id {
+            true
+        } else {
+            apply_gate(
+                gate_project(
+                    &mut tx,
+                    &access,
+                    workspace_id,
+                    conflict.lock_project_id,
+                    Action::ProjectsRead,
+                    at,
+                )
+                .await?,
+            )
+            .is_ok()
+        };
+        warnings.push(resource::conflict_value(conflict, false, visible));
+    }
     let body = json!({ "locks": locks, "warnings": warnings });
     commit_effect(
         tx,
@@ -6242,13 +6282,12 @@ async fn release_lease(pool: &PgPool, command: ReleaseLease) -> Result<TaskOutco
     });
     let digest = fingerprint(OperationKind::ReleaseLease.as_str(), &canonical)?;
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
-    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
-        tx.commit().await.map_err(unavailable)?;
-        return Ok(prior);
-    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
     };
+    if task_is_archived(&mut tx, workspace_id, task_id).await? {
+        return Err(TaskFailure::NotFound);
+    }
     apply_gate(
         gate_project(
             &mut tx,
@@ -6260,6 +6299,10 @@ async fn release_lease(pool: &PgPool, command: ReleaseLease) -> Result<TaskOutco
         )
         .await?,
     )?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
     let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
         commit_effect(
             tx,
@@ -6461,13 +6504,12 @@ async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome
     });
     let digest = fingerprint(OperationKind::HandoffTask.as_str(), &canonical)?;
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
-    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
-        tx.commit().await.map_err(unavailable)?;
-        return Ok(prior);
-    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
     };
+    if task_is_archived(&mut tx, workspace_id, task_id).await? {
+        return Err(TaskFailure::NotFound);
+    }
     apply_gate(
         gate_project(
             &mut tx,
@@ -6479,6 +6521,10 @@ async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome
         )
         .await?,
     )?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
     let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
         commit_effect(
             tx,
@@ -6576,19 +6622,57 @@ async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome
         .await;
     }
     if let Some(recipient_id) = recipient {
+        apply_gate(
+            gate_project(
+                &mut tx,
+                &access,
+                workspace_id,
+                record.project_id,
+                Action::TasksAssign,
+                at,
+            )
+            .await?,
+        )?;
         let eligible: bool = sqlx::query_scalar(
             "SELECT EXISTS (
-                SELECT 1 FROM aw.principals
-                WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL
+                SELECT 1
+                FROM aw.principals p
+                LEFT JOIN aw.memberships m
+                  ON m.workspace_id = p.workspace_id AND m.principal_id = p.principal_id
+                LEFT JOIN aw.agents a
+                  ON a.workspace_id = p.workspace_id AND a.agent_id = p.principal_id
+                JOIN aw.projects pr
+                  ON pr.workspace_id = p.workspace_id AND pr.project_id = $3
+                WHERE p.workspace_id = $1 AND p.principal_id = $2 AND p.disabled_at IS NULL
+                  AND (p.kind <> 'human' OR m.removed_at IS NULL)
+                  AND (p.kind <> 'agent' OR a.lifetime_ends_at IS NULL OR a.lifetime_ends_at > $4)
+                  AND (
+                      pr.visibility = 'workspace'
+                      OR (p.kind = 'human' AND m.role = 'owner')
+                      OR EXISTS (
+                          SELECT 1 FROM aw.project_grants g
+                          WHERE g.workspace_id = p.workspace_id
+                            AND g.project_id = pr.project_id
+                            AND g.principal_id = p.principal_id
+                            AND g.revoked_at IS NULL
+                            AND (g.expires_at IS NULL OR g.expires_at > $4)
+                            AND (
+                                g.permission_scope->'scopes' ? 'tasks.read'
+                                OR g.permission_scope->'scopes' ? 'projects.read'
+                            )
+                      )
+                  )
              )",
         )
         .bind(workspace_id)
         .bind(recipient_id)
+        .bind(record.project_id)
+        .bind(at)
         .fetch_one(&mut *tx)
         .await
         .map_err(unavailable)?;
         if !eligible {
-            return reject(tx, TaskFailure::NotFound, Vec::new()).await;
+            return Err(TaskFailure::Unprocessable("invalid_reference"));
         }
     }
     let Some(closed) = close_lease(
@@ -6661,6 +6745,9 @@ async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome
         Some(closed.recovery_id),
     )
     .await?;
+    if recipient.is_some() {
+        facts.push(("task.assigned", "task", task_id, revision, "updated"));
+    }
     facts.insert(
         1,
         ("task.worker_lost", "task", task_id, revision, "updated"),

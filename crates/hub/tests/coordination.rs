@@ -1094,6 +1094,38 @@ async fn coordination_graph_readiness_and_advisory_locks() {
     );
     let replayed = json_at(replayed, StatusCode::CREATED).await;
     assert_eq!(replayed["locks"][0]["resource_lock_id"], acquired_lock);
+    let after_acquire = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .unwrap();
+    let after_acquire = json_at(after_acquire, StatusCode::OK).await;
+    let mut self_overlap_body = acquire_body.clone();
+    self_overlap_body["expected_revision"] = after_acquire["revision"].clone();
+    let self_overlap = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{acquire_owner}/resource-locks",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&self_overlap_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(self_overlap, StatusCode::CONFLICT).await["error"]["code"],
+        "resource_conflict"
+    );
     let conflicted_key = hub
         .client
         .post(format!(

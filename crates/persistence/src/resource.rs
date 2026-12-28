@@ -29,13 +29,26 @@ pub(crate) struct RawDeclaration<'a> {
 pub(crate) struct RecordedConflict {
     pub conflict_id: Uuid,
     pub lock_id: Uuid,
+    pub lock_project_id: Uuid,
     pub assessment: &'static str,
     pub reason: String,
+    pub blocked_hit: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct OverrideBinding {
+    pub lock_id: Uuid,
+    pub repository_id: Option<Uuid>,
+    pub worktree_id: Option<Uuid>,
+    pub resource_kind: String,
+    pub selector: String,
+    pub access_mode: String,
 }
 
 struct Hit {
     claim_index: usize,
     lock_id: Uuid,
+    lock_project_id: Uuid,
     assessment: Assessment,
     reason: String,
     evidence: Value,
@@ -43,6 +56,7 @@ struct Hit {
 
 pub(crate) struct Acquisition {
     pub conflicts: Vec<RecordedConflict>,
+    pub lock_ids: Vec<Uuid>,
     pub blocked: bool,
 }
 
@@ -58,14 +72,30 @@ pub(crate) async fn plan(
     project_id: Uuid,
     at: OffsetDateTime,
     raw: &[RawDeclaration<'_>],
-    override_lock: Option<Uuid>,
-    skip_task: Option<Uuid>,
+    override_binding: Option<&OverrideBinding>,
 ) -> Result<Plan, TaskFailure> {
     if raw.len() > 100 {
         return Err(TaskFailure::InvalidRequest);
     }
     let prepared = prepare(tx, workspace_id, project_id, raw).await?;
-    let hits = overlaps(tx, workspace_id, at, &prepared, skip_task).await?;
+    let hits = overlaps(tx, workspace_id, at, &prepared).await?;
+    if let Some(binding) = override_binding {
+        let matches_binding = hits.iter().any(|hit| {
+            hit.assessment.blocks()
+                && hit.lock_id == binding.lock_id
+                && prepared.get(hit.claim_index).is_some_and(|item| {
+                    binding.repository_id == Some(item.repository_id)
+                        && binding.worktree_id == item.worktree_id
+                        && binding.resource_kind == item.class.as_str()
+                        && binding.selector == item.selector
+                        && binding.access_mode == item.access.as_str()
+                })
+        });
+        if !matches_binding {
+            return Err(TaskFailure::Unprocessable("invalid_reference"));
+        }
+    }
+    let override_lock = override_binding.map(|binding| binding.lock_id);
     let blocked = hits
         .iter()
         .any(|hit| hit.assessment.blocks() && Some(hit.lock_id) != override_lock);
@@ -94,6 +124,7 @@ pub(crate) async fn commit(
     if decided.prepared.is_empty() {
         return Ok(Acquisition {
             conflicts: Vec::new(),
+            lock_ids: Vec::new(),
             blocked: false,
         });
     }
@@ -111,7 +142,9 @@ pub(crate) async fn commit(
     let hits = decided.hits;
     let mut conflicts = Vec::new();
     for hit in &hits {
-        let covered = Some(hit.lock_id) == grant.override_lock && hit.assessment.blocks();
+        let covered =
+            !blocked && Some(hit.lock_id) == grant.override_lock && hit.assessment.blocks();
+        let blocked_hit = hit.assessment.blocks() && Some(hit.lock_id) != grant.override_lock;
         if hit.assessment == Assessment::Clear || (blocked && !hit.assessment.blocks()) {
             continue;
         }
@@ -141,20 +174,25 @@ pub(crate) async fn commit(
         conflicts.push(RecordedConflict {
             conflict_id,
             lock_id: hit.lock_id,
+            lock_project_id: hit.lock_project_id,
             assessment: hit.assessment.as_str(),
             reason: hit.reason.clone(),
+            blocked_hit,
         });
     }
     if blocked {
         return Ok(Acquisition {
             conflicts,
+            lock_ids: Vec::new(),
             blocked: true,
         });
     }
     let (Some(lease_id), Some(expires_at)) = (grant.lease_id, grant.expires_at) else {
         return Err(TaskFailure::Unavailable);
     };
+    let mut lock_ids = Vec::with_capacity(claim_ids.len());
     for claim_id in &claim_ids {
+        let lock_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO aw.resource_locks (
                 workspace_id, resource_lock_id, task_id, resource_claim_id, lease_id,
@@ -162,7 +200,7 @@ pub(crate) async fn commit(
              ) VALUES ($1,$2,$3,$4,$5,'advisory',$6,$7)",
         )
         .bind(workspace_id)
-        .bind(Uuid::new_v4())
+        .bind(lock_id)
         .bind(task_id)
         .bind(claim_id)
         .bind(lease_id)
@@ -171,9 +209,11 @@ pub(crate) async fn commit(
         .execute(&mut **tx)
         .await
         .map_err(|_| TaskFailure::Unavailable)?;
+        lock_ids.push(lock_id);
     }
     Ok(Acquisition {
         conflicts,
+        lock_ids,
         blocked: false,
     })
 }
@@ -269,7 +309,7 @@ fn scope_of(item: &Prepared) -> Scope<'_> {
 
 struct HeldLock {
     lock_id: Uuid,
-    task_id: Uuid,
+    project_id: Uuid,
     repository_id: Uuid,
     worktree_id: Option<Uuid>,
     kind: String,
@@ -283,7 +323,6 @@ async fn overlaps(
     workspace_id: Uuid,
     at: OffsetDateTime,
     prepared: &[Prepared],
-    skip_task: Option<Uuid>,
 ) -> Result<Vec<Hit>, TaskFailure> {
     type HeldRow = (
         Uuid,
@@ -296,7 +335,7 @@ async fn overlaps(
         Option<String>,
     );
     let rows: Vec<HeldRow> = sqlx::query_as(
-        "SELECT l.resource_lock_id, l.task_id, c.repository_id, c.worktree_id, c.resource_kind, c.selector,
+        "SELECT l.resource_lock_id, c.project_id, c.repository_id, c.worktree_id, c.resource_kind, c.selector,
                 c.access_mode, w.verification_status
          FROM aw.resource_locks l
          JOIN aw.resource_claims c
@@ -317,7 +356,7 @@ async fn overlaps(
         .into_iter()
         .map(|row| HeldLock {
             lock_id: row.0,
-            task_id: row.1,
+            project_id: row.1,
             repository_id: row.2.unwrap_or(Uuid::nil()),
             worktree_id: row.3,
             kind: row.4,
@@ -329,9 +368,6 @@ async fn overlaps(
     let mut hits = Vec::new();
     for (claim_index, item) in prepared.iter().enumerate() {
         for lock in &held {
-            if skip_task == Some(lock.task_id) {
-                continue;
-            }
             let Some(class) = ResourceClass::parse(&lock.kind) else {
                 continue;
             };
@@ -369,6 +405,7 @@ async fn overlaps(
             hits.push(Hit {
                 claim_index,
                 lock_id: lock.lock_id,
+                lock_project_id: lock.project_id,
                 assessment,
                 reason: match assessment {
                     Assessment::Warn => "distinct verified worktrees overlap".to_owned(),
@@ -431,7 +468,11 @@ async fn insert_claims(
     Ok(ids)
 }
 
-pub(crate) fn conflict_value(conflict: &RecordedConflict, blocked: bool) -> Value {
+pub(crate) fn conflict_value(
+    conflict: &RecordedConflict,
+    blocked: bool,
+    caller_can_see_lock: bool,
+) -> Value {
     let state = if conflict.assessment == "warn" {
         "warning"
     } else if blocked {
@@ -439,16 +480,21 @@ pub(crate) fn conflict_value(conflict: &RecordedConflict, blocked: bool) -> Valu
     } else {
         "overridden"
     };
+    let related = if caller_can_see_lock {
+        json!([{
+            "kind": "resource_lock",
+            "id": conflict.lock_id.to_string(),
+        }])
+    } else {
+        json!([])
+    };
     json!({
         "conflict_id": conflict.conflict_id.to_string(),
         "state": state,
         "reason": conflict.reason,
         "revision": "1",
         "protection": "advisory",
-        "related": [{
-            "kind": "resource_lock",
-            "id": conflict.lock_id.to_string(),
-        }],
+        "related": related,
     })
 }
 
@@ -458,7 +504,7 @@ pub(crate) async fn load_override(
     override_id: Uuid,
     task_id: Uuid,
     at: OffsetDateTime,
-) -> Result<Uuid, TaskFailure> {
+) -> Result<OverrideBinding, TaskFailure> {
     type OverrideRow = (
         Uuid,
         i64,
@@ -468,16 +514,27 @@ pub(crate) async fn load_override(
         String,
         Option<Uuid>,
         String,
+        Option<OffsetDateTime>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        String,
+        String,
     );
     let row: Option<OverrideRow> = sqlx::query_as(
         "SELECT o.task_id, o.conflict_revision, c.revision, o.assessment, o.expires_at,
-                    o.reason, p.user_id, p.kind
+                    o.reason, p.user_id, p.kind, c.resolved_at, c.conflicting_lock_id,
+                    rc.repository_id, rc.worktree_id, rc.resource_kind, rc.selector, rc.access_mode
              FROM aw.resource_conflict_overrides o
              JOIN aw.resource_conflicts c
                ON c.workspace_id = o.workspace_id AND c.conflict_id = o.conflict_id
+             JOIN aw.resource_claims rc
+               ON rc.workspace_id = o.workspace_id AND rc.resource_claim_id = o.requesting_claim_id
              JOIN aw.principals p
                ON p.workspace_id = o.workspace_id AND p.principal_id = o.authorized_by_principal_id
-             WHERE o.workspace_id = $1 AND o.override_id = $2",
+             WHERE o.workspace_id = $1 AND o.override_id = $2
+             FOR UPDATE OF c",
     )
     .bind(workspace_id)
     .bind(override_id)
@@ -493,6 +550,13 @@ pub(crate) async fn load_override(
         reason,
         user_id,
         kind,
+        resolved_at,
+        lock_id,
+        repository_id,
+        worktree_id,
+        resource_kind,
+        selector,
+        access_mode,
     )) = row
     else {
         return Err(TaskFailure::Unprocessable("invalid_reference"));
@@ -505,21 +569,21 @@ pub(crate) async fn load_override(
             aw_application::task::TaskConflict::Revision,
         ));
     }
-    if expires <= at || !matches!(assessment.as_str(), "block" | "indeterminate") {
+    if resolved_at.is_some()
+        || expires <= at
+        || !matches!(assessment.as_str(), "block" | "indeterminate")
+    {
         return Err(TaskFailure::Conflict(
             aw_application::task::TaskConflict::InvalidTransition,
         ));
     }
-    let lock_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT conflicting_lock_id FROM aw.resource_conflicts c
-         JOIN aw.resource_conflict_overrides o
-           ON o.workspace_id = c.workspace_id AND o.conflict_id = c.conflict_id
-         WHERE o.workspace_id = $1 AND o.override_id = $2",
-    )
-    .bind(workspace_id)
-    .bind(override_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|_| TaskFailure::Unavailable)?;
-    lock_id.ok_or(TaskFailure::Unprocessable("invalid_reference"))
+    let lock_id = lock_id.ok_or(TaskFailure::Unprocessable("invalid_reference"))?;
+    Ok(OverrideBinding {
+        lock_id,
+        repository_id,
+        worktree_id,
+        resource_kind,
+        selector,
+        access_mode,
+    })
 }
