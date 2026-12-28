@@ -40,9 +40,34 @@ Owner and admin roles confer workspace administrative duties. Project data requi
 | `recovery.read`, `recovery.salvage`, `recovery.reconcile` | Task-authorized members with recovery visibility may read allowed parts. A former worker with current scope can propose isolated evidence. A designated human with task write and recovery policy may reconcile and accept salvage. | Replacement gets package access within effective task/artifact ACL. Authorized reconcilers may report evidence for their own integration. Former worker can propose salvage within active ACL, with no canonical writes from the expired generation. |
 | `git.report`, `git.manage`, `integrations.report` | Project-authorized actors may report within scope. Verified capability, action-specific grants and explicit human approval are required for destructive Git and other critical external actions. | Reports default to `reported`. A specifically trusted connector may submit verification evidence for configured sources. Managed Git calls use fixed actions and scoped evidence, never an arbitrary command. |
 | `audit.read` | Owner, admin or designated auditor within audit grant, with target-safe redaction. Export uses same checks and is audited. | Denied by default and no implicit access through events. |
+| `events.read` (timeline) | Same visibility as other `events.read` lists. `listTimeline` returns the activity projection, never the audit projection. | Explicit read grant and current visibility. Timeline access grants no `audit.read`. |
 | `secrets.read`, `production.deploy`, paid actions | Denied in the core. A separately governed integration requires an explicit action-specific policy, evidence and approval. | Denied by default. Agent, token, quota or workspace ownership grants no implicit authority. |
 
 An actor with only `tasks.read` or an assignment may see authorized task/context, communicate using an independent message grant, and submit explicitly permitted evidence proposals. Direct runnerless clients may claim and renew explicitly and publish under the same fence. A client unable to renew can execute only within its current deadline and policy, or use an explicit bridge or authorized handoff. Reported evidence stays separate from a current checkpoint or canonical result. [Concurrency](CONCURRENCY-SPEC.md), [recovery](RECOVERY-SPEC.md)
+
+### Timeline, audit, dead-letter and redrive matrix
+
+| Operation | Required action | Who may call | Disclosure and extra checks |
+| --- | --- | --- | --- |
+| `listTimeline` | `events.read` | Owner, admin, member or viewer within current visibility. An agent or service needs an explicit read grant. | ACL-filtered `TimelineRecord` rows only. Hidden targets and security-only `result: "denied"` rows are omitted for callers without `audit.read`; `actor.session_id` and `actor.owner_id` are redacted unless the caller holds `audit.read` or owns the actor. Filters on hidden targets return an empty page. `events.read` does not grant audit, export or dead-letter access. |
+| `listAudit` | `audit.read` | Owner, admin, or a designated human auditor with an explicit `audit.read` grant. | Integrity-controlled `AuditRecord` rows with target-safe redaction. Agents and services are denied by default. |
+| `exportAudit` | `audit.read` | The same callers as `listAudit`. | The same authorized projection, filters, pagination bounds and redaction as `listAudit`. Each exported page writes its own audit record before returning rows; fail closed with `503` (zero rows returned) if the audit write fails. |
+| `listDeadLetters` | `audit.read` | The same callers as `listAudit`. | Operator-visible dead-letter metadata only; omit rows whose delivery target or `project_id` is hidden from the caller. |
+| `redriveDeadLetter` | `events.redrive` | A designated human operator with a grant for the delivery target. | Require a reason, current original-recipient authorization, matching revision, status `dead`, stable `event_id`, and audit. Hidden/restricted targets return `404 not_found`; unauthorized visible targets return `403 permission_denied`; ineligible original recipients return `422 invalid_reference`. A competing retry is refused. Agents and services are denied. |
+
+A designated auditor or redrive operator is a human principal with the named grant. Role membership alone does not create that grant for a member or viewer. Owner and admin keep the workspace administrative duties already listed above.
+
+### Recovery and salvage matrix
+
+| Operation | Required action | Who may call | Extra checks |
+| --- | --- | --- | --- |
+| `reconcileTaskRecovery` | `recovery.reconcile` | A designated human with task write and recovery policy. | Return `404 not_found` for missing, archived or restricted-project tasks hidden from the caller. Current recovery revision, task `worker_lost`, ended attempt, current evidence. Changing `allow_partial_recovery_restart` requires human `owner` or `projects.manage` and is audited. Stale jobs and former workers cannot overwrite canonical state. |
+| `proposeSalvage` | `recovery.salvage` | The former worker of the ended attempt with current ACL. | Quarantine write only. No canonical checkpoint, result, lease or generation change. |
+| `decideSalvage` | `recovery.reconcile` | A designated human with task write and recovery policy. | Matching salvage and recovery revisions. Accept only verified evidence into the recovery package. Suspect evidence stays quarantined. Acceptance never applies a patch to canonical work. |
+
+### Agent controls
+
+`agents.control` still requires an authorized human controller and a verified capability for the exact session, process instance and command generation. Until that evidence exists, pause, resume, stop, kill and launch return `capability_unsupported` or `capability_unavailable`. Hub does not fake execution. A paired Runner may report only for its own verified process. List, get, request and report stay bound to that exact instance.
 
 ## Descendants and scope changes
 

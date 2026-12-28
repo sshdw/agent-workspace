@@ -134,6 +134,42 @@ def check_wire_examples():
         ("Artifact", {**archived_artifact, "current_version_id": id_value}, True),
         ("Artifact", archived_artifact, True),
         ("Artifact", {**archived_artifact, "current_version_id": None}, False),
+        (
+            "AuditRecord",
+            {
+                "audit_id": id_value,
+                "at": "2026-12-27T00:00:00.000000Z",
+                "actor": None,
+                "action": "lease.expired",
+                "result": "succeeded",
+                "request_id": None,
+            },
+            True,
+        ),
+        (
+            "TimelineRecord",
+            {
+                "timeline_id": id_value,
+                "at": "2026-12-27T00:00:00.000000Z",
+                "actor": None,
+                "action": "lease.expired",
+                "result": "succeeded",
+                "request_id": None,
+            },
+            True,
+        ),
+        (
+            "AuditRecord",
+            {
+                "audit_id": id_value,
+                "at": "2026-12-27T00:00:00.000000Z",
+                "actor": None,
+                "action": "lease.expired",
+                "result": "succeeded",
+                "request_id": "not-a-uuid",
+            },
+            False,
+        ),
     )
     for model, example, expected in examples:
         validator = Draft202012Validator({"$ref": f"{api}#/$defs/{model}"}, registry=registry)

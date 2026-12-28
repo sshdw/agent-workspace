@@ -235,7 +235,8 @@
         },
         "description": {"type": "string", "minLength": 1, "maxLength": 16000},
         "visibility": {"type": "string", "enum": ["workspace", "restricted"]},
-        "allow_cross_project_dependencies": {"type": "boolean"}
+        "allow_cross_project_dependencies": {"type": "boolean"},
+        "allow_partial_recovery_restart": {"type": "boolean"}
       },
       "required": ["project_id", "name", "revision", "created_at", "review_policy", "visibility"],
       "additionalProperties": false
@@ -262,7 +263,8 @@
         },
         "description": {"type": "string", "minLength": 1, "maxLength": 16000},
         "visibility": {"type": "string", "enum": ["workspace", "restricted"]},
-        "allow_cross_project_dependencies": {"type": "boolean"}
+        "allow_cross_project_dependencies": {"type": "boolean"},
+        "allow_partial_recovery_restart": {"type": "boolean"}
       },
       "required": ["name", "review_policy"],
       "additionalProperties": false
@@ -290,7 +292,8 @@
           "additionalProperties": false
         },
         "visibility": {"type": "string", "enum": ["workspace", "restricted"]},
-        "allow_cross_project_dependencies": {"type": "boolean"}
+        "allow_cross_project_dependencies": {"type": "boolean"},
+        "allow_partial_recovery_restart": {"type": "boolean"}
       },
       "required": ["expected_revision"],
       "additionalProperties": false
@@ -3416,7 +3419,7 @@
         },
         "action": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
         "result": {"type": "string", "enum": ["succeeded", "denied", "failed"]},
-        "request_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "request_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
         "workspace_id": {"$ref": "./common.schema.json#/$defs/Id"},
         "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
         "operation_id": {"$ref": "./common.schema.json#/$defs/Id"},
@@ -3436,6 +3439,52 @@
         "correlation_id": {"$ref": "./common.schema.json#/$defs/Id"}
       },
       "required": ["audit_id", "at", "actor", "action", "result", "request_id"],
+      "additionalProperties": false
+    },
+    "TimelineRecord": {
+      "type": "object",
+      "properties": {
+        "timeline_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
+        "actor": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "principal_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "kind": {"type": "string", "enum": ["human", "agent", "service", "hub"]},
+                "owner_id": {"$ref": "./common.schema.json#/$defs/Id"},
+                "session_id": {"$ref": "./common.schema.json#/$defs/Id"}
+              },
+              "required": ["principal_id", "kind"],
+              "additionalProperties": false
+            },
+            {"type": "null"}
+          ]
+        },
+        "action": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "result": {"type": "string", "enum": ["succeeded", "denied", "failed"]},
+        "request_id": {"anyOf": [{"$ref": "./common.schema.json#/$defs/Id"}, {"type": "null"}]},
+        "workspace_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "operation_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "event_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "revision": {"$ref": "./common.schema.json#/$defs/Revision"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "source": {"type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z][a-z0-9_.-]*$"},
+        "correlation_id": {"$ref": "./common.schema.json#/$defs/Id"}
+      },
+      "required": ["timeline_id", "at", "actor", "action", "result", "request_id"],
       "additionalProperties": false
     },
     "SearchHit": {
@@ -3487,6 +3536,17 @@
         "dead_letter_id": {"$ref": "./common.schema.json#/$defs/Id"},
         "revision": {"$ref": "./common.schema.json#/$defs/Revision"},
         "event_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "project_id": {"$ref": "./common.schema.json#/$defs/Id"},
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {"$ref": "./common.schema.json#/$defs/EntityType"},
+            "id": {"$ref": "./common.schema.json#/$defs/Id"},
+            "project_id": {"$ref": "./common.schema.json#/$defs/Id"}
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
         "attempts": {"type": "integer", "minimum": 1},
         "safe_reason": {"type": "string", "minLength": 1, "maxLength": 1000},
         "recorded_at": {"$ref": "./common.schema.json#/$defs/Timestamp"},
@@ -4229,6 +4289,15 @@
       "type": "object",
       "properties": {
         "items": {"type": "array", "items": {"$ref": "#/$defs/AuditRecord"}, "maxItems": 200},
+        "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
+      },
+      "required": ["items", "next_cursor"],
+      "additionalProperties": false
+    },
+    "TimelineRecordPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/TimelineRecord"}, "maxItems": 200},
         "next_cursor": {"anyOf": [{"type": "string", "minLength": 16, "maxLength": 2048, "pattern": "^[A-Za-z0-9._~-]+$"}, {"type": "null"}]}
       },
       "required": ["items", "next_cursor"],
