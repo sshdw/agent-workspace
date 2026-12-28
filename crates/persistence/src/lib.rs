@@ -40,7 +40,7 @@ const MIGRATION_TIMEOUT: Duration = Duration::from_secs(60);
 // Digest of the catalog projection below after applying the canonical migration to a
 // disposable PostgreSQL 18.7 database with these same deparser settings.
 const FOUNDATION_CATALOG_SHA256: &str =
-    "9ec927d2101358906a7df23d6286c2a4ece53578687a15e570e4e9855fac6abb";
+    "1f105e70a2abf04c39513d6719172063129947ffbe8492fb85dded6b8b65e692";
 const CATALOG_SETTINGS: [(&str, &str); 5] = [
     ("search_path", "pg_catalog,pg_temp"),
     ("quote_all_identifiers", "off"),
