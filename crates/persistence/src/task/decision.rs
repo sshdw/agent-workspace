@@ -411,6 +411,7 @@ async fn suspend_dependents(
                     result: "succeeded",
                     reason: Some("predecessor_reopened"),
                     at,
+                    request_id: open.access.request_id,
                 },
             )
             .await
@@ -946,6 +947,7 @@ mod tests {
         Proof {
             class: ProofClass::Bearer,
             hex: "0".repeat(64),
+            request_id: None,
         }
     }
 

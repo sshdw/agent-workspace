@@ -1501,6 +1501,7 @@ async fn finish_external(
             result: "succeeded",
             reason: None,
             at,
+            request_id: access.request_id,
         },
     )
     .await

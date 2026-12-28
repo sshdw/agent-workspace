@@ -129,6 +129,10 @@ enum Target {
         after: i64,
         through: i64,
     },
+    Activity {
+        query: Box<super::activity::ActivityQuery>,
+        projection: [u8; 32],
+    },
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -195,6 +199,55 @@ impl TaskAdapter {
         }
         tx.commit().await.map_err(unavailable)?;
         let target = Target::Page {
+            query: Box::new(query),
+            projection: super::Sha256::digest(body.as_bytes()).into(),
+        };
+        let admission = Admission {
+            pool: self.pool.clone(),
+            workspace,
+            digest: Arc::new(digest),
+            stamp,
+        };
+        Ok((body, Disclosure { admission, target }))
+    }
+
+    /// Timeline, audit, and audit export share one fence. Export writes its audit row
+    /// before the page is committed. A failed write returns no rows.
+    pub async fn read_activity(
+        &self,
+        command: aw_application::audit::ActivityRead,
+    ) -> Result<(String, Disclosure), TaskFailure> {
+        let workspace = uuid_of(command.workspace_id);
+        let digest = proof_digest(&command.proof)?;
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let Authority {
+            stamp,
+            at,
+            deadline,
+        } = authority(&mut tx, workspace, command.proof.class, &digest).await?;
+        let export = command.kind == aw_application::audit::ActivityKind::Export;
+        let mut query = super::activity::ActivityQuery::open(
+            &mut tx,
+            &command,
+            &stamp.access,
+            stamp.epoch,
+            stamp.history,
+            &digest,
+            at,
+        )
+        .await?;
+        if export {
+            let request_id = command.proof.request_id.ok_or(TaskFailure::Unavailable)?;
+            query
+                .write_export(&mut tx, Uuid::from_bytes(request_id), at)
+                .await?;
+        }
+        let body = query.project(&mut tx, at).await?;
+        if deadline <= decision_time(&mut tx).await? {
+            return Err(TaskFailure::InvalidCredential);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        let target = Target::Activity {
             query: Box::new(query),
             projection: super::Sha256::digest(body.as_bytes()).into(),
         };
@@ -646,6 +699,16 @@ impl Disclosure {
                 // Recompute the authorized page (including links and the seek
                 // boundary) under this poll's fence, not just its project IDs.
                 let current = query.project(tx, access, at, deadline).await?;
+                if !super::same_bytes(&projection, &super::Sha256::digest(current.as_bytes())) {
+                    return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
+                }
+                return Ok(());
+            }
+            Target::Activity {
+                ref query,
+                projection,
+            } => {
+                let current = query.project(tx, at).await?;
                 if !super::same_bytes(&projection, &super::Sha256::digest(current.as_bytes())) {
                     return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
                 }
@@ -1144,6 +1207,7 @@ mod tests {
             token_id: None,
             user_id: Some(Uuid::from_u128(10)),
             web_session_id: Some(Uuid::from_u128(11)),
+            request_id: None,
         }
     }
 
@@ -1159,6 +1223,7 @@ mod tests {
             token_id: Some(Uuid::from_u128(12)),
             user_id: None,
             web_session_id: None,
+            request_id: None,
         }
     }
 

@@ -128,6 +128,7 @@ pub(crate) async fn commit(
             },
             reason: effect.reason,
             at,
+            request_id: access.request_id,
         },
     )
     .await

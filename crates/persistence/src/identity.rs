@@ -3664,6 +3664,7 @@ impl RegistryStore for IdentityAdapter {
                 result: "succeeded",
                 reason: Some(command.reason.as_str()),
                 at,
+                request_id: access.request_id,
             },
         )
         .await
@@ -3955,6 +3956,7 @@ impl RegistryStore for IdentityAdapter {
                 result: "succeeded",
                 reason: Some(command.reason.as_str()),
                 at,
+                request_id: access.request_id,
             },
         )
         .await

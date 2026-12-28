@@ -1,5 +1,6 @@
 //! Task, lease and result adapter. Global session authority precedes the workspace clock.
 
+mod activity;
 mod decision;
 pub mod disclosure;
 mod lifecycle;
@@ -238,6 +239,8 @@ pub(crate) struct Access {
     pub(crate) token_id: Option<Uuid>,
     pub(crate) user_id: Option<Uuid>,
     pub(crate) web_session_id: Option<Uuid>,
+    /// Ingress UUID for rows written in this transaction. Disclosure reloads leave it unset.
+    pub(crate) request_id: Option<Uuid>,
 }
 
 impl Access {
@@ -503,6 +506,7 @@ async fn load_bearer(
         token_id: Some(token_id),
         user_id,
         web_session_id: None,
+        request_id: None,
     })
 }
 
@@ -622,6 +626,7 @@ async fn load_session(
         token_id: None,
         user_id: Some(user_id),
         web_session_id: Some(session_id),
+        request_id: None,
     })
 }
 
@@ -1074,6 +1079,7 @@ async fn commit_reasoned(
             },
             reason,
             at,
+            request_id: access.request_id,
         },
     )
     .await
@@ -1610,7 +1616,8 @@ pub(crate) async fn begin(
     }
     lock_clock(&mut tx, workspace_id, write).await?;
     let at = decision_time(&mut tx).await?;
-    let access = load_access(&mut tx, proof.class, &digest, workspace_id, at, write).await?;
+    let mut access = load_access(&mut tx, proof.class, &digest, workspace_id, at, write).await?;
+    access.request_id = proof.request_id.map(Uuid::from_bytes);
     let epoch = authz_epoch(&mut tx, workspace_id).await?;
     Ok((tx, access, at, epoch))
 }
@@ -1720,6 +1727,7 @@ impl TaskStore for TaskAdapter {
                 "quota.read" => Some(Action::QuotaRead),
                 "quota.report" => Some(Action::QuotaReport),
                 "quota.manage" => Some(Action::QuotaManage),
+                "audit.read" => Some(Action::AuditRead),
                 _ => None,
             };
             let report = if let Some(action) = action {
@@ -5448,6 +5456,7 @@ async fn override_conflict(
             result: "succeeded",
             reason: Some(&command.reason),
             at,
+            request_id: access.request_id,
         },
     )
     .await
@@ -5516,14 +5525,14 @@ async fn override_conflict(
     .await
 }
 
-fn epoch_us(value: OffsetDateTime) -> Result<i128, TaskFailure> {
+pub(super) fn epoch_us(value: OffsetDateTime) -> Result<i128, TaskFailure> {
     value
         .unix_timestamp_nanos()
         .checked_div(1_000)
         .ok_or(TaskFailure::Unavailable)
 }
 
-fn from_epoch_us(micros: i128) -> Result<OffsetDateTime, TaskFailure> {
+pub(super) fn from_epoch_us(micros: i128) -> Result<OffsetDateTime, TaskFailure> {
     let nanos = micros.checked_mul(1_000).ok_or(TaskFailure::Unavailable)?;
     OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| TaskFailure::Unavailable)
 }
@@ -5745,7 +5754,7 @@ fn cursor_mac(
     Ok(mac.finalize().into_bytes().into())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(super) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -5763,7 +5772,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn hex_decode<const N: usize>(text: &str) -> Option<[u8; N]> {
+pub(super) fn hex_decode<const N: usize>(text: &str) -> Option<[u8; N]> {
     let bytes = text.as_bytes();
     if bytes.len() != N * 2 {
         return None;

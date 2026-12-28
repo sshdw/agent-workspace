@@ -892,6 +892,7 @@ mod tests {
             Proof {
                 class: ProofClass::WebSession,
                 hex: "ab".repeat(32),
+                request_id: None,
             },
             [0; 16],
             &body,

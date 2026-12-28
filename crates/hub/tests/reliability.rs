@@ -1631,6 +1631,7 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         token: Proof {
             class: ProofClass::Bearer,
             hex: token,
+            request_id: None,
         },
     };
     // Valid workspace-bound credentials cannot distinguish another workspace
@@ -1769,6 +1770,7 @@ fn browser(hex: &str) -> Proof {
     Proof {
         class: ProofClass::WebSession,
         hex: hex.to_owned(),
+        request_id: None,
     }
 }
 
@@ -2144,6 +2146,7 @@ impl Transport<'_> {
                 proof: Proof {
                     class: proof.class,
                     hex: proof.hex.clone(),
+                    request_id: None,
                 },
                 workspace_id: *self.workspace.as_bytes(),
                 target,
@@ -2238,6 +2241,7 @@ impl Transport<'_> {
                 proof: Proof {
                     class: proof.class,
                     hex: proof.hex.clone(),
+                    request_id: None,
                 },
                 workspace_id: *self.workspace.as_bytes(),
                 target: TaskCollection::Inbox,
@@ -2944,6 +2948,7 @@ impl Transport<'_> {
                 proof: Proof {
                     class: self.token.class,
                     hex: self.token.hex.clone(),
+                    request_id: None,
                 },
                 workspace_id: *self.workspace.as_bytes(),
                 target: TaskCollection::Tasks {

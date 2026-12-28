@@ -295,6 +295,7 @@ mod tests {
             token_id: Some(Uuid::from_u128(3)),
             user_id: None,
             web_session_id: None,
+            request_id: None,
         };
         let hidden_exact_id = Uuid::from_u128(10);
         let visible_title_id = Uuid::from_u128(20);

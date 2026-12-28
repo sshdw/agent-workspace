@@ -376,7 +376,7 @@ async fn stage_bytes(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match task::proof_of(&caller, &headers) {
+    let proof = match task::proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task::task_fail(&prepared.request_id, error),
     };
