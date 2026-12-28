@@ -1400,6 +1400,7 @@ mod tests {
             token_id: Some(Uuid::from_u128(40)),
             user_id: None,
             web_session_id: None,
+            request_id: None,
         };
         let digest = CredentialDigest::from_storage([7; 32]);
         let make_page = |kind: Option<&str>, status: Option<&str>, oldest: bool| {
@@ -1408,6 +1409,7 @@ mod tests {
                     proof: Proof {
                         class: ProofClass::Bearer,
                         hex: "fixture-secret".to_owned(),
+                        request_id: None,
                     },
                     workspace_id: *workspace.as_bytes(),
                     target: TaskCollection::Knowledge {
@@ -1494,6 +1496,7 @@ mod tests {
             token_id: Some(Uuid::from_u128(40)),
             user_id: None,
             web_session_id: None,
+            request_id: None,
         };
         let digest = CredentialDigest::from_storage([7; 32]);
         let make_page = |knowledge_id: Uuid, limit: i64| {
@@ -1502,6 +1505,7 @@ mod tests {
                     proof: Proof {
                         class: ProofClass::Bearer,
                         hex: "fixture-secret".to_owned(),
+                        request_id: None,
                     },
                     workspace_id: *workspace.as_bytes(),
                     target: TaskCollection::KnowledgeVersions {
@@ -1605,6 +1609,7 @@ mod tests {
             token_id: Some(Uuid::from_u128(40)),
             user_id: None,
             web_session_id: None,
+            request_id: None,
         };
         let digest = CredentialDigest::from_storage([7; 32]);
         let make_page = |project_id: Option<Uuid>, task_id: Option<Uuid>, limit: i64| {
@@ -1613,6 +1618,7 @@ mod tests {
                     proof: Proof {
                         class: ProofClass::Bearer,
                         hex: "fixture-secret".to_owned(),
+                        request_id: None,
                     },
                     workspace_id: *workspace.as_bytes(),
                     target: TaskCollection::Artifacts {

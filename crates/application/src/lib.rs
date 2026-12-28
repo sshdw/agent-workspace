@@ -4,6 +4,7 @@ use std::future::Future;
 
 pub mod access;
 pub mod artifact;
+pub mod audit;
 pub mod context;
 pub mod git;
 pub mod identity;

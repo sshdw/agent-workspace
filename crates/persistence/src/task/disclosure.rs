@@ -129,6 +129,10 @@ enum Target {
         after: i64,
         through: i64,
     },
+    Activity {
+        query: Box<super::activity::ActivityQuery>,
+        projection: [u8; 32],
+    },
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -195,6 +199,55 @@ impl TaskAdapter {
         }
         tx.commit().await.map_err(unavailable)?;
         let target = Target::Page {
+            query: Box::new(query),
+            projection: super::Sha256::digest(body.as_bytes()).into(),
+        };
+        let admission = Admission {
+            pool: self.pool.clone(),
+            workspace,
+            digest: Arc::new(digest),
+            stamp,
+        };
+        Ok((body, Disclosure { admission, target }))
+    }
+
+    /// Timeline, audit, and audit export share one fence. Export writes its audit row
+    /// before the page is committed. A failed write returns no rows.
+    pub async fn read_activity(
+        &self,
+        command: aw_application::audit::ActivityRead,
+    ) -> Result<(String, Disclosure), TaskFailure> {
+        let workspace = uuid_of(command.workspace_id);
+        let digest = proof_digest(&command.proof)?;
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let Authority {
+            stamp,
+            at,
+            deadline,
+        } = authority(&mut tx, workspace, command.proof.class, &digest).await?;
+        let export = command.kind == aw_application::audit::ActivityKind::Export;
+        let mut query = super::activity::ActivityQuery::open(
+            &mut tx,
+            &command,
+            &stamp.access,
+            stamp.epoch,
+            stamp.history,
+            &digest,
+            at,
+        )
+        .await?;
+        if export {
+            let request_id = command.proof.request_id.ok_or(TaskFailure::Unavailable)?;
+            query
+                .write_export(&mut tx, Uuid::from_bytes(request_id), at)
+                .await?;
+        }
+        let body = query.project(&mut tx, at).await?;
+        if deadline <= decision_time(&mut tx).await? {
+            return Err(TaskFailure::InvalidCredential);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        let target = Target::Activity {
             query: Box::new(query),
             projection: super::Sha256::digest(body.as_bytes()).into(),
         };
@@ -519,24 +572,57 @@ async fn authority(
             let (user, deadline) = super::lock_browser_authority(tx, digest, false).await?;
             (user, Some(deadline))
         }
-        ProofClass::Bearer => (
-            sqlx::query_scalar(
-                "SELECT u.user_id FROM aw.api_tokens t
-             JOIN aw.principals p USING (workspace_id, principal_id)
-             JOIN aw.principals h ON h.workspace_id = p.workspace_id
-                AND h.principal_id = COALESCE(p.owner_principal_id, p.principal_id)
-             JOIN aw.human_users u ON u.user_id = h.user_id
-             WHERE t.secret_hash = $1 AND t.workspace_id = $2 AND u.disabled_at IS NULL
-             FOR SHARE OF u",
+        ProofClass::Bearer => {
+            let kind: Option<String> = sqlx::query_scalar(
+                "SELECT p.kind FROM aw.api_tokens t
+                 JOIN aw.principals p USING (workspace_id, principal_id)
+                 WHERE t.secret_hash = $1 AND t.workspace_id = $2",
             )
             .bind(hash)
             .bind(workspace)
             .fetch_optional(&mut **tx)
             .await
-            .map_err(unavailable)?
-            .ok_or(TaskFailure::InvalidCredential)?,
-            None,
-        ),
+            .map_err(unavailable)?;
+            if kind.as_deref() == Some("service") {
+                // A service principal has no human account. Lock the live principal instead.
+                (
+                    sqlx::query_scalar(
+                        "SELECT p.principal_id FROM aw.api_tokens t
+                         JOIN aw.principals p USING (workspace_id, principal_id)
+                         WHERE t.secret_hash = $1 AND t.workspace_id = $2
+                           AND p.kind = 'service' AND p.disabled_at IS NULL
+                           AND t.revoked_at IS NULL
+                         FOR SHARE OF p",
+                    )
+                    .bind(hash)
+                    .bind(workspace)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or(TaskFailure::InvalidCredential)?,
+                    None,
+                )
+            } else {
+                (
+                    sqlx::query_scalar(
+                        "SELECT u.user_id FROM aw.api_tokens t
+                     JOIN aw.principals p USING (workspace_id, principal_id)
+                     JOIN aw.principals h ON h.workspace_id = p.workspace_id
+                        AND h.principal_id = COALESCE(p.owner_principal_id, p.principal_id)
+                     JOIN aw.human_users u ON u.user_id = h.user_id
+                     WHERE t.secret_hash = $1 AND t.workspace_id = $2 AND u.disabled_at IS NULL
+                     FOR SHARE OF u",
+                    )
+                    .bind(hash)
+                    .bind(workspace)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or(TaskFailure::InvalidCredential)?,
+                    None,
+                )
+            }
+        }
     };
 
     lock_clock(tx, workspace, false).await?;
@@ -544,6 +630,21 @@ async fn authority(
     let access = load_access(tx, class, digest, workspace, at, false).await?;
     let deadline = if let Some(deadline) = session_deadline {
         deadline
+    } else if access.kind == PrincipalKind::Service {
+        sqlx::query_scalar(
+            "SELECT t.expires_at FROM aw.api_tokens t
+             JOIN aw.principals p USING (workspace_id, principal_id)
+             WHERE t.workspace_id = $1 AND t.api_token_id = $2
+               AND p.principal_id = $3 AND p.kind = 'service' AND p.disabled_at IS NULL
+               AND t.revoked_at IS NULL",
+        )
+        .bind(workspace)
+        .bind(access.token_id)
+        .bind(account)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?
+        .ok_or(TaskFailure::InvalidCredential)?
     } else {
         // The task baseline has no persisted child delegation template. Never infer
         // an inherited grant from lineage or a still-active child token alone.
@@ -646,6 +747,16 @@ impl Disclosure {
                 // Recompute the authorized page (including links and the seek
                 // boundary) under this poll's fence, not just its project IDs.
                 let current = query.project(tx, access, at, deadline).await?;
+                if !super::same_bytes(&projection, &super::Sha256::digest(current.as_bytes())) {
+                    return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
+                }
+                return Ok(());
+            }
+            Target::Activity {
+                ref query,
+                projection,
+            } => {
+                let current = query.project(tx, at).await?;
                 if !super::same_bytes(&projection, &super::Sha256::digest(current.as_bytes())) {
                     return Err(TaskFailure::Conflict(TaskConflict::ScopeChanged));
                 }
@@ -1144,6 +1255,7 @@ mod tests {
             token_id: None,
             user_id: Some(Uuid::from_u128(10)),
             web_session_id: Some(Uuid::from_u128(11)),
+            request_id: None,
         }
     }
 
@@ -1159,6 +1271,7 @@ mod tests {
             token_id: Some(Uuid::from_u128(12)),
             user_id: None,
             web_session_id: None,
+            request_id: None,
         }
     }
 

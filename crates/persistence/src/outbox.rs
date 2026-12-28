@@ -33,6 +33,8 @@ pub(crate) struct Audit<'a> {
     pub result: &'a str,
     pub reason: Option<&'a str>,
     pub at: OffsetDateTime,
+    /// Real ingress UUID. Never a copy of `correlation_id`.
+    pub request_id: Option<Uuid>,
 }
 
 pub(crate) struct Fact<'a> {
@@ -90,8 +92,8 @@ pub(crate) async fn insert_audit_id(
         "INSERT INTO aw.audit_records (
             workspace_id, audit_id, project_id, actor_principal_id, session_id, operation_id,
             source_kind, correlation_id, target_type, target_id, target_version, action, result,
-            reason, metadata, occurred_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, 'hub', $7, $8, $9, $10, $11, $12, $13, '{}'::jsonb, $14)",
+            reason, metadata, occurred_at, request_id
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'hub', $7, $8, $9, $10, $11, $12, $13, '{}'::jsonb, $14, $15)",
     )
     .bind(audit.workspace_id)
     .bind(audit_id)
@@ -107,6 +109,7 @@ pub(crate) async fn insert_audit_id(
     .bind(audit.result)
     .bind(audit.reason)
     .bind(audit.at)
+    .bind(audit.request_id)
     .execute(&mut **tx)
     .await?;
     Ok(())

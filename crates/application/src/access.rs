@@ -111,6 +111,48 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
             PrincipalKind::Human => role_decision(actor.role, action),
             PrincipalKind::Agent | PrincipalKind::Service => Decision::Deny,
         },
+        // Bearer ceilings are applied by `audit_access`. A project grant cannot
+        // widen a bearer, and a role alone does not admit member or viewer.
+        Action::AuditRead => {
+            if actor.kind != PrincipalKind::Human || actor.class == CredentialClass::Bearer {
+                Decision::Deny
+            } else {
+                role_decision(actor.role, action)
+            }
+        }
+    }
+}
+
+/// `audit.read` for a human. Agents and services are denied. A bearer must name
+/// the scope; a web owner or admin is allowed by role. Member and viewer web
+/// sessions stay denied here so only a direct project grant can designate them.
+pub fn audit_access(
+    kind: PrincipalKind,
+    class: CredentialClass,
+    role: Option<Role>,
+    scopes: &[String],
+) -> Decision {
+    if kind != PrincipalKind::Human {
+        return Decision::Deny;
+    }
+    match class {
+        CredentialClass::Bearer => {
+            if scopes
+                .iter()
+                .any(|scope| scope == Action::AuditRead.scope())
+            {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            }
+        }
+        CredentialClass::WebSession => {
+            if authorize(Actor { kind, class, role }, Action::AuditRead) == Decision::Allow {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            }
+        }
     }
 }
 
@@ -123,6 +165,9 @@ pub fn task_decision(
     scopes: &[String],
     action: Action,
 ) -> Decision {
+    if action == Action::AuditRead {
+        return audit_access(kind, class, role, scopes);
+    }
     if matches!(
         action,
         Action::TasksPause
@@ -472,6 +517,97 @@ mod tests {
                 Action::RecoveryReconcile,
             ),
             Decision::Allow
+        );
+    }
+
+    #[test]
+    fn audit_read_stays_with_humans_and_does_not_follow_events_read() {
+        let audit = Action::AuditRead;
+        assert_eq!(
+            audit_access(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Owner),
+                &[],
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            audit_access(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Admin),
+                &[],
+            ),
+            Decision::Allow
+        );
+        for role in [Some(Role::Member), Some(Role::Viewer), None] {
+            assert_eq!(
+                audit_access(PrincipalKind::Human, CredentialClass::WebSession, role, &[]),
+                Decision::Deny
+            );
+        }
+        assert_eq!(
+            audit_access(
+                PrincipalKind::Human,
+                CredentialClass::Bearer,
+                Some(Role::Owner),
+                &[],
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            audit_access(
+                PrincipalKind::Human,
+                CredentialClass::Bearer,
+                Some(Role::Member),
+                &["audit.read".to_owned()],
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            audit_access(
+                PrincipalKind::Human,
+                CredentialClass::Bearer,
+                Some(Role::Owner),
+                &["events.read".to_owned()],
+            ),
+            Decision::Deny
+        );
+        for kind in [PrincipalKind::Agent, PrincipalKind::Service] {
+            assert_eq!(
+                task_decision(
+                    kind,
+                    CredentialClass::Bearer,
+                    None,
+                    Some(Role::Owner),
+                    &["audit.read".to_owned(), "events.read".to_owned()],
+                    audit,
+                ),
+                Decision::Deny
+            );
+        }
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Member),
+                None,
+                &["events.read".to_owned()],
+                Action::EventsRead,
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Member),
+                None,
+                &["events.read".to_owned()],
+                audit,
+            ),
+            Decision::Deny
         );
     }
 }

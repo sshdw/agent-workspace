@@ -329,12 +329,13 @@ async fn human_in_workspace(
 async fn management_proof(
     state: &health::HubState,
     headers: &HeaderMap,
+    request_id: &str,
     caller: &Caller,
     workspace_id: Uuid,
     action: Action,
 ) -> Result<Proof, IdentityError> {
     human_in_workspace(state, caller, workspace_id, action).await?;
-    crate::task::proof_of(caller, headers).map_err(|_| IdentityError::InvalidCredential)
+    crate::task::proof_of(caller, headers, request_id).map_err(|_| IdentityError::InvalidCredential)
 }
 
 fn action_scope(action: Action) -> &'static str {
@@ -937,7 +938,7 @@ async fn get_workspace_creation(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let proof = match crate::task::proof_of(&caller, &headers) {
+    let proof = match crate::task::proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return crate::task::task_fail(&prepared.request_id, error),
     };
@@ -1012,6 +1013,7 @@ async fn patch_workspace(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::WorkspaceManage,
@@ -1132,6 +1134,7 @@ async fn revoke_member(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::MembersManage,
@@ -1188,6 +1191,7 @@ async fn create_invitation(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::MembersManage,
@@ -1279,6 +1283,7 @@ async fn revoke_invitation(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::MembersManage,
@@ -1527,6 +1532,7 @@ async fn issue_credential(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::CredentialsManage,
@@ -1592,6 +1598,7 @@ async fn rotate_credential(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::CredentialsManage,
@@ -1645,6 +1652,7 @@ async fn revoke_credential(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::CredentialsManage,
@@ -1693,6 +1701,7 @@ async fn create_project(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::ProjectsManage,
@@ -1896,7 +1905,7 @@ async fn grant_project(
     {
         return fail(&prepared.request_id, error);
     }
-    let proof = match crate::task::proof_of(&caller, &headers) {
+    let proof = match crate::task::proof_of(&caller, &headers, &prepared.request_id) {
         Ok(value) => value,
         Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
     };
@@ -1954,7 +1963,7 @@ async fn revoke_grant(
     {
         return fail(&prepared.request_id, error);
     }
-    let proof = match crate::task::proof_of(&caller, &headers) {
+    let proof = match crate::task::proof_of(&caller, &headers, &prepared.request_id) {
         Ok(value) => value,
         Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
     };
@@ -2022,6 +2031,7 @@ async fn register_agent(
     let proof = match management_proof(
         &state,
         &headers,
+        &prepared.request_id,
         &caller,
         workspace_id,
         Action::AgentsRegister,
@@ -2058,8 +2068,15 @@ async fn register_child(
         Ok(caller) => caller,
         Err(error) => return fail(&prepared.request_id, error),
     };
-    let proof = match management_proof(&state, &headers, &caller, workspace_id, Action::AgentsSpawn)
-        .await
+    let proof = match management_proof(
+        &state,
+        &headers,
+        &prepared.request_id,
+        &caller,
+        workspace_id,
+        Action::AgentsSpawn,
+    )
+    .await
     {
         Ok(value) => value,
         Err(error) => return fail(&prepared.request_id, error),
@@ -2123,7 +2140,7 @@ async fn open_session(
     if let Err(error) = aw_application::task::check_versions(&versions) {
         return crate::task::task_fail(&prepared.request_id, error);
     }
-    let proof = match crate::task::proof_of(&caller, &headers) {
+    let proof = match crate::task::proof_of(&caller, &headers, &prepared.request_id) {
         Ok(value) => value,
         Err(_) => return fail(&prepared.request_id, IdentityError::InvalidCredential),
     };

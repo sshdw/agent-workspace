@@ -746,6 +746,7 @@ async fn commit_salvage(
             },
             reason: commit.reason,
             at: commit.at,
+            request_id: access.request_id,
         },
     )
     .await

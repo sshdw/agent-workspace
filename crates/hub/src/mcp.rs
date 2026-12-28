@@ -316,6 +316,7 @@ async fn guarded_request(state: &Mcp, request_id: &str, request: Request, next: 
     let proof = Proof {
         class: ProofClass::Bearer,
         hex: proof_hex,
+        request_id: None,
     };
     let admission = match state
         .hub

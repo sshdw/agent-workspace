@@ -413,6 +413,7 @@ mod tests {
             token_id: None,
             user_id: None,
             web_session_id: None,
+            request_id: None,
         };
         let page = |prepared_at| {
             Page::new(
@@ -420,6 +421,7 @@ mod tests {
                     proof: Proof {
                         class: ProofClass::WebSession,
                         hex: String::new(),
+                        request_id: None,
                     },
                     workspace_id: [2; 16],
                     target: TaskCollection::Agents { project_id: None },
@@ -473,6 +475,7 @@ mod tests {
                 proof: Proof {
                     class: ProofClass::WebSession,
                     hex: String::new(),
+                    request_id: None,
                 },
                 workspace_id: [2; 16],
                 target: TaskCollection::AgentChildren { agent_id: [9; 16] },

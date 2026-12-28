@@ -294,20 +294,35 @@ fn outcome_response(request_id: &str, outcome: TaskOutcome) -> Response {
     response
 }
 
-pub(crate) fn proof_of(caller: &Caller, headers: &HeaderMap) -> Result<Proof, TaskFailure> {
+pub(crate) fn proof_of(
+    caller: &Caller,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Result<Proof, TaskFailure> {
+    let request_id = parse_ingress_id(request_id)?;
     match caller {
         Caller::Bearer { .. } => {
             let hex = identity::bearer_proof(headers).ok_or(TaskFailure::InvalidCredential)?;
             Ok(Proof {
                 class: ProofClass::Bearer,
                 hex,
+                request_id: Some(request_id),
             })
         }
         Caller::Human { proof, .. } => Ok(Proof {
             class: ProofClass::WebSession,
             hex: proof.clone(),
+            request_id: Some(request_id),
         }),
     }
+}
+
+fn parse_ingress_id(raw: &str) -> Result<[u8; 16], TaskFailure> {
+    let id = Uuid::parse_str(raw).map_err(|_| TaskFailure::InvalidRequest)?;
+    if raw != id.to_string() {
+        return Err(TaskFailure::InvalidRequest);
+    }
+    Ok(*id.as_bytes())
 }
 
 pub(crate) fn operation_key(headers: &HeaderMap) -> Result<[u8; 16], TaskFailure> {
@@ -398,7 +413,7 @@ pub(super) async fn negotiate(
     if seen.len() != body.capabilities.len() {
         return task_fail(&prepared.request_id, TaskFailure::InvalidRequest);
     }
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -611,7 +626,7 @@ async fn read_task(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -718,7 +733,7 @@ async fn get_lease(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -950,7 +965,7 @@ async fn get_result(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -981,7 +996,7 @@ pub(super) async fn get_operation(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -1005,7 +1020,7 @@ fn query_param(uri: &axum::http::Uri, key: &str) -> Option<String> {
     })
 }
 
-fn page_limit(limit: Option<i64>) -> Result<i64, TaskFailure> {
+pub(crate) fn page_limit(limit: Option<i64>) -> Result<i64, TaskFailure> {
     match limit {
         None => Ok(50),
         Some(value) if (1..=200).contains(&value) => Ok(value),
@@ -1013,7 +1028,7 @@ fn page_limit(limit: Option<i64>) -> Result<i64, TaskFailure> {
     }
 }
 
-fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
+pub(crate) fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
     let invalid = TaskFailure::InvalidRequest;
     let id = Uuid::parse_str(value).map_err(|_| invalid)?;
     if id.to_string() != value {
@@ -1057,7 +1072,7 @@ enum CollectionRoute {
     Search,
 }
 
-fn percent_decode(value: &str) -> Result<String, TaskFailure> {
+pub(crate) fn percent_decode(value: &str) -> Result<String, TaskFailure> {
     let bytes = value.as_bytes();
     let mut out = Vec::new();
     let mut index = 0;
@@ -2199,7 +2214,7 @@ async fn authorized_read(
         Ok(caller) => caller,
         Err(error) => return Err(identity::fail(&prepared.request_id, error)),
     };
-    let proof = match proof_of(&caller, headers) {
+    let proof = match proof_of(&caller, headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return Err(task_fail(&prepared.request_id, error)),
     };
@@ -2654,7 +2669,7 @@ struct LeaseReleaseBody {
     checkpoint_id: Option<Uuid>,
 }
 
-fn cursor_key(state: &health::HubState) -> Result<[u8; 32], TaskFailure> {
+pub(crate) fn cursor_key(state: &health::HubState) -> Result<[u8; 32], TaskFailure> {
     state
         .identity
         .event_cursor_key()
@@ -2839,7 +2854,7 @@ async fn get_recovery(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -2879,7 +2894,7 @@ async fn event_snapshot(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -2924,7 +2939,7 @@ async fn poll_events(
         Ok(caller) => caller,
         Err(error) => return identity::fail(&prepared.request_id, error),
     };
-    let proof = match proof_of(&caller, &headers) {
+    let proof = match proof_of(&caller, &headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return task_fail(&prepared.request_id, error),
     };
@@ -2959,7 +2974,7 @@ pub(crate) async fn read_preface(
     read_preface_for_workspace(state, headers, None).await
 }
 
-async fn read_preface_for_workspace(
+pub(crate) async fn read_preface_for_workspace(
     state: &health::HubState,
     headers: &HeaderMap,
     workspace: Option<Uuid>,
@@ -2976,7 +2991,7 @@ async fn read_preface_for_workspace(
     {
         return Err(task_fail(&prepared.request_id, TaskFailure::NotFound));
     }
-    let proof = match proof_of(&caller, headers) {
+    let proof = match proof_of(&caller, headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return Err(task_fail(&prepared.request_id, error)),
     };
@@ -2995,7 +3010,7 @@ pub(crate) async fn csrf_preface(
         Ok(caller) => caller,
         Err(error) => return Err(identity::fail(&prepared.request_id, error)),
     };
-    let proof = match proof_of(&caller, headers) {
+    let proof = match proof_of(&caller, headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return Err(task_fail(&prepared.request_id, error)),
     };
@@ -3014,7 +3029,7 @@ pub(crate) async fn mutation_preface(
         Ok(caller) => caller,
         Err(error) => return Err(identity::fail(&prepared.request_id, error)),
     };
-    let proof = match proof_of(&caller, headers) {
+    let proof = match proof_of(&caller, headers, &prepared.request_id) {
         Ok(proof) => proof,
         Err(error) => return Err(task_fail(&prepared.request_id, error)),
     };

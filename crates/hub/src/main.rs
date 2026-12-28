@@ -1,4 +1,5 @@
 mod artifact;
+mod audit;
 mod config;
 pub mod disclosure;
 mod git;
@@ -56,7 +57,8 @@ async fn run() -> Result<(), &'static str> {
                 .merge(artifact::routes())
                 .merge(quota::routes())
                 .merge(git::routes())
-                .merge(reviews::routes());
+                .merge(reviews::routes())
+                .merge(audit::routes());
             #[cfg(all(feature = "mcp-http-test", debug_assertions))]
             let app = app.merge(mcp::fixture_routes(state.clone(), listen)?);
             let app = app.with_state(state.clone());
