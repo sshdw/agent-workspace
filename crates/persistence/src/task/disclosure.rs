@@ -572,24 +572,57 @@ async fn authority(
             let (user, deadline) = super::lock_browser_authority(tx, digest, false).await?;
             (user, Some(deadline))
         }
-        ProofClass::Bearer => (
-            sqlx::query_scalar(
-                "SELECT u.user_id FROM aw.api_tokens t
-             JOIN aw.principals p USING (workspace_id, principal_id)
-             JOIN aw.principals h ON h.workspace_id = p.workspace_id
-                AND h.principal_id = COALESCE(p.owner_principal_id, p.principal_id)
-             JOIN aw.human_users u ON u.user_id = h.user_id
-             WHERE t.secret_hash = $1 AND t.workspace_id = $2 AND u.disabled_at IS NULL
-             FOR SHARE OF u",
+        ProofClass::Bearer => {
+            let kind: Option<String> = sqlx::query_scalar(
+                "SELECT p.kind FROM aw.api_tokens t
+                 JOIN aw.principals p USING (workspace_id, principal_id)
+                 WHERE t.secret_hash = $1 AND t.workspace_id = $2",
             )
             .bind(hash)
             .bind(workspace)
             .fetch_optional(&mut **tx)
             .await
-            .map_err(unavailable)?
-            .ok_or(TaskFailure::InvalidCredential)?,
-            None,
-        ),
+            .map_err(unavailable)?;
+            if kind.as_deref() == Some("service") {
+                // A service principal has no human account. Lock the live principal instead.
+                (
+                    sqlx::query_scalar(
+                        "SELECT p.principal_id FROM aw.api_tokens t
+                         JOIN aw.principals p USING (workspace_id, principal_id)
+                         WHERE t.secret_hash = $1 AND t.workspace_id = $2
+                           AND p.kind = 'service' AND p.disabled_at IS NULL
+                           AND t.revoked_at IS NULL
+                         FOR SHARE OF p",
+                    )
+                    .bind(hash)
+                    .bind(workspace)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or(TaskFailure::InvalidCredential)?,
+                    None,
+                )
+            } else {
+                (
+                    sqlx::query_scalar(
+                        "SELECT u.user_id FROM aw.api_tokens t
+                     JOIN aw.principals p USING (workspace_id, principal_id)
+                     JOIN aw.principals h ON h.workspace_id = p.workspace_id
+                        AND h.principal_id = COALESCE(p.owner_principal_id, p.principal_id)
+                     JOIN aw.human_users u ON u.user_id = h.user_id
+                     WHERE t.secret_hash = $1 AND t.workspace_id = $2 AND u.disabled_at IS NULL
+                     FOR SHARE OF u",
+                    )
+                    .bind(hash)
+                    .bind(workspace)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or(TaskFailure::InvalidCredential)?,
+                    None,
+                )
+            }
+        }
     };
 
     lock_clock(tx, workspace, false).await?;
@@ -597,6 +630,21 @@ async fn authority(
     let access = load_access(tx, class, digest, workspace, at, false).await?;
     let deadline = if let Some(deadline) = session_deadline {
         deadline
+    } else if access.kind == PrincipalKind::Service {
+        sqlx::query_scalar(
+            "SELECT t.expires_at FROM aw.api_tokens t
+             JOIN aw.principals p USING (workspace_id, principal_id)
+             WHERE t.workspace_id = $1 AND t.api_token_id = $2
+               AND p.principal_id = $3 AND p.kind = 'service' AND p.disabled_at IS NULL
+               AND t.revoked_at IS NULL",
+        )
+        .bind(workspace)
+        .bind(access.token_id)
+        .bind(account)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?
+        .ok_or(TaskFailure::InvalidCredential)?
     } else {
         // The task baseline has no persisted child delegation template. Never infer
         // an inherited grant from lineage or a still-active child token alone.
