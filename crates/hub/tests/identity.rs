@@ -9099,21 +9099,21 @@ async fn identity_auth_acl_and_revocation() {
     )
     .await;
     let closed_task = json_ok(
-        hub.post(&format!(
-            "/v1/workspaces/{workspace_a}/projects/{closed_project}/tasks"
-        ))
-        .header("Origin", ORIGIN)
-        .header("Cookie", &cookie)
-        .header("X-AW-CSRF", &csrf)
-        .header("Idempotency-Key", Uuid::new_v4().to_string())
-        .json(&json!({
-            "title": "Hidden task",
-            "description": "restricted",
-            "priority": "normal"
-        }))
-        .send()
-        .await
-        .unwrap(),
+        hub.post(&format!("/v1/workspaces/{workspace_a}/tasks"))
+            .header("Origin", ORIGIN)
+            .header("Cookie", &cookie)
+            .header("X-AW-CSRF", &csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "project_id": closed_project,
+                "title": "Hidden task",
+                "description": "restricted",
+                "priority": 0,
+                "acceptance_criteria": ["concealed"]
+            }))
+            .send()
+            .await
+            .unwrap(),
         StatusCode::CREATED,
     )
     .await;
