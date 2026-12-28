@@ -5602,6 +5602,25 @@ impl GrantCheck<'_> {
         let second = self
             .granted(self.grant(owner, &project, &steward.principal, MANAGE))
             .await;
+        let expired_grant = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO aw.project_grants (
+                workspace_id, grant_id, project_id, principal_id,
+                permission_scope, granted_by_principal_id, revision, created_at, expires_at
+             ) VALUES (
+                $1::uuid, $2, $3::uuid, $4::uuid,
+                '{\"scopes\":[\"tasks.read\"]}'::jsonb, $5::uuid, 1,
+                now() - interval '2 hours', now() - interval '1 hour'
+             )",
+        )
+        .bind(workspace)
+        .bind(expired_grant)
+        .bind(&project)
+        .bind(&reader.principal)
+        .bind(&owner.principal)
+        .execute(self.admin)
+        .await
+        .unwrap();
         let listed = json_ok(
             self.hub
                 .get(&format!(
@@ -5622,6 +5641,7 @@ impl GrantCheck<'_> {
             .collect();
         assert!(ids.contains(&first));
         assert!(ids.contains(&second));
+        assert!(!ids.contains(&expired_grant.to_string()));
         assert!(
             listed["items"]
                 .as_array()
@@ -5886,6 +5906,19 @@ impl GrantCheck<'_> {
             Some("true")
         );
         assert_eq!(json_ok(replay, StatusCode::OK).await, heartbeat);
+        json_error(
+            self.hub
+                .post(&format!("{session_url}/heartbeat"))
+                .bearer_auth(other_token)
+                .header("Idempotency-Key", beat_key.to_string())
+                .json(&json!({ "work_state": "working" }))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
         json_error(
             beat(beat_key, json!({ "work_state": "idle" }))
                 .send()
@@ -9065,6 +9098,30 @@ async fn identity_auth_acl_and_revocation() {
         "not_found",
     )
     .await;
+    for named_project in [open_project, closed_project] {
+        json_error(
+            send(
+                &member_cookie,
+                &member_csrf,
+                Uuid::new_v4(),
+                json!({
+                    "scope": {
+                        "kind": "task",
+                        "project_id": named_project,
+                        "task_id": closed_task
+                    },
+                    "kind": "text",
+                    "body": "probe restricted task"
+                }),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
     let writer = json_ok(
         hub.post(&format!("/v1/workspaces/{workspace_a}/credentials"))
             .header("Origin", ORIGIN)

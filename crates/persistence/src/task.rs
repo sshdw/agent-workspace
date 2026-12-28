@@ -2102,12 +2102,13 @@ impl TaskStore for TaskAdapter {
             )
             .await;
         }
-        let override_lock = match command.override_id {
+        let override_binding = match command.override_id {
             Some(id) => Some(
                 resource::load_override(&mut tx, workspace_id, uuid_of(id), task_id, at).await?,
             ),
             None => None,
         };
+        let override_lock = override_binding.as_ref().map(|binding| binding.lock_id);
         let raw: Vec<RawDeclaration<'_>> = command
             .resources
             .iter()
@@ -2129,8 +2130,7 @@ impl TaskStore for TaskAdapter {
                 record.project_id,
                 at,
                 &raw,
-                override_lock,
-                None,
+                override_binding.as_ref(),
             )
             .await?;
             if decided.blocked {
@@ -2150,7 +2150,12 @@ impl TaskStore for TaskAdapter {
                 .await?;
                 let failure = TaskFailure::Conflict(aw_application::task::TaskConflict::Resource);
                 let mut body = failure_body(failure);
-                if let Some(conflict) = acquisition.conflicts.first() {
+                if let Some(conflict) = acquisition
+                    .conflicts
+                    .iter()
+                    .find(|conflict| conflict.blocked_hit)
+                    .or_else(|| acquisition.conflicts.first())
+                {
                     body["error"]["details"] =
                         json!({ "conflict_id": conflict.conflict_id.to_string() });
                 }
@@ -2239,11 +2244,27 @@ impl TaskStore for TaskAdapter {
             if acquisition.blocked {
                 return Err(TaskFailure::Unavailable);
             }
-            acquisition
-                .conflicts
-                .iter()
-                .map(|conflict| resource::conflict_value(conflict, false))
-                .collect()
+            let mut rendered = Vec::with_capacity(acquisition.conflicts.len());
+            for conflict in &acquisition.conflicts {
+                let visible = if conflict.lock_project_id == record.project_id {
+                    true
+                } else {
+                    apply_gate(
+                        gate_project(
+                            &mut tx,
+                            &access,
+                            workspace_id,
+                            conflict.lock_project_id,
+                            Action::ProjectsRead,
+                            at,
+                        )
+                        .await?,
+                    )
+                    .is_ok()
+                };
+                rendered.push(resource::conflict_value(conflict, false, visible));
+            }
+            rendered
         } else {
             Vec::new()
         };
@@ -4784,10 +4805,6 @@ async fn acquire_task_locks(
     });
     let digest = fingerprint(OperationKind::AcquireTaskLocks.as_str(), &canonical)?;
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
-    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
-        tx.commit().await.map_err(unavailable)?;
-        return Ok(prior);
-    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
     };
@@ -4805,6 +4822,10 @@ async fn acquire_task_locks(
         )
         .await?,
     )?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
     let reject = |tx, failure: TaskFailure, details: Option<Value>, facts| {
         let mut body = failure_body(failure);
         if let Some(details) = details {
@@ -4884,12 +4905,13 @@ async fn acquire_task_locks(
         )
         .await;
     }
-    let override_lock = match command.override_id {
+    let override_binding = match command.override_id {
         Some(id) => {
             Some(resource::load_override(&mut tx, workspace_id, uuid_of(id), task_id, at).await?)
         }
         None => None,
     };
+    let override_lock = override_binding.as_ref().map(|binding| binding.lock_id);
     let raw: Vec<RawDeclaration<'_>> = command
         .resources
         .iter()
@@ -4908,8 +4930,7 @@ async fn acquire_task_locks(
         record.project_id,
         at,
         &raw,
-        override_lock,
-        Some(task_id),
+        override_binding.as_ref(),
     )
     .await?;
     if decided.blocked {
@@ -4929,7 +4950,9 @@ async fn acquire_task_locks(
         .await?;
         let details = acquisition
             .conflicts
-            .first()
+            .iter()
+            .find(|conflict| conflict.blocked_hit)
+            .or_else(|| acquisition.conflicts.first())
             .map(|conflict| json!({ "conflict_id": conflict.conflict_id.to_string() }));
         return reject(
             tx,
@@ -5022,11 +5045,26 @@ async fn acquire_task_locks(
     if locks.len() != command.resources.len() {
         return Err(TaskFailure::Unavailable);
     }
-    let warnings: Vec<Value> = acquisition
-        .conflicts
-        .iter()
-        .map(|conflict| resource::conflict_value(conflict, false))
-        .collect();
+    let mut warnings = Vec::with_capacity(acquisition.conflicts.len());
+    for conflict in &acquisition.conflicts {
+        let visible = if conflict.lock_project_id == record.project_id {
+            true
+        } else {
+            apply_gate(
+                gate_project(
+                    &mut tx,
+                    &access,
+                    workspace_id,
+                    conflict.lock_project_id,
+                    Action::ProjectsRead,
+                    at,
+                )
+                .await?,
+            )
+            .is_ok()
+        };
+        warnings.push(resource::conflict_value(conflict, false, visible));
+    }
     let body = json!({ "locks": locks, "warnings": warnings });
     commit_effect(
         tx,
@@ -6242,10 +6280,6 @@ async fn release_lease(pool: &PgPool, command: ReleaseLease) -> Result<TaskOutco
     });
     let digest = fingerprint(OperationKind::ReleaseLease.as_str(), &canonical)?;
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
-    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
-        tx.commit().await.map_err(unavailable)?;
-        return Ok(prior);
-    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
     };
@@ -6260,6 +6294,10 @@ async fn release_lease(pool: &PgPool, command: ReleaseLease) -> Result<TaskOutco
         )
         .await?,
     )?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
     let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
         commit_effect(
             tx,
@@ -6461,10 +6499,6 @@ async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome
     });
     let digest = fingerprint(OperationKind::HandoffTask.as_str(), &canonical)?;
     let (mut tx, access, at, _) = begin(pool, &command.proof, workspace_id, true).await?;
-    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
-        tx.commit().await.map_err(unavailable)?;
-        return Ok(prior);
-    }
     let Some(record) = load_task(&mut tx, workspace_id, task_id, true).await? else {
         return Err(TaskFailure::NotFound);
     };
@@ -6479,6 +6513,10 @@ async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome
         )
         .await?,
     )?;
+    if let Some(prior) = replay(&mut tx, &access, workspace_id, operation_id, &digest, at).await? {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(prior);
+    }
     let reject = |tx, failure: TaskFailure, facts: Vec<FactRow>| {
         commit_effect(
             tx,
@@ -6576,19 +6614,57 @@ async fn handoff_task(pool: &PgPool, command: HandoffTask) -> Result<TaskOutcome
         .await;
     }
     if let Some(recipient_id) = recipient {
+        apply_gate(
+            gate_project(
+                &mut tx,
+                &access,
+                workspace_id,
+                record.project_id,
+                Action::TasksAssign,
+                at,
+            )
+            .await?,
+        )?;
         let eligible: bool = sqlx::query_scalar(
             "SELECT EXISTS (
-                SELECT 1 FROM aw.principals
-                WHERE workspace_id = $1 AND principal_id = $2 AND disabled_at IS NULL
+                SELECT 1
+                FROM aw.principals p
+                LEFT JOIN aw.memberships m
+                  ON m.workspace_id = p.workspace_id AND m.principal_id = p.principal_id
+                LEFT JOIN aw.agents a
+                  ON a.workspace_id = p.workspace_id AND a.agent_id = p.principal_id
+                JOIN aw.projects pr
+                  ON pr.workspace_id = p.workspace_id AND pr.project_id = $3
+                WHERE p.workspace_id = $1 AND p.principal_id = $2 AND p.disabled_at IS NULL
+                  AND (p.kind <> 'human' OR m.removed_at IS NULL)
+                  AND (p.kind <> 'agent' OR a.lifetime_ends_at IS NULL OR a.lifetime_ends_at > $4)
+                  AND (
+                      pr.visibility = 'workspace'
+                      OR (p.kind = 'human' AND m.role = 'owner')
+                      OR EXISTS (
+                          SELECT 1 FROM aw.project_grants g
+                          WHERE g.workspace_id = p.workspace_id
+                            AND g.project_id = pr.project_id
+                            AND g.principal_id = p.principal_id
+                            AND g.revoked_at IS NULL
+                            AND (g.expires_at IS NULL OR g.expires_at > $4)
+                            AND (
+                                g.permission_scope->'scopes' ? 'tasks.read'
+                                OR g.permission_scope->'scopes' ? 'projects.read'
+                            )
+                      )
+                  )
              )",
         )
         .bind(workspace_id)
         .bind(recipient_id)
+        .bind(record.project_id)
+        .bind(at)
         .fetch_one(&mut *tx)
         .await
         .map_err(unavailable)?;
         if !eligible {
-            return reject(tx, TaskFailure::NotFound, Vec::new()).await;
+            return Err(TaskFailure::Unprocessable("invalid_reference"));
         }
     }
     let Some(closed) = close_lease(

@@ -258,6 +258,11 @@ async fn authorize_scope(
             let Some(project) = project else {
                 return Err(TaskFailure::NotFound);
             };
+            live_project(tx, workspace, project).await?;
+            apply_gate(
+                gate_project(tx, access, workspace, project, Action::MessagesWrite, at).await?,
+            )?;
+            apply_gate(gate_project(tx, access, workspace, project, Action::TasksRead, at).await?)?;
             if command
                 .scope
                 .project_id
@@ -265,11 +270,6 @@ async fn authorize_scope(
             {
                 return Err(TaskFailure::InvalidRequest);
             }
-            live_project(tx, workspace, project).await?;
-            apply_gate(
-                gate_project(tx, access, workspace, project, Action::MessagesWrite, at).await?,
-            )?;
-            apply_gate(gate_project(tx, access, workspace, project, Action::TasksRead, at).await?)?;
             Ok(Some(project))
         }
         _ => Err(TaskFailure::InvalidRequest),
@@ -512,7 +512,10 @@ async fn insert_audience(
              FROM aw.workspace_group_members m
              JOIN aw.principals p
                ON p.workspace_id=m.workspace_id AND p.principal_id=m.principal_id
-             WHERE m.workspace_id=$1 AND m.group_id=$3 AND p.disabled_at IS NULL",
+             LEFT JOIN aw.memberships mem
+               ON mem.workspace_id=p.workspace_id AND mem.principal_id=p.principal_id
+             WHERE m.workspace_id=$1 AND m.group_id=$3 AND p.disabled_at IS NULL
+               AND (p.kind <> 'human' OR mem.removed_at IS NULL)",
         )
         .bind(workspace)
         .bind(message_id)

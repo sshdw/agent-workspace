@@ -1248,6 +1248,36 @@ async fn renew_checkpoint_loss_and_cursor_replay() {
         json_at(stale_checkpoint, StatusCode::CONFLICT).await["error"]["code"],
         "recovery_blocked"
     );
+    let bad_recipient = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{handoff_id}/handoff",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &cookie)
+        .header("X-AW-CSRF", &csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "ownership": {
+                "attempt_id": handoff_claim["lease"]["attempt_id"],
+                "lease_id": handoff_claim["lease"]["lease_id"],
+                "generation": "1"
+            },
+            "expected_revision": handoff_task["revision"],
+            "checkpoint_id": handoff_checkpoint["checkpoint_id"],
+            "reason": "requested",
+            "recipient_principal_id": Uuid::new_v4()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(bad_recipient, StatusCode::UNPROCESSABLE_ENTITY).await["error"]["code"],
+        "invalid_reference"
+    );
     let handoff_key = Uuid::new_v4().to_string();
     let handoff_body = json!({
         "ownership": {
