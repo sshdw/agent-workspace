@@ -4,6 +4,9 @@ mod decision;
 pub mod disclosure;
 mod lifecycle;
 mod pages;
+mod salvage;
+
+use std::path::PathBuf;
 
 use aw_application::{
     access::{self, Decision},
@@ -11,12 +14,13 @@ use aw_application::{
     operation::OperationKind,
     task::{
         AcquireTaskLocks, AssignTask, BlockTask, CapabilityReport, ClaimTask, CompleteTask,
-        CreateTask, EventPoll, EventSnapshot, FailTask, HandoffTask, HoldTask, ListConflicts,
-        ListReady, ListTaskLocks, MarkInbox, Negotiate, OverrideConflict, Proof, ProofClass,
-        PublishResult, ReadLease, ReadOperation, ReadRecovery, ReadResult, ReadTask, ReleaseLease,
-        ReleaseLock, RenewLease, ReplaceDependencies, ResumeTask, RetryTask, ReviewPolicy,
-        SaveCheckpoint, SendMessage, StartTask, Subscribe, TaskConflict, TaskDecision, TaskFailure,
-        TaskOutcome, TaskStore, UnblockTask, Unsubscribe, UpdateTask, check_versions,
+        CreateTask, DecideSalvage, EventPoll, EventSnapshot, FailTask, HandoffTask, HoldTask,
+        ListConflicts, ListReady, ListTaskLocks, MarkInbox, Negotiate, OverrideConflict, Proof,
+        ProofClass, ProposeSalvage, PublishResult, ReadLease, ReadOperation, ReadRecovery,
+        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
+        ResumeTask, RetryTask, ReviewPolicy, SaveCheckpoint, SendMessage, StartTask, Subscribe,
+        TaskConflict, TaskDecision, TaskFailure, TaskOutcome, TaskStore, UnblockTask, Unsubscribe,
+        UpdateTask, check_versions,
     },
 };
 use aw_domain::{
@@ -43,6 +47,7 @@ use crate::resource::{self, RawDeclaration};
 #[derive(Clone)]
 pub struct TaskAdapter {
     pool: PgPool,
+    artifact_root: Option<PathBuf>,
 }
 
 /// Scheduling hint only. Restarting a scan from the oldest deadline is safe.
@@ -54,7 +59,15 @@ pub struct LeaseExpiryScan {
 
 impl TaskAdapter {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            artifact_root: None,
+        }
+    }
+
+    pub fn with_artifact_root(mut self, artifact_root: Option<PathBuf>) -> Self {
+        self.artifact_root = artifact_root;
+        self
     }
 
     /// Scan one page of the expiry index without locking leases ahead of their
@@ -2754,6 +2767,14 @@ impl TaskStore for TaskAdapter {
 
     async fn get_recovery(&self, command: ReadRecovery) -> Result<TaskOutcome, TaskFailure> {
         get_recovery(&self.pool, command).await
+    }
+
+    async fn propose_salvage(&self, command: ProposeSalvage) -> Result<TaskOutcome, TaskFailure> {
+        salvage::propose_salvage(&self.pool, command).await
+    }
+
+    async fn decide_salvage(&self, command: DecideSalvage) -> Result<TaskOutcome, TaskFailure> {
+        salvage::decide_salvage(&self.pool, self.artifact_root.as_deref(), command).await
     }
 
     async fn event_snapshot(&self, command: EventSnapshot) -> Result<TaskOutcome, TaskFailure> {
@@ -5669,7 +5690,7 @@ async fn recovery_body(
         .into_iter()
         .map(|(kind, status, reason)| {
             let status = match status.as_str() {
-                "reported" | "missing" | "unavailable" | "unknown" => status,
+                "verified" | "reported" | "missing" | "unavailable" | "unknown" => status,
                 _ => "unknown".to_owned(),
             };
             let mut item = json!({"kind": kind, "status": status});

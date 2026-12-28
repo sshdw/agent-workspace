@@ -158,7 +158,6 @@ def fixture_bindings(source):
 # the release execution plan (P3.1 is WS3-P1). None indicates an owner assignment
 # is still required for the contracted route.
 KNOWN_MISSING = {
-    ("decideSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage/{salvage_id}/decide"): 'TASK-05-RELIABILITY',
     ("exportAudit", "GET", "/v1/workspaces/{workspace_id}/audit/export"): 'P1.5',
     ("getAgentControl", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}"): 'TASK-05-RELIABILITY',
     ("invokeRemoteMcp", "POST", "/mcp"): 'TASK-03-GATEWAY',
@@ -166,7 +165,6 @@ KNOWN_MISSING = {
     ("listAudit", "GET", "/v1/workspaces/{workspace_id}/audit"): 'TASK-03-GATEWAY',
     ("listDeadLetters", "GET", "/v1/workspaces/{workspace_id}/events/dead-letters"): 'TASK-05-RELIABILITY',
     ("listTimeline", "GET", "/v1/workspaces/{workspace_id}/timeline"): 'P1.5',
-    ("proposeSalvage", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage"): 'TASK-05-RELIABILITY',
     ("reconcileTaskRecovery", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/reconcile"): 'TASK-05-RELIABILITY',
     ("redriveDeadLetter", "POST", "/v1/workspaces/{workspace_id}/events/dead-letters/{dead_letter_id}/redrive"): 'TASK-05-RELIABILITY',
     ("registerIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations"): 'P3.1',

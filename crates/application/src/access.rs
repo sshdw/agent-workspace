@@ -84,6 +84,7 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::TasksHandoff
         | Action::TasksResult
         | Action::RecoveryRead
+        | Action::RecoverySalvage
         | Action::EventsRead
         | Action::InboxRead
         | Action::InboxAck
@@ -205,6 +206,7 @@ fn service_scope_allowed(caller_role: Role, scope: &str) -> bool {
                 | Action::TasksHandoff
                 | Action::TasksResult
                 | Action::RecoveryRead
+                | Action::RecoverySalvage
                 | Action::EventsRead
                 | Action::InboxRead
                 | Action::InboxAck
@@ -226,7 +228,7 @@ fn service_scope_allowed(caller_role: Role, scope: &str) -> bool {
         );
     }
     // Contracted service-eligible scopes whose routes are not yet represented in `Action`.
-    matches!(scope, "integrations.report" | "recovery.salvage")
+    matches!(scope, "integrations.report")
 }
 
 fn role_decision(role: Option<Role>, action: Action) -> Decision {
@@ -421,5 +423,55 @@ mod tests {
                 "scope must be denied for service principals: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn salvage_proposal_allows_agent_with_scope_while_decision_is_human_only() {
+        let salvage_scope = ["recovery.salvage".to_owned()];
+        let reconcile_scope = ["recovery.reconcile".to_owned()];
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Agent,
+                CredentialClass::Bearer,
+                None,
+                Some(Role::Member),
+                &salvage_scope,
+                Action::RecoverySalvage,
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Viewer),
+                None,
+                &[],
+                Action::RecoverySalvage,
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Agent,
+                CredentialClass::Bearer,
+                None,
+                Some(Role::Owner),
+                &reconcile_scope,
+                Action::RecoveryReconcile,
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            task_decision(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                Some(Role::Member),
+                None,
+                &[],
+                Action::RecoveryReconcile,
+            ),
+            Decision::Allow
+        );
     }
 }
