@@ -1071,7 +1071,7 @@ async fn postgres_foundation_lifecycle() {
     .unwrap();
     let mut ledger = ledger;
     ledger.sort_by_key(|row| row.0);
-    assert_eq!(ledger.len(), 6);
+    assert_eq!(ledger.len(), 7);
     assert_eq!(
         ledger[0],
         (
@@ -1091,6 +1091,8 @@ async fn postgres_foundation_lifecycle() {
     assert!(ledger[4].1);
     assert_eq!(ledger[5].0, 11);
     assert!(ledger[5].1);
+    assert_eq!(ledger[6].0, 12);
+    assert!(ledger[6].1);
     admin_sql(
         &admin,
         "
@@ -1267,6 +1269,7 @@ async fn postgres_foundation_lifecycle() {
     check_folders_created_at_migration(&mut maintenance, &base_url).await;
     check_project_links_migration(&mut maintenance, &base_url).await;
     check_service_authority_migration(&mut maintenance, &base_url).await;
+    check_audit_dlq_recovery_migration(&mut maintenance, &base_url).await;
     maintenance.close().await.unwrap();
 }
 
@@ -1382,13 +1385,14 @@ async fn upgrade_to_current(admin: &PgPool, migration_url: &Url) -> Url {
     runtime_url
 }
 
-const CURRENT_LEDGER: [(i64, bool); 6] = [
+const CURRENT_LEDGER: [(i64, bool); 7] = [
     (1, true),
     (7, true),
     (8, true),
     (9, true),
     (10, true),
     (11, true),
+    (12, true),
 ];
 const FOUNDATION: (i64, &str, &str) = (
     1,
@@ -1414,6 +1418,11 @@ const PROJECT_LINKS: (i64, &str, &str) = (
     10,
     "project description repository links",
     include_str!("../../persistence/migrations/0010_project_description_repository_links.sql"),
+);
+const SERVICE_AUTHORITY: (i64, &str, &str) = (
+    11,
+    "agent service authority",
+    include_str!("../../persistence/migrations/0011_agent_service_authority.sql"),
 );
 
 async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base_url: &Url) {
@@ -1465,7 +1474,7 @@ async fn check_folders_created_at_migration(maintenance: &mut PgConnection, base
     .await
     .unwrap();
 
-    // Run real aw-hub migrate to apply migrations 9 to 11 onto the populated pre-0009 schema.
+    // Run real aw-hub migrate to apply migrations 9 to 12 onto the populated pre-0009 schema.
     assert_migrated(
         migration_process(test_migration_url.as_str())
             .finish()
@@ -1941,6 +1950,416 @@ async fn check_service_authority_migration(maintenance: &mut PgConnection, base_
     runtime.close().await;
     test_admin.close().await;
     sqlx::query("DROP DATABASE aw_service_authority_test WITH (FORCE)")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+}
+
+async fn check_audit_dlq_recovery_migration(maintenance: &mut PgConnection, base_url: &Url) {
+    let (test_admin, test_migration_url) = database_before_upgrade(
+        maintenance,
+        base_url,
+        "aw_audit_dlq_recovery_test",
+        &[
+            FOUNDATION,
+            USAGE,
+            GIT_REVIEWS,
+            FOLDERS_CREATED_AT,
+            PROJECT_LINKS,
+            SERVICE_AUTHORITY,
+        ],
+    )
+    .await;
+
+    // Seed two workspaces with pre-0012 projects, principals, inbox item, job and audit records.
+    admin_sql(
+        &test_admin,
+        "
+        INSERT INTO aw.workspaces (workspace_id, name, created_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', 'first', now()),
+            ('00000000-0000-4000-8000-00000000000b', 'second', now());
+        INSERT INTO aw.principals (workspace_id, principal_id, kind, owner_principal_id, created_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000001', 'service', NULL, now()),
+            ('00000000-0000-4000-8000-00000000000b', '00000000-0000-4000-8000-000000000002', 'service', NULL, now());
+        INSERT INTO aw.projects (workspace_id, project_id, name, revision, created_at, archived_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000011', 'active', 3, now(), NULL),
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000012', 'archived', 4, now(), now()),
+            ('00000000-0000-4000-8000-00000000000b', '00000000-0000-4000-8000-000000000013', 'other', 2, now(), NULL);
+        INSERT INTO aw.audit_records (workspace_id, audit_id, project_id, actor_principal_id,
+                                      source_kind, correlation_id, action, result, occurred_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000021',
+             '00000000-0000-4000-8000-000000000011', '00000000-0000-4000-8000-000000000001',
+             'hub', '00000000-0000-4000-8000-000000000031', 'project.created', 'succeeded', now());
+        INSERT INTO aw.inbox_items (workspace_id, inbox_item_id, recipient_principal_id, kind,
+                                    event_id, dedup_key, requires_ack, created_at) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000041',
+             '00000000-0000-4000-8000-000000000001', 'event',
+             '00000000-0000-4000-8000-000000000051', 'dedup-first', true, now()),
+            ('00000000-0000-4000-8000-00000000000b', '00000000-0000-4000-8000-000000000042',
+             '00000000-0000-4000-8000-000000000002', 'event',
+             '00000000-0000-4000-8000-000000000052', 'dedup-second', true, now());
+        INSERT INTO aw.jobs (workspace_id, job_id, job_kind, dedup_key, inbox_item_id, state,
+                             attempt_count, max_attempts, next_run_at, created_at, finished_at, failure_code) VALUES
+            ('00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-000000000061',
+             'inbox_delivery', 'job-first', '00000000-0000-4000-8000-000000000041', 'dead_letter',
+             5, 5, now(), now(), now(), 'delivery_failed'),
+            ('00000000-0000-4000-8000-00000000000b', '00000000-0000-4000-8000-000000000062',
+             'inbox_delivery', 'job-second', '00000000-0000-4000-8000-000000000042', 'dead_letter',
+             5, 5, now(), now(), now(), 'delivery_failed');
+    ",
+    )
+    .await;
+
+    let runtime_url = upgrade_to_current(&test_admin, &test_migration_url).await;
+
+    let columns: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, coalesce(domain_name, data_type)::text,
+                is_nullable::text, column_default::text
+         FROM information_schema.columns
+         WHERE table_schema = 'aw' AND (table_name = 'dead_letters'
+            OR (table_name, column_name) IN (('projects', 'allow_partial_recovery_restart'),
+               ('audit_records', 'request_id')))
+         ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&test_admin)
+    .await
+    .unwrap();
+    let expected = [
+        ("audit_records", "request_id", "uuid", "YES", None),
+        ("dead_letters", "workspace_id", "uuid", "NO", None),
+        ("dead_letters", "dead_letter_id", "uuid", "NO", None),
+        (
+            "dead_letters",
+            "revision",
+            "positive_revision",
+            "NO",
+            Some("1"),
+        ),
+        ("dead_letters", "event_id", "uuid", "NO", None),
+        ("dead_letters", "project_id", "uuid", "YES", None),
+        (
+            "dead_letters",
+            "recipient_principal_id",
+            "uuid",
+            "YES",
+            None,
+        ),
+        ("dead_letters", "target_type", "text", "YES", None),
+        ("dead_letters", "target_id", "uuid", "YES", None),
+        ("dead_letters", "target_project_id", "uuid", "YES", None),
+        ("dead_letters", "inbox_item_id", "uuid", "YES", None),
+        ("dead_letters", "external_operation_id", "uuid", "YES", None),
+        ("dead_letters", "source_job_id", "uuid", "YES", None),
+        ("dead_letters", "redrive_job_id", "uuid", "YES", None),
+        ("dead_letters", "execution_fence_id", "uuid", "YES", None),
+        ("dead_letters", "attempts", "integer", "NO", None),
+        ("dead_letters", "redrive_count", "integer", "NO", Some("0")),
+        ("dead_letters", "safe_reason", "text", "NO", None),
+        ("dead_letters", "status", "text", "NO", Some("'dead'::text")),
+        (
+            "dead_letters",
+            "recorded_at",
+            "timestamp with time zone",
+            "NO",
+            None,
+        ),
+        (
+            "dead_letters",
+            "redrive_requested_at",
+            "timestamp with time zone",
+            "YES",
+            None,
+        ),
+        (
+            "dead_letters",
+            "redrive_requested_by_principal_id",
+            "uuid",
+            "YES",
+            None,
+        ),
+        ("dead_letters", "redrive_reason", "text", "YES", None),
+        (
+            "dead_letters",
+            "resolved_at",
+            "timestamp with time zone",
+            "YES",
+            None,
+        ),
+        (
+            "projects",
+            "allow_partial_recovery_restart",
+            "boolean",
+            "NO",
+            Some("false"),
+        ),
+    ];
+    assert_eq!(
+        columns,
+        expected.map(|(table, column, kind, nullable, default)| (
+            table.into(),
+            column.into(),
+            kind.into(),
+            nullable.into(),
+            default.map(str::to_owned)
+        ))
+    );
+
+    // Existing projects default to allow_partial_recovery_restart = false with unchanged revisions,
+    // and existing audit rows stay request_id = NULL without backfilling from correlation_id.
+    let preserved: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM aw.projects
+                 WHERE NOT allow_partial_recovery_restart
+                   AND ((name = 'active' AND revision = 3 AND archived_at IS NULL)
+                     OR (name = 'archived' AND revision = 4 AND archived_at IS NOT NULL)
+                     OR (name = 'other' AND revision = 2 AND archived_at IS NULL))),
+                (SELECT count(*) FROM aw.audit_records
+                 WHERE correlation_id = '00000000-0000-4000-8000-000000000031'
+                   AND request_id IS NULL),
+                (SELECT count(*) FROM aw.dead_letters)",
+    )
+    .fetch_one(&test_admin)
+    .await
+    .unwrap();
+    assert_eq!(preserved, (3, 1, 0));
+
+    // The runtime role reaches the new table only after grants are provisioned.
+    let runtime = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(runtime_url.as_str())
+        .await
+        .unwrap();
+    expect_sqlstate(&runtime, "SELECT 1 FROM aw.dead_letters", "42501").await;
+    admin_sql(
+        &test_admin,
+        "
+        GRANT USAGE ON TYPE aw.object_json, aw.positive_revision TO aw_foundation_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO aw_foundation_runtime;
+    ",
+    )
+    .await;
+
+    let first = "00000000-0000-4000-8000-00000000000a";
+    let principal = "00000000-0000-4000-8000-000000000001";
+    let foreign_principal = "00000000-0000-4000-8000-000000000002";
+    let project = "00000000-0000-4000-8000-000000000011";
+    let foreign_project = "00000000-0000-4000-8000-000000000013";
+    let inbox = "00000000-0000-4000-8000-000000000041";
+    let foreign_inbox = "00000000-0000-4000-8000-000000000042";
+    let event_id = "00000000-0000-4000-8000-000000000051";
+    let job = "00000000-0000-4000-8000-000000000061";
+    let foreign_job = "00000000-0000-4000-8000-000000000062";
+    let dlq_id = "00000000-0000-4000-8000-000000000071";
+    let fence_id = "00000000-0000-4000-8000-000000000081";
+
+    // Project flag rejects NULL and accepts true; audit_records accepts distinct request_id or NULL.
+    expect_sqlstate(
+        &runtime,
+        &format!(
+            "UPDATE aw.projects SET allow_partial_recovery_restart = NULL WHERE project_id = '{project}'"
+        ),
+        "23502",
+    )
+    .await;
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE aw.projects SET allow_partial_recovery_restart = true WHERE project_id = '{project}'"
+    )))
+    .execute(&runtime)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO aw.audit_records (workspace_id, audit_id, project_id, actor_principal_id,
+                                       source_kind, correlation_id, request_id, action, result, occurred_at) VALUES
+             ('{first}', '00000000-0000-4000-8000-000000000022', '{project}', '{principal}',
+              'api', '00000000-0000-4000-8000-000000000032', '00000000-0000-4000-8000-000000000099',
+              'project.updated', 'succeeded', now()),
+             ('{first}', '00000000-0000-4000-8000-000000000023', '{project}', NULL,
+              'system', '00000000-0000-4000-8000-000000000033', NULL,
+              'lease.expired', 'succeeded', now())"
+    )))
+    .execute(&runtime)
+    .await
+    .unwrap();
+
+    // Cross-workspace FK rejections on aw.dead_letters.
+    for statement in [
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, project_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '{foreign_project}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, recipient_principal_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '{foreign_principal}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, target_type, target_id, target_project_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 'inbox_item', '{inbox}', '{foreign_project}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, inbox_item_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '{foreign_inbox}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, external_operation_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '00000000-0000-4000-8000-000000000098', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, source_job_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '{foreign_job}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, redrive_job_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '{foreign_job}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, recorded_at,
+                                          redrive_requested_at, redrive_requested_by_principal_id, redrive_reason)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', now(), now(), '{foreign_principal}', 'retry')"
+        ),
+    ] {
+        expect_sqlstate(&runtime, &statement, "23503").await;
+    }
+
+    // Domain and CHECK constraint rejections on aw.dead_letters.
+    let too_long = "x".repeat(1001);
+    for statement in [
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, revision, event_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', 0, '{event_id}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 0, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, redrive_count, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, -1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, '   ', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, '{too_long}', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, target_type, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 'inbox_item', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, target_type, target_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '   ', '{inbox}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, target_project_id, attempts, safe_reason, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '{project}', 1, 'failed', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, status, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', 'queued', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, status, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', 'redrive_queued', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, execution_fence_id, attempts, safe_reason, status, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', '{fence_id}', 1, 'failed', 'dead', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, status, recorded_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', 'resolved', now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, status, recorded_at, resolved_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', 'dead', now(), now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, status, recorded_at, resolved_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', 'resolved', now(), now() - interval '1 second')"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, recorded_at, redrive_requested_at)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', now(), now())"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, recorded_at,
+                                          redrive_requested_at, redrive_requested_by_principal_id, redrive_reason)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', now(), now(), '{principal}', '   ')"
+        ),
+        format!(
+            "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, attempts, safe_reason, recorded_at,
+                                          redrive_requested_at, redrive_requested_by_principal_id, redrive_reason)
+             VALUES ('{first}', '{dlq_id}', '{event_id}', 1, 'failed', now(), now() - interval '1 second', '{principal}', 'retry')"
+        ),
+    ] {
+        expect_sqlstate(&runtime, &statement, "23514").await;
+    }
+
+    // Valid dead-letter lifecycle across all contract statuses while keeping stable event_id
+    // independent of outbox_events compaction.
+    let api_contract: Value = serde_json::from_str(include_str!(
+        "../../../docs/03-contracts/schemas/api.schema.json"
+    ))
+    .unwrap();
+    let statuses: Vec<&str> = api_contract["$defs"]["DeadLetter"]["properties"]["status"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["dead", "redrive_queued", "resolved"]);
+
+    let insert_dead = format!(
+        "INSERT INTO aw.dead_letters (workspace_id, dead_letter_id, event_id, project_id,
+                                      recipient_principal_id, target_type, target_id, target_project_id,
+                                      inbox_item_id, source_job_id, attempts, safe_reason, recorded_at)
+         VALUES ('{first}', '{dlq_id}', '{event_id}', '{project}',
+                 '{principal}', 'inbox_item', '{inbox}', '{project}',
+                 '{inbox}', '{job}', 5, 'delivery exhausted retries', now())"
+    );
+    sqlx::query(AssertSqlSafe(insert_dead.clone()))
+        .execute(&runtime)
+        .await
+        .unwrap();
+    expect_sqlstate(&runtime, &insert_dead, "23505").await;
+
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE aw.dead_letters
+         SET status = 'redrive_queued', revision = revision + 1, redrive_count = redrive_count + 1,
+             execution_fence_id = '{fence_id}', redrive_requested_at = now(),
+             redrive_requested_by_principal_id = '{principal}', redrive_reason = 'operator redrive'
+         WHERE workspace_id = '{first}' AND dead_letter_id = '{dlq_id}'"
+    )))
+    .execute(&runtime)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE aw.dead_letters
+         SET status = 'resolved', revision = revision + 1, execution_fence_id = NULL,
+             resolved_at = now()
+         WHERE workspace_id = '{first}' AND dead_letter_id = '{dlq_id}'"
+    )))
+    .execute(&runtime)
+    .await
+    .unwrap();
+
+    let final_row: (i64, i32, i32, String, bool, bool) = sqlx::query_as(
+        "SELECT revision::bigint, attempts, redrive_count, status,
+                execution_fence_id IS NULL, resolved_at IS NOT NULL
+         FROM aw.dead_letters WHERE workspace_id = $1 AND dead_letter_id = $2",
+    )
+    .bind(Uuid::parse_str(first).unwrap())
+    .bind(Uuid::parse_str(dlq_id).unwrap())
+    .fetch_one(&runtime)
+    .await
+    .unwrap();
+    assert_eq!(final_row, (3, 5, 1, "resolved".into(), true, true));
+
+    runtime.close().await;
+    test_admin.close().await;
+    sqlx::query("DROP DATABASE aw_audit_dlq_recovery_test WITH (FORCE)")
         .execute(&mut *maintenance)
         .await
         .unwrap();

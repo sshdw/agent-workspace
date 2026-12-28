@@ -31,6 +31,7 @@ const FOLDERS_CREATED_AT_DDL: &str = include_str!("../migrations/0009_folders_cr
 const PROJECT_LINKS_DDL: &str =
     include_str!("../migrations/0010_project_description_repository_links.sql");
 const SERVICE_AUTHORITY_DDL: &str = include_str!("../migrations/0011_agent_service_authority.sql");
+const AUDIT_DLQ_RECOVERY_DDL: &str = include_str!("../migrations/0012_audit_dlq_recovery.sql");
 const LEDGER: &str = "public._sqlx_migrations";
 const POSTGRES_VERSION: &str = "180007";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -39,7 +40,7 @@ const MIGRATION_TIMEOUT: Duration = Duration::from_secs(60);
 // Digest of the catalog projection below after applying the canonical migration to a
 // disposable PostgreSQL 18.7 database with these same deparser settings.
 const FOUNDATION_CATALOG_SHA256: &str =
-    "9ec927d2101358906a7df23d6286c2a4ece53578687a15e570e4e9855fac6abb";
+    "1f105e70a2abf04c39513d6719172063129947ffbe8492fb85dded6b8b65e692";
 const CATALOG_SETTINGS: [(&str, &str); 5] = [
     ("search_path", "pg_catalog,pg_temp"),
     ("quote_all_identifiers", "off"),
@@ -142,6 +143,7 @@ fn migrator() -> &'static Migrator {
             folders_created_at_migration(FOLDERS_CREATED_AT_DDL),
             project_links_migration(PROJECT_LINKS_DDL),
             service_authority_migration(SERVICE_AUTHORITY_DDL),
+            audit_dlq_recovery_migration(AUDIT_DLQ_RECOVERY_DDL),
         ]);
         migrator.dangerous_set_table_name(LEDGER);
         migrator
@@ -202,6 +204,16 @@ fn service_authority_migration(ddl: &str) -> Migration {
     Migration::new(
         11,
         "agent service authority".into(),
+        MigrationType::Simple,
+        AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
+        false,
+    )
+}
+
+fn audit_dlq_recovery_migration(ddl: &str) -> Migration {
+    Migration::new(
+        12,
+        "audit dlq recovery".into(),
         MigrationType::Simple,
         AssertSqlSafe(ddl.replace("\r\n", "\n")).into_sql_str(),
         false,
@@ -437,13 +449,14 @@ SELECT current_setting('server_version_num') = $1
     AND current_setting('transaction_read_only') = 'off'
     AND has_schema_privilege('aw', 'USAGE')
     AND CASE WHEN EXISTS (SELECT FROM valid_ledger) THEN (
-        SELECT count(*) = 6
+        SELECT count(*) = 7
             AND count(*) FILTER (WHERE version = $2 AND success AND checksum = $3) = 1
             AND count(*) FILTER (WHERE version = $6 AND success AND checksum = $7) = 1
             AND count(*) FILTER (WHERE version = $8 AND success AND checksum = $9) = 1
             AND count(*) FILTER (WHERE version = $10 AND success AND checksum = $11) = 1
             AND count(*) FILTER (WHERE version = $12 AND success AND checksum = $13) = 1
             AND count(*) FILTER (WHERE version = $14 AND success AND checksum = $15) = 1
+            AND count(*) FILTER (WHERE version = $16 AND success AND checksum = $17) = 1
         FROM public._sqlx_migrations
     ) ELSE false END
     AND (SELECT digest IS NOT DISTINCT FROM $4 FROM fingerprint)
@@ -498,6 +511,9 @@ async fn schema_is_current<'c>(
     let service_authority = embedded
         .next()
         .expect("embedded service authority migration");
+    let audit_dlq_recovery = embedded
+        .next()
+        .expect("embedded audit dlq recovery migration");
     sqlx::query_scalar(SCHEMA_QUERY)
         .bind(POSTGRES_VERSION)
         .bind(foundation.version)
@@ -514,6 +530,8 @@ async fn schema_is_current<'c>(
         .bind(project_links.checksum.as_ref())
         .bind(service_authority.version)
         .bind(service_authority.checksum.as_ref())
+        .bind(audit_dlq_recovery.version)
+        .bind(audit_dlq_recovery.checksum.as_ref())
         .fetch_one(connection)
         .await
 }
@@ -548,7 +566,7 @@ mod tests {
             .iter()
             .map(|migration| migration.version)
             .collect();
-        assert_eq!(versions, vec![1, 7, 8, 9, 10, 11]);
+        assert_eq!(versions, vec![1, 7, 8, 9, 10, 11, 12]);
         for (label, sql) in [
             (
                 "usage",
@@ -640,6 +658,81 @@ mod tests {
              PRIMARY KEY (workspace_id, principal_id), \
              FOREIGN KEY (workspace_id, principal_id) \
              REFERENCES aw.principals (workspace_id, principal_id) );"
+        );
+        let audit_dlq_recovery = AUDIT_DLQ_RECOVERY_DDL.replace("\r\n", "\n");
+        assert_eq!(
+            audit_dlq_recovery_migration(&audit_dlq_recovery).checksum,
+            audit_dlq_recovery_migration(&audit_dlq_recovery.replace('\n', "\r\n")).checksum
+        );
+        let audit_dlq_upper = audit_dlq_recovery.to_ascii_uppercase();
+        for verb in ["DROP", "TRUNCATE", "DELETE", "UPDATE"] {
+            assert!(
+                !audit_dlq_upper.contains(verb),
+                "{verb} must stay out of the additive audit/DLQ/recovery migration"
+            );
+        }
+        let statements: Vec<&str> = audit_dlq_recovery
+            .lines()
+            .filter(|line| !line.starts_with("--"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(
+            statements.join(" "),
+            "ALTER TABLE aw.projects \
+             ADD COLUMN allow_partial_recovery_restart boolean NOT NULL DEFAULT false; \
+             ALTER TABLE aw.audit_records \
+             ADD COLUMN request_id uuid; \
+             CREATE TABLE aw.dead_letters ( \
+             workspace_id uuid NOT NULL REFERENCES aw.workspaces (workspace_id), \
+             dead_letter_id uuid NOT NULL, \
+             revision aw.positive_revision NOT NULL DEFAULT 1, \
+             event_id uuid NOT NULL, \
+             project_id uuid, \
+             recipient_principal_id uuid, \
+             target_type text, \
+             target_id uuid, \
+             target_project_id uuid, \
+             inbox_item_id uuid, \
+             external_operation_id uuid, \
+             source_job_id uuid, \
+             redrive_job_id uuid, \
+             execution_fence_id uuid, \
+             attempts integer NOT NULL CHECK (attempts >= 1), \
+             redrive_count integer NOT NULL DEFAULT 0 CHECK (redrive_count >= 0), \
+             safe_reason text NOT NULL CHECK (length(btrim(safe_reason)) > 0 AND length(safe_reason) <= 1000), \
+             status text NOT NULL DEFAULT 'dead' CHECK (status IN ('dead', 'redrive_queued', 'resolved')), \
+             recorded_at timestamptz NOT NULL, \
+             redrive_requested_at timestamptz, \
+             redrive_requested_by_principal_id uuid, \
+             redrive_reason text, \
+             resolved_at timestamptz, \
+             PRIMARY KEY (workspace_id, dead_letter_id), \
+             FOREIGN KEY (workspace_id, project_id) REFERENCES aw.projects (workspace_id, project_id), \
+             FOREIGN KEY (workspace_id, recipient_principal_id) REFERENCES aw.principals (workspace_id, principal_id), \
+             FOREIGN KEY (workspace_id, target_project_id) REFERENCES aw.projects (workspace_id, project_id), \
+             FOREIGN KEY (workspace_id, inbox_item_id) REFERENCES aw.inbox_items (workspace_id, inbox_item_id), \
+             FOREIGN KEY (workspace_id, external_operation_id) REFERENCES aw.external_operations (workspace_id, external_operation_id), \
+             FOREIGN KEY (workspace_id, source_job_id) REFERENCES aw.jobs (workspace_id, job_id), \
+             FOREIGN KEY (workspace_id, redrive_job_id) REFERENCES aw.jobs (workspace_id, job_id), \
+             FOREIGN KEY (workspace_id, redrive_requested_by_principal_id) REFERENCES aw.principals (workspace_id, principal_id), \
+             CHECK ((target_type IS NULL) = (target_id IS NULL)), \
+             CHECK (target_type IS NULL OR length(btrim(target_type)) > 0), \
+             CHECK (target_project_id IS NULL OR target_id IS NOT NULL), \
+             CHECK ((status = 'redrive_queued') = (execution_fence_id IS NOT NULL)), \
+             CHECK ((status = 'resolved') = (resolved_at IS NOT NULL)), \
+             CHECK (num_nonnulls(redrive_requested_at, redrive_requested_by_principal_id, redrive_reason) IN (0, 3)), \
+             CHECK (redrive_reason IS NULL OR (length(btrim(redrive_reason)) > 0 AND length(redrive_reason) <= 1000)), \
+             CHECK (redrive_requested_at >= recorded_at), \
+             CHECK (resolved_at >= recorded_at) ); \
+             CREATE INDEX dead_letters_recorded_idx \
+             ON aw.dead_letters (workspace_id, recorded_at DESC, dead_letter_id); \
+             CREATE INDEX dead_letters_status_idx \
+             ON aw.dead_letters (workspace_id, status, recorded_at DESC, dead_letter_id); \
+             CREATE INDEX dead_letters_event_idx \
+             ON aw.dead_letters (workspace_id, event_id); \
+             CREATE INDEX dead_letters_project_idx \
+             ON aw.dead_letters (workspace_id, project_id, recorded_at DESC, dead_letter_id) \
+             WHERE project_id IS NOT NULL;"
         );
     }
 }
