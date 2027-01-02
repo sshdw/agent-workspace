@@ -3378,7 +3378,7 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
         "DLQ Member",
     )
     .await;
-    let (viewer_cookie, _, _, _viewer_principal) = invite_and_accept(
+    let (viewer_cookie, _, _, viewer_principal) = invite_and_accept(
         &hub,
         &workspace,
         &owner_cookie,
@@ -3774,14 +3774,17 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
     .await
     .unwrap();
 
-    // Insert a restricted-project external operation (hidden from Admin without grant).
-    let ext_op_operation_id: Uuid = sqlx::query_scalar(
+    // Insert a restricted-project external operation (hidden from Admin without grant),
+    // plus an archived project_repositories link and an external_operation bound to it,
+    // a compacted-event-only inbox_item, and a reply to the redacted message.
+    let owner_ops: Vec<Uuid> = sqlx::query_scalar(
         "SELECT operation_id FROM aw.operations
-         WHERE workspace_id = $1 AND actor_principal_id = $2 LIMIT 1",
+         WHERE workspace_id = $1 AND actor_principal_id = $2
+         ORDER BY operation_id LIMIT 2",
     )
     .bind(workspace_uuid)
     .bind(owner_principal_id)
-    .fetch_one(&admin)
+    .fetch_all(&admin)
     .await
     .unwrap();
     let owner_token_id: Uuid = sqlx::query_scalar(
@@ -3803,9 +3806,83 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
     .bind(workspace_uuid)
     .bind(restricted_ext_op_id)
     .bind(owner_principal_id)
-    .bind(ext_op_operation_id)
+    .bind(owner_ops[0])
     .bind(proj_r)
     .bind(owner_token_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Active repository with an ARCHIVED project_repositories link (both repo target and
+    // external_operation bound to it must be concealed even from Owner).
+    let archived_link_repo_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.repositories (workspace_id, repository_id, name, revision)
+         VALUES ($1, $2, 'archived-link-repo', 1)",
+    )
+    .bind(workspace_uuid)
+    .bind(archived_link_repo_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.project_repositories (workspace_id, project_id, repository_id, revision, archived_at)
+         VALUES ($1, $2, $3, 1, clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(proj_a)
+    .bind(archived_link_repo_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let archived_link_ext_op_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.external_operations (
+            workspace_id, external_operation_id, actor_principal_id, operation_id,
+            project_id, repository_id, api_token_id, destination_kind, action, safe_target, state, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'git', 'create_branch', '{\"reason\":\"dlq-archived-link\"}'::jsonb, 'failed', clock_timestamp(), clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(archived_link_ext_op_id)
+    .bind(owner_principal_id)
+    .bind(owner_ops[1])
+    .bind(proj_a)
+    .bind(archived_link_repo_id)
+    .bind(owner_token_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Compacted-event-only inbox item (event_id not in outbox_events, no message_id/target_id):
+    // must fail closed and be omitted even for Owner.
+    let compacted_inbox_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.inbox_items (
+            workspace_id, inbox_item_id, recipient_principal_id, kind,
+            event_id, dedup_key, created_at
+         ) VALUES ($1, $2, $3, 'event', $4, 'dlq-compacted-only', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(compacted_inbox_id)
+    .bind(owner_principal_id)
+    .bind(Uuid::new_v4())
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Reply to the redacted parent message (must be omitted by recursive ancestor concealment).
+    let reply_to_redacted_msg_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.messages (
+            workspace_id, message_id, project_id, author_principal_id, parent_message_id,
+            audience, kind, body, created_at
+         ) VALUES ($1, $2, $3, $4, $5, 'scope', 'text', 'reply to redacted', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(reply_to_redacted_msg_id)
+    .bind(proj_a)
+    .bind(owner_principal_id)
+    .bind(redacted_msg_id)
     .execute(&admin)
     .await
     .unwrap();
@@ -4007,6 +4084,46 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
             reason: "hidden inbox",
         },
         DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("repository", archived_link_repo_id, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 2,
+            reason: "archived project_repositories link target",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: None,
+            inbox_item_id: None,
+            external_operation_id: Some(archived_link_ext_op_id),
+            offset_secs: 2,
+            reason: "archived project_repositories link ext op",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: None,
+            inbox_item_id: Some(compacted_inbox_id),
+            external_operation_id: None,
+            offset_secs: 3,
+            reason: "compacted event only inbox item",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("message", reply_to_redacted_msg_id, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 4,
+            reason: "reply to redacted parent message",
+        },
+        DlqSeed {
             ws: foreign_workspace_uuid,
             id: Uuid::new_v4(),
             project_id: None,
@@ -4037,7 +4154,7 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
 
     let dlq_url = format!("{}/v1/workspaces/{workspace}/events/dead-letters", hub.base);
 
-    // 1. Unauthenticated -> 401.
+    // 1. Unauthenticated -> 401, and dual-auth (Authorization + __Host-aw_session) -> 401.
     let unauth = hub
         .client
         .get(&dlq_url)
@@ -4046,6 +4163,19 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let dual_auth = hub
+        .client
+        .get(&dlq_url)
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &owner_cookie)
+        .bearer_auth(&owner_audit_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(dual_auth, StatusCode::UNAUTHORIZED).await["error"]["code"],
+        "invalid_credential"
+    );
 
     // 2. Auth denials: Member/Viewer without grant, Owner with events.read bearer,
     //    Member with audit.read bearer (cannot widen role), Agent, Service -> 403.
@@ -4393,6 +4523,77 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
         "permission_denied"
     );
 
+    // Expired audit.read grant for Member -> 403 permission_denied.
+    sqlx::query(
+        "INSERT INTO aw.project_grants (
+            workspace_id, grant_id, project_id, principal_id,
+            granted_by_principal_id, permission_scope, revision, created_at, expires_at
+         ) VALUES (
+            $1, $2, $3, $4, $5, '{\"scopes\": [\"audit.read\"]}'::jsonb, 1,
+            clock_timestamp() - interval '10 minutes', clock_timestamp() - interval '1 second'
+         )",
+    )
+    .bind(workspace_uuid)
+    .bind(Uuid::new_v4())
+    .bind(proj_a)
+    .bind(member_principal)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let expired_grant_resp = hub
+        .client
+        .get(&dlq_url)
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &member_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(expired_grant_resp, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
+
+    // Viewer designated auditor (granted direct action_list_only "audit.read" on proj_a) ->
+    // 200 OK scoped strictly to proj_a (never workspace-level dl_ws or proj_b).
+    sqlx::query(
+        "INSERT INTO aw.project_grants (
+            workspace_id, grant_id, project_id, principal_id,
+            granted_by_principal_id, permission_scope, revision, created_at
+         ) VALUES (
+            $1, $2, $3, $4, $5, '{\"scopes\": [\"audit.read\"]}'::jsonb, 1, clock_timestamp()
+         )",
+    )
+    .bind(workspace_uuid)
+    .bind(Uuid::new_v4())
+    .bind(proj_a)
+    .bind(viewer_principal)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let viewer_auditor = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &viewer_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let viewer_ids: Vec<String> = viewer_auditor["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        viewer_ids,
+        vec![dl_a_tie_low.to_string(), dl_a_tie_high.to_string()]
+    );
+
     // 7. Scope change invalidates existing cursor with 409 scope_changed.
     sqlx::query(
         "UPDATE aw.workspace_clocks SET authz_epoch = authz_epoch + 1 WHERE workspace_id = $1",
@@ -4453,4 +4654,129 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
             .len(),
         4
     );
+
+    // 9. Concealment for subscription targeting restricted project and message mentioning
+    //    restricted task: visible to Owner (who has proj_r access), omitted for Admin and
+    //    designated Viewer (who lack proj_r access).
+    let restricted_sub_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.subscriptions (
+            workspace_id, subscription_id, subscriber_principal_id, event_scope, revision, created_at
+         ) VALUES ($1, $2, $3, 'selected', 1, clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(restricted_sub_id)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.subscription_targets (
+            workspace_id, subscription_id, target_type, target_id, project_id
+         ) VALUES ($1, $2, 'project', $3, $3)",
+    )
+    .bind(workspace_uuid)
+    .bind(restricted_sub_id)
+    .bind(proj_r)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let mentions_restricted_msg_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.messages (
+            workspace_id, message_id, project_id, author_principal_id,
+            audience, kind, body, created_at
+         ) VALUES ($1, $2, $3, $4, 'scope', 'text', 'mentions restricted task', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(mentions_restricted_msg_id)
+    .bind(proj_a)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.message_mentions (workspace_id, message_id, target_type, target_id)
+         VALUES ($1, $2, 'task', $3)",
+    )
+    .bind(workspace_uuid)
+    .bind(mentions_restricted_msg_id)
+    .bind(task_r)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let dl_sub_restricted = Uuid::new_v4();
+    let dl_msg_mentions_restricted = Uuid::new_v4();
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_sub_restricted,
+            project_id: Some(proj_a),
+            target: Some(("subscription", restricted_sub_id, None)),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 1,
+            reason: "subscription targeting restricted project",
+        },
+    )
+    .await;
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_msg_mentions_restricted,
+            project_id: Some(proj_a),
+            target: Some(("message", mentions_restricted_msg_id, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 1,
+            reason: "message mentioning restricted task",
+        },
+    )
+    .await;
+
+    let owner_after = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let owner_after_ids: Vec<&str> = owner_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap())
+        .collect();
+    assert!(owner_after_ids.contains(&dl_sub_restricted.to_string().as_str()));
+    assert!(owner_after_ids.contains(&dl_msg_mentions_restricted.to_string().as_str()));
+
+    for cookie in [&admin_cookie, &viewer_cookie] {
+        let body = json_at(
+            hub.client
+                .get(&dlq_url)
+                .header("X-AW-Version", "1.0")
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let ids: Vec<&str> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["dead_letter_id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&dl_sub_restricted.to_string().as_str()));
+        assert!(!ids.contains(&dl_msg_mentions_restricted.to_string().as_str()));
+    }
 }

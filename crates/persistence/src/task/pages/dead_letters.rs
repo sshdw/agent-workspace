@@ -425,22 +425,51 @@ pub(super) async fn project(
 // - `dl.target_type`/`dl.target_id`, when present, must resolve to an active, unarchived,
 //   unredacted, authorized canonical entity (unknown types or missing rows are omitted)
 // - `dl.inbox_item_id`, when present, must resolve to an inbox item whose linked message,
-//   target, and live outbox event are all visible to this caller
+//   target, and live outbox event are all visible to this caller (a compacted event without
+//   a currently visible message or target is omitted)
 // - `dl.external_operation_id`, when present, must resolve to an external operation whose
-//   project, repository, and task (when set) are all unarchived and visible to this caller
+//   project, repository, project-repository link, and task (when set) are all unarchived
+//   and visible to this caller
 const DEAD_LETTERS: &str = "
-WITH visible_tasks AS (
+WITH RECURSIVE visible_tasks AS (
     SELECT t.task_id, t.project_id
     FROM aw.tasks t
     WHERE t.workspace_id = $1
       AND t.archived_at IS NULL
       AND t.task_scope = '{}'::jsonb
       AND t.project_id = ANY($4)
-), visible_messages AS (
-    SELECT m.message_id, m.project_id
+), base_objects(kind, id, project_id) AS (
+    SELECT 'workspace'::text, w.workspace_id, NULL::uuid
+    FROM aw.workspaces w
+    WHERE w.workspace_id = $1 AND w.archived_at IS NULL AND $3
+    UNION ALL
+    SELECT 'project'::text, p.project_id, p.project_id
+    FROM aw.projects p
+    WHERE p.workspace_id = $1 AND p.archived_at IS NULL AND p.project_id = ANY($4)
+    UNION ALL
+    SELECT 'task'::text, vt.task_id, vt.project_id
+    FROM visible_tasks vt
+), readable_objects AS (
+    SELECT b.kind, b.id, b.project_id
+    FROM base_objects b
+    JOIN aw.workspace_objects o
+      ON o.workspace_id = $1
+     AND o.object_type = b.kind
+     AND o.object_id = b.id
+     AND o.archived_at IS NULL
+     AND (o.project_id IS NOT DISTINCT FROM b.project_id OR (b.kind = 'project' AND o.project_id IS NULL))
+), eligible_messages AS (
+    SELECT m.message_id, m.parent_message_id, m.project_id
     FROM aw.messages m
     WHERE m.workspace_id = $1
       AND m.redacted_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM aw.workspace_objects o
+          WHERE o.workspace_id = $1
+            AND o.object_type = 'message'
+            AND o.object_id = m.message_id
+            AND o.archived_at IS NOT NULL
+      )
       AND ((m.project_id IS NULL AND $3) OR m.project_id = ANY($4))
       AND (m.task_id IS NULL OR EXISTS (
           SELECT 1 FROM visible_tasks vt
@@ -465,6 +494,27 @@ WITH visible_tasks AS (
               )
           ))
       )
+      AND NOT EXISTS (
+          SELECT 1 FROM (
+              SELECT target_type, target_id FROM aw.message_links
+              WHERE workspace_id = $1 AND message_id = m.message_id
+              UNION ALL
+              SELECT target_type, target_id FROM aw.message_mentions
+              WHERE workspace_id = $1 AND message_id = m.message_id
+          ) l
+          WHERE NOT EXISTS (
+              SELECT 1 FROM readable_objects ro
+              WHERE ro.kind = l.target_type AND ro.id = l.target_id
+          )
+      )
+), visible_messages(message_id, project_id) AS (
+    SELECT e.message_id, e.project_id
+    FROM eligible_messages e
+    WHERE e.parent_message_id IS NULL
+    UNION
+    SELECT e.message_id, e.project_id
+    FROM eligible_messages e
+    JOIN visible_messages p ON e.parent_message_id = p.message_id
 ), visible_external_ops AS (
     SELECT eo.external_operation_id, eo.project_id
     FROM aw.external_operations eo
@@ -472,9 +522,14 @@ WITH visible_tasks AS (
       AND ((eo.project_id IS NULL AND $3) OR eo.project_id = ANY($4))
       AND (eo.repository_id IS NULL OR EXISTS (
           SELECT 1 FROM aw.repositories r
+          JOIN aw.project_repositories pr
+            ON pr.workspace_id = r.workspace_id
+           AND pr.project_id = eo.project_id
+           AND pr.repository_id = r.repository_id
           WHERE r.workspace_id = $1
             AND r.repository_id = eo.repository_id
             AND r.archived_at IS NULL
+            AND pr.archived_at IS NULL
       ))
       AND (eo.task_id IS NULL OR EXISTS (
           SELECT 1 FROM visible_tasks vt
@@ -497,7 +552,10 @@ WITH visible_tasks AS (
     FROM aw.repositories r
     JOIN aw.project_repositories pr
       ON pr.workspace_id = r.workspace_id AND pr.repository_id = r.repository_id
-    WHERE r.workspace_id = $1 AND r.archived_at IS NULL AND pr.project_id = ANY($4)
+    WHERE r.workspace_id = $1
+      AND r.archived_at IS NULL
+      AND pr.archived_at IS NULL
+      AND pr.project_id = ANY($4)
     UNION ALL
     SELECT 'message'::text, vm.message_id, vm.project_id
     FROM visible_messages vm
@@ -559,7 +617,24 @@ WITH visible_tasks AS (
     UNION ALL
     SELECT 'subscription'::text, s.subscription_id, NULL::uuid
     FROM aw.subscriptions s
-    WHERE s.workspace_id = $1 AND s.ended_at IS NULL AND ($3 OR s.subscriber_principal_id = $2)
+    WHERE s.workspace_id = $1
+      AND s.ended_at IS NULL
+      AND ($3 OR s.subscriber_principal_id = $2)
+      AND NOT EXISTS (
+          SELECT 1 FROM aw.subscription_targets st
+          WHERE st.workspace_id = $1
+            AND st.subscription_id = s.subscription_id
+            AND (
+                st.path_filter IS NOT NULL
+                OR (st.project_id IS NOT NULL AND NOT (st.project_id = ANY($4)))
+                OR NOT EXISTS (
+                    SELECT 1 FROM readable_objects ro
+                    WHERE ro.kind = st.target_type
+                      AND ro.id = st.target_id
+                      AND (st.project_id IS NULL OR st.project_id = ro.project_id)
+                )
+            )
+      )
 ), visible_inbox_items AS (
     SELECT ii.inbox_item_id
     FROM aw.inbox_items ii
@@ -573,8 +648,11 @@ WITH visible_tasks AS (
           SELECT 1 FROM visible_entities ve
           WHERE ve.kind = ii.target_type AND ve.id = ii.target_id
       ))
-      AND (ii.event_id IS NULL OR e.event_id IS NULL
-          OR (e.project_id IS NULL AND $3) OR e.project_id = ANY($4))
+      AND (
+          ii.event_id IS NULL
+          OR (e.event_id IS NOT NULL AND ((e.project_id IS NULL AND $3) OR e.project_id = ANY($4)))
+          OR (e.event_id IS NULL AND (ii.message_id IS NOT NULL OR ii.target_id IS NOT NULL))
+      )
 )
 SELECT dl.dead_letter_id,
        dl.revision,
