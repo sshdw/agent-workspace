@@ -145,6 +145,10 @@ pub fn routes() -> Router<health::HubState> {
             get(get_recovery),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/reconcile",
+            post(salvage::reconcile_task_recovery),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/salvage",
             post(salvage::propose_salvage),
         )

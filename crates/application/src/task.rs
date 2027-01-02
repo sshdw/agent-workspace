@@ -710,6 +710,16 @@ pub struct DecideSalvage {
     pub reason: String,
 }
 
+pub struct ReconcileTaskRecovery {
+    pub proof: Proof,
+    pub workspace_id: [u8; 16],
+    pub operation_id: [u8; 16],
+    pub task_id: [u8; 16],
+    pub recovery_id: [u8; 16],
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
 pub struct EventSnapshot {
     pub proof: Proof,
     pub workspace_id: [u8; 16],
@@ -1004,6 +1014,11 @@ pub trait TaskStore: Clone + Send + Sync + 'static {
     fn decide_salvage(
         &self,
         command: DecideSalvage,
+    ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
+
+    fn reconcile_task_recovery(
+        &self,
+        command: ReconcileTaskRecovery,
     ) -> impl Future<Output = Result<TaskOutcome, TaskFailure>> + Send;
 
     fn event_snapshot(

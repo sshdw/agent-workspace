@@ -164,7 +164,6 @@ KNOWN_MISSING = {
     ("listAgentControls", "GET", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls"): 'TASK-05-RELIABILITY',
     ("listAudit", "GET", "/v1/workspaces/{workspace_id}/audit"): 'TASK-03-GATEWAY',
     ("listTimeline", "GET", "/v1/workspaces/{workspace_id}/timeline"): 'P1.5',
-    ("reconcileTaskRecovery", "POST", "/v1/workspaces/{workspace_id}/tasks/{task_id}/recovery/{recovery_id}/reconcile"): 'TASK-05-RELIABILITY',
     ("redriveDeadLetter", "POST", "/v1/workspaces/{workspace_id}/events/dead-letters/{dead_letter_id}/redrive"): 'TASK-05-RELIABILITY',
     ("registerIntegration", "POST", "/v1/workspaces/{workspace_id}/integrations"): 'P3.1',
     ("reportAgentControl", "POST", "/v1/workspaces/{workspace_id}/agents/{agent_id}/controls/{control_id}/report"): 'TASK-05-RELIABILITY',
