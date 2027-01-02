@@ -4,6 +4,7 @@ mod decision;
 pub mod disclosure;
 mod lifecycle;
 mod pages;
+mod reconcile;
 mod salvage;
 
 use std::path::PathBuf;
@@ -17,10 +18,10 @@ use aw_application::{
         CreateTask, DecideSalvage, EventPoll, EventSnapshot, FailTask, HandoffTask, HoldTask,
         ListConflicts, ListReady, ListTaskLocks, MarkInbox, Negotiate, OverrideConflict, Proof,
         ProofClass, ProposeSalvage, PublishResult, ReadLease, ReadOperation, ReadRecovery,
-        ReadResult, ReadTask, ReleaseLease, ReleaseLock, RenewLease, ReplaceDependencies,
-        ResumeTask, RetryTask, ReviewPolicy, SaveCheckpoint, SendMessage, StartTask, Subscribe,
-        TaskConflict, TaskDecision, TaskFailure, TaskOutcome, TaskStore, UnblockTask, Unsubscribe,
-        UpdateTask, check_versions,
+        ReadResult, ReadTask, ReconcileTaskRecovery, ReleaseLease, ReleaseLock, RenewLease,
+        ReplaceDependencies, ResumeTask, RetryTask, ReviewPolicy, SaveCheckpoint, SendMessage,
+        StartTask, Subscribe, TaskConflict, TaskDecision, TaskFailure, TaskOutcome, TaskStore,
+        UnblockTask, Unsubscribe, UpdateTask, check_versions,
     },
 };
 use aw_domain::{
@@ -2775,6 +2776,13 @@ impl TaskStore for TaskAdapter {
 
     async fn decide_salvage(&self, command: DecideSalvage) -> Result<TaskOutcome, TaskFailure> {
         salvage::decide_salvage(&self.pool, self.artifact_root.as_deref(), command).await
+    }
+
+    async fn reconcile_task_recovery(
+        &self,
+        command: ReconcileTaskRecovery,
+    ) -> Result<TaskOutcome, TaskFailure> {
+        reconcile::reconcile_task_recovery(&self.pool, self.artifact_root.as_deref(), command).await
     }
 
     async fn event_snapshot(&self, command: EventSnapshot) -> Result<TaskOutcome, TaskFailure> {
@@ -5554,6 +5562,7 @@ fn loss_cause(stored: &str) -> &'static str {
 
 fn bounded_completeness(stored: &str) -> &'static str {
     match stored {
+        "complete" => "complete",
         "partial" => "partial",
         "unknown" => "unknown",
         _ => "partial",
@@ -5657,24 +5666,22 @@ async fn recovery_body(
     };
     let owner_body = actor_value(tx, workspace_id, owner, None).await?;
     let kind = owner_body.get("kind").and_then(Value::as_str);
-    let gaps = missing
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|item| !item.contains('/') && !item.contains('\\'))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|items| !items.is_empty())
-        .unwrap_or_else(|| {
-            vec![
-                "artifact bytes were not verified".to_owned(),
-                "git evidence is absent".to_owned(),
-            ]
-        });
+    let parsed_gaps = missing.get("items").and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|item| !item.contains('/') && !item.contains('\\'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let gaps = match parsed_gaps {
+        Some(items) if !items.is_empty() => items,
+        _ if completeness == "complete" => Vec::new(),
+        _ => vec![
+            "artifact bytes were not verified".to_owned(),
+            "git evidence is absent".to_owned(),
+        ],
+    };
     let components: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT component_kind, status, reason
          FROM aw.recovery_components

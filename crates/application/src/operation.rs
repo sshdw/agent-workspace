@@ -79,6 +79,7 @@ pub enum OperationKind {
     SendMessage,
     ProposeSalvage,
     DecideSalvage,
+    ReconcileTaskRecovery,
 }
 
 impl OperationKind {
@@ -161,6 +162,7 @@ impl OperationKind {
             Self::SendMessage => "sendMessage",
             Self::ProposeSalvage => "proposeSalvage",
             Self::DecideSalvage => "decideSalvage",
+            Self::ReconcileTaskRecovery => "reconcileTaskRecovery",
         }
     }
 }

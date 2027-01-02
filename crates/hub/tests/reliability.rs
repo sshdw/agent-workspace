@@ -4978,3 +4978,1548 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
     assert!(!admin_oe_ids.contains(&dl_oe_archived_task.to_string().as_str()));
     assert!(!admin_oe_ids.contains(&dl_inbox_live_archived_task.to_string().as_str()));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires AW_FOUNDATION_ADMIN_DATABASE_URL; product CI includes this test"]
+async fn reconcile_task_recovery_auth_predicates_and_concurrency() {
+    let _db_guard = DB_SERIALIZE.lock().await;
+    let fixture = env::var(ADMIN_DSN).expect("provide the dedicated disposable test database URL");
+    let url = reqwest::Url::parse(&fixture).unwrap();
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
+    assert_eq!(url.path(), "/aw_foundation_test");
+    assert_eq!(url.username(), "aw_foundation_admin");
+    assert!(url.password() == Some("foundation-admin-fixture"));
+    assert_eq!(url.query(), Some("sslmode=disable"));
+
+    let mut maintenance_url = url.clone();
+    maintenance_url.set_path("/postgres");
+    let maintenance = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(maintenance_url.as_str())
+        .await
+        .unwrap();
+    admin_stmt(
+        &maintenance,
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE datname = 'aw_foundation_test' AND pid <> pg_backend_pid()",
+    )
+    .await;
+    admin_stmt(
+        &maintenance,
+        "DROP DATABASE IF EXISTS aw_foundation_test WITH (FORCE)",
+    )
+    .await;
+    admin_stmt(&maintenance, "CREATE DATABASE aw_foundation_test").await;
+    maintenance.close().await;
+
+    let admin = PgPoolOptions::new()
+        .max_connections(6)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(fixture.as_str())
+        .await
+        .unwrap();
+
+    let migration_role = format!("aw_fixture_migrate_{}", Uuid::new_v4().simple());
+    let runtime_role = format!("aw_fixture_runtime_{}", Uuid::new_v4().simple());
+    let migration_password = random_secret();
+    let runtime_password = random_secret();
+    let mut setup = admin.begin().await.expect("begin disposable role setup");
+    sqlx::query(
+        "SELECT length(set_config('aw.fixture_migration_password', $1, true)),
+                length(set_config('aw.fixture_runtime_password', $2, true))",
+    )
+    .bind(&migration_password)
+    .bind(&runtime_password)
+    .execute(&mut *setup)
+    .await
+    .unwrap();
+    let roles = format!(
+        "DO $fixture$ BEGIN
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{migration_role}', current_setting('aw.fixture_migration_password'),
+                clock_timestamp() + interval '30 minutes');
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{runtime_role}', current_setting('aw.fixture_runtime_password'),
+                clock_timestamp() + interval '30 minutes');
+        END $fixture$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO {migration_role};
+        GRANT CREATE ON SCHEMA public TO {migration_role};",
+    );
+    sqlx::raw_sql(AssertSqlSafe(roles))
+        .execute(&mut *setup)
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
+
+    let mut migration_url = url.clone();
+    migration_url.set_username(&migration_role).unwrap();
+    migration_url
+        .set_password(Some(&migration_password))
+        .unwrap();
+    let mut runtime_url = url.clone();
+    runtime_url.set_username(&runtime_role).unwrap();
+    runtime_url.set_password(Some(&runtime_password)).unwrap();
+    migrate(migration_url.as_str());
+    let privileges = format!(
+        "GRANT USAGE ON SCHEMA aw TO {runtime_role};
+         GRANT SELECT ON public._sqlx_migrations TO {runtime_role};
+         GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
+            TO {runtime_role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO {runtime_role};",
+    );
+    sqlx::raw_sql(AssertSqlSafe(privileges))
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let setup_secret = random_secret();
+    let owner_password = random_secret();
+    let hub = Hub::launch(runtime_url.as_str(), &setup_secret).await;
+
+    // Bootstrap owner + primary workspace.
+    let created = hub
+        .client
+        .post(format!("{}/v1/auth/bootstrap", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "setup_secret": setup_secret,
+            "email": "reconcile-owner@example.test",
+            "password": owner_password,
+            "display_name": "Reconcile Owner",
+            "workspace_name": "Reconcile Primary"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let owner_cookie = created.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let bootstrap = json_at(created, StatusCode::CREATED).await;
+    let workspace = bootstrap["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws_uuid = Uuid::parse_str(&workspace).unwrap();
+    let owner_csrf = bootstrap["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner_principal_id: Uuid = sqlx::query_scalar(
+        "SELECT principal_id FROM aw.principals WHERE workspace_id = $1 AND kind = 'human' LIMIT 1",
+    )
+    .bind(ws_uuid)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    // Second workspace for cross-workspace concealment.
+    let other_ws = hub
+        .client
+        .post(format!("{}/v1/workspaces", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "name": "Reconcile Foreign" }))
+        .send()
+        .await
+        .unwrap();
+    let foreign_workspace = json_at(other_ws, StatusCode::CREATED).await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Helper: invite and accept a human user.
+    async fn invite_user(
+        hub: &Hub,
+        ws: &str,
+        owner_cookie: &str,
+        owner_csrf: &str,
+        email: &str,
+        role: &str,
+        name: &str,
+    ) -> (String, String, String) {
+        let inv = hub
+            .client
+            .post(format!("{}/v1/workspaces/{ws}/invitations", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", owner_cookie)
+            .header("X-AW-CSRF", owner_csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({ "email": email, "role": role }))
+            .send()
+            .await
+            .unwrap();
+        let token = json_at(inv, StatusCode::CREATED).await["invite_secret"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pw = random_secret();
+        let acc = hub
+            .client
+            .post(format!("{}/v1/auth/invitations/accept", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .json(&json!({
+                "invite_secret": token,
+                "email": email,
+                "password": pw,
+                "display_name": name
+            }))
+            .send()
+            .await
+            .unwrap();
+        let cookie = acc.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = json_at(acc, StatusCode::OK).await;
+        let csrf = body["identity"]["csrf_token"].as_str().unwrap().to_owned();
+        (cookie, csrf, pw)
+    }
+
+    let (viewer_cookie, viewer_csrf, _) = invite_user(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "reconcile-viewer@example.test",
+        "viewer",
+        "Reconcile Viewer",
+    )
+    .await;
+    let (member_cookie, member_csrf, _) = invite_user(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "reconcile-member@example.test",
+        "member",
+        "Reconcile Member",
+    )
+    .await;
+
+    // Issue bearer tokens for owner (with and without recovery.reconcile), plus agent and service.
+    async fn issue_token(
+        hub: &Hub,
+        ws: &str,
+        cookie: &str,
+        csrf: &str,
+        principal_id: &str,
+        scopes: Value,
+    ) -> (String, Uuid) {
+        let expires = credential_expiry();
+        let res = hub
+            .client
+            .post(format!("{}/v1/workspaces/{ws}/credentials", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "principal_id": principal_id,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }))
+            .send()
+            .await
+            .unwrap();
+        let body = json_at(res, StatusCode::CREATED).await;
+        let secret = body["token"].as_str().unwrap().to_owned();
+        let cred_id =
+            Uuid::parse_str(body["credential"]["credential_id"].as_str().unwrap()).unwrap();
+        (secret, cred_id)
+    }
+
+    let (owner_bearer_ok, _) = issue_token(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        &owner_principal_id.to_string(),
+        json!([
+            "recovery.reconcile",
+            "recovery.read",
+            "artifacts.read",
+            "artifacts.write"
+        ]),
+    )
+    .await;
+    let (owner_bearer_no_scope, _) = issue_token(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        &owner_principal_id.to_string(),
+        json!(["recovery.read", "tasks.read"]),
+    )
+    .await;
+    let (owner_bearer_structured, owner_bearer_structured_id) = issue_token(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        &owner_principal_id.to_string(),
+        json!(["recovery.reconcile"]),
+    )
+    .await;
+    // Widen permission_ceiling with an extra structured key to verify fail-closed action_list_only.
+    sqlx::query(
+        "UPDATE aw.api_tokens
+         SET permission_ceiling = jsonb_build_object('scopes', jsonb_build_array('recovery.reconcile'), 'projects', jsonb_build_array())
+         WHERE workspace_id = $1 AND api_token_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(owner_bearer_structured_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Register an agent and a service principal with tokens.
+    let agent_res = hub
+        .client
+        .post(format!("{}/v1/workspaces/{workspace}/agents", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "display_name": "Reconcile Agent" }))
+        .send()
+        .await
+        .unwrap();
+    let agent_id = Uuid::parse_str(
+        json_at(agent_res, StatusCode::CREATED).await["agent_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    // Seed an active agent bearer token with recovery.reconcile in its ceiling to verify
+    // human-only enforcement fails closed with 403 permission_denied.
+    let agent_secret_bytes = random_key();
+    let agent_bearer: String = agent_secret_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut agent_sha = Sha256::new();
+    agent_sha.update(b"aw/bearer/v1\0");
+    agent_sha.update(agent_secret_bytes);
+    let agent_hash: Vec<u8> = agent_sha.finalize().to_vec();
+    sqlx::query(
+        "INSERT INTO aw.api_tokens (
+            workspace_id, api_token_id, principal_id, issued_by_principal_id, secret_hash,
+            permission_ceiling, created_at, expires_at
+         ) VALUES (
+            $1, $2, $3, $4, $5,
+            '{\"scopes\": [\"recovery.reconcile\", \"recovery.read\"]}'::jsonb,
+            clock_timestamp(), clock_timestamp() + interval '1 day'
+         )",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::new_v4())
+    .bind(agent_id)
+    .bind(owner_principal_id)
+    .bind(&agent_hash)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let svc_res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/service-principals",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "name": "reconcile-svc",
+            "authority": { "scopes": ["events.read"] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let svc_id = Uuid::parse_str(
+        json_at(svc_res, StatusCode::CREATED).await["principal_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let svc_secret_bytes = random_key();
+    let svc_bearer: String = svc_secret_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut svc_sha = Sha256::new();
+    svc_sha.update(b"aw/bearer/v1\0");
+    svc_sha.update(svc_secret_bytes);
+    let svc_hash: Vec<u8> = svc_sha.finalize().to_vec();
+    sqlx::query(
+        "INSERT INTO aw.api_tokens (
+            workspace_id, api_token_id, principal_id, issued_by_principal_id, secret_hash,
+            permission_ceiling, created_at, expires_at
+         ) VALUES (
+            $1, $2, $3, $4, $5,
+            '{\"scopes\": [\"recovery.reconcile\", \"recovery.read\"]}'::jsonb,
+            clock_timestamp(), clock_timestamp() + interval '1 day'
+         )",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::new_v4())
+    .bind(svc_id)
+    .bind(owner_principal_id)
+    .bind(&svc_hash)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Create workspace-visible project and restricted project.
+    let proj_res = hub
+        .client
+        .post(format!("{}/v1/workspaces/{workspace}/projects", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(
+            &json!({ "name": "Reconcile Visible", "visibility": "workspace", "review_policy": {} }),
+        )
+        .send()
+        .await
+        .unwrap();
+    let proj_id = json_at(proj_res, StatusCode::CREATED).await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let proj_uuid = Uuid::parse_str(&proj_id).unwrap();
+
+    let restr_res = hub
+        .client
+        .post(format!("{}/v1/workspaces/{workspace}/projects", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "name": "Reconcile Restricted", "visibility": "restricted", "review_policy": {} }))
+        .send()
+        .await
+        .unwrap();
+    let restr_id = json_at(restr_res, StatusCode::CREATED).await["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Helper: create a task, claim it, save a checkpoint, release lease -> worker_lost with recovery package.
+    async fn make_lost_task(
+        hub: &Hub,
+        ws: &str,
+        proj: &str,
+        cookie: &str,
+        csrf: &str,
+        title: &str,
+        with_checkpoint: bool,
+    ) -> (Uuid, Uuid, Uuid, Option<Uuid>) {
+        let created = hub
+            .client
+            .post(format!("{}/v1/workspaces/{ws}/tasks", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "project_id": proj,
+                "title": title,
+                "description": "reconcile test task",
+                "priority": 100,
+                "acceptance_criteria": ["done"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let task = json_at(created, StatusCode::CREATED).await;
+        let task_id = task["task_id"].as_str().unwrap().to_owned();
+        let task_rev = task["revision"].as_str().unwrap().to_owned();
+
+        let claimed = hub
+            .client
+            .post(format!(
+                "{}/v1/workspaces/{ws}/tasks/{task_id}/claim",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({ "expected_revision": task_rev }))
+            .send()
+            .await
+            .unwrap();
+        let claim_body = json_at(claimed, StatusCode::OK).await;
+        let lease_id = claim_body["lease"]["lease_id"].as_str().unwrap().to_owned();
+        let attempt_id = claim_body["lease"]["attempt_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let generation = claim_body["lease"]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut current_rev = claim_body["task"]["revision"].as_str().unwrap().to_owned();
+
+        let mut checkpoint_id = None;
+        if with_checkpoint {
+            let cp_res = hub
+                .client
+                .post(format!(
+                    "{}/v1/workspaces/{ws}/tasks/{task_id}/checkpoints",
+                    hub.base
+                ))
+                .header("X-AW-Version", "1.0")
+                .header("Content-Type", "application/json")
+                .header("Origin", ORIGIN)
+                .header("Cookie", cookie)
+                .header("X-AW-CSRF", csrf)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({
+                    "expected_revision": current_rev,
+                    "ownership": {
+                        "attempt_id": attempt_id,
+                        "lease_id": lease_id,
+                        "generation": generation
+                    },
+                    "completed": ["step-1"],
+                    "current": "step-2",
+                    "remaining": ["step-3"],
+                    "dirty_state": "portable"
+                }))
+                .send()
+                .await
+                .unwrap();
+            let cp_body = json_at(cp_res, StatusCode::CREATED).await;
+            checkpoint_id =
+                Some(Uuid::parse_str(cp_body["checkpoint_id"].as_str().unwrap()).unwrap());
+            let task_after = json_at(
+                hub.client
+                    .get(format!("{}/v1/workspaces/{ws}/tasks/{task_id}", hub.base))
+                    .header("X-AW-Version", "1.0")
+                    .header("Cookie", cookie)
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::OK,
+            )
+            .await;
+            current_rev = task_after["revision"].as_str().unwrap().to_owned();
+        }
+
+        let rel = hub
+            .client
+            .post(format!(
+                "{}/v1/workspaces/{ws}/tasks/{task_id}/leases/{lease_id}/release",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "expected_revision": current_rev,
+                "ownership": {
+                    "attempt_id": attempt_id,
+                    "lease_id": lease_id,
+                    "generation": generation
+                },
+                "reason": "simulate worker loss"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let rel_body = json_at(rel, StatusCode::OK).await;
+        let recovery_id =
+            Uuid::parse_str(rel_body["recovery"]["recovery_id"].as_str().unwrap()).unwrap();
+        (
+            Uuid::parse_str(&task_id).unwrap(),
+            Uuid::parse_str(&attempt_id).unwrap(),
+            recovery_id,
+            checkpoint_id,
+        )
+    }
+
+    // 1. Auth, CSRF/Origin, Idempotency headers, canonical path UUID, body validation, concealment.
+    let (t1, a1, r1, _) = make_lost_task(
+        &hub,
+        &workspace,
+        &proj_id,
+        &owner_cookie,
+        &owner_csrf,
+        "Auth and complete reconcile",
+        true,
+    )
+    .await;
+    let url1 = format!(
+        "{}/v1/workspaces/{workspace}/tasks/{t1}/recovery/{r1}/reconcile",
+        hub.base
+    );
+
+    // No auth -> 401
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "unauth" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Dual auth (Cookie + Bearer) -> 401
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "dual" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Web session missing CSRF -> 403; wrong Origin -> 403
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "no csrf" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://evil.example.test")
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "bad origin" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Missing Idempotency-Key -> 412; invalid Idempotency-Key -> 400
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .json(&json!({ "expected_revision": "1", "reason": "no idem" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", "not-a-uuid")
+        .json(&json!({ "expected_revision": "1", "reason": "bad idem" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Non-canonical uppercase path UUID -> 400 JSON error
+    let upper_url = format!(
+        "{}/v1/workspaces/{workspace}/tasks/{t1}/recovery/{}/reconcile",
+        hub.base,
+        r1.to_string().to_uppercase()
+    );
+    let upper_res = hub
+        .client
+        .post(&upper_url)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "upper uuid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(upper_res, StatusCode::BAD_REQUEST).await["error"]["code"],
+        "invalid_request"
+    );
+
+    // Agent, Service, Viewer, bearer without scope, bearer with structured ceiling -> 403
+    for token in [
+        &agent_bearer,
+        &svc_bearer,
+        &owner_bearer_no_scope,
+        &owner_bearer_structured,
+    ] {
+        let res = hub
+            .client
+            .post(&url1)
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({ "expected_revision": "1", "reason": "forbidden caller" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            json_at(res, StatusCode::FORBIDDEN).await["error"]["code"],
+            "permission_denied"
+        );
+    }
+    let viewer_res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &viewer_cookie)
+        .header("X-AW-CSRF", &viewer_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "viewer forbidden" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(viewer_res, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
+
+    // Cross-workspace -> 404
+    let foreign_url = format!(
+        "{}/v1/workspaces/{foreign_workspace}/tasks/{t1}/recovery/{r1}/reconcile",
+        hub.base
+    );
+    let res = hub
+        .client
+        .post(&foreign_url)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "cross ws" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+
+    // Restricted project without grant -> 404 for member (concealment).
+    let (t_restr, _, r_restr, _) = make_lost_task(
+        &hub,
+        &workspace,
+        &restr_id,
+        &owner_cookie,
+        &owner_csrf,
+        "Restricted recovery task",
+        true,
+    )
+    .await;
+    let res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{t_restr}/recovery/{r_restr}/reconcile",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &member_cookie)
+        .header("X-AW-CSRF", &member_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "restricted conceal" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+
+    // Non-empty task_scope -> 404; archived task -> 404.
+    let (t_scoped, _, r_scoped, _) = make_lost_task(
+        &hub,
+        &workspace,
+        &proj_id,
+        &owner_cookie,
+        &owner_csrf,
+        "Scoped task",
+        true,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE aw.tasks SET task_scope = '{\"restricted\": true}'::jsonb
+         WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(t_scoped)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{t_scoped}/recovery/{r_scoped}/reconcile",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "scoped" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+
+    sqlx::query(
+        "UPDATE aw.tasks SET task_scope = '{}'::jsonb, archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(t_scoped)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{t_scoped}/recovery/{r_scoped}/reconcile",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "archived" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+
+    // 2. Unknown external op -> transitions preparing -> blocked (revision + 1, recovery.changed),
+    //    returns 409 external_outcome_unknown; once reconciled -> succeeds!
+    sqlx::query(
+        "UPDATE aw.recovery_packages
+         SET state = 'preparing', completeness = 'complete', missing_evidence = '{\"items\": []}'::jsonb
+         WHERE workspace_id = $1 AND recovery_package_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(r1)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "DELETE FROM aw.recovery_components WHERE workspace_id = $1 AND recovery_package_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(r1)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.recovery_components (
+            workspace_id, recovery_package_id, component_id, component_kind, status, reason
+         ) VALUES ($1, $2, $3, 'checkpoint', 'verified', 'checkpoint verified')",
+    )
+    .bind(ws_uuid)
+    .bind(r1)
+    .bind(Uuid::new_v4())
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Seed a running task_recovery job for a1 so we can verify stale job cancellation on success.
+    sqlx::query(
+        "UPDATE aw.jobs
+         SET state = 'running', claim_id = $3, claim_expires_at = clock_timestamp() + interval '60 seconds'
+         WHERE workspace_id = $1 AND job_kind = 'task_recovery' AND dedup_key = $2",
+    )
+    .bind(ws_uuid)
+    .bind(a1.to_string())
+    .bind(Uuid::new_v4())
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Seed an unknown external operation linked via recovery_external_operations.
+    let ext_op_seed = Uuid::new_v4();
+    let ext_id = Uuid::new_v4();
+    let owner_token_id: Uuid = sqlx::query_scalar(
+        "SELECT api_token_id FROM aw.api_tokens WHERE workspace_id = $1 AND principal_id = $2 LIMIT 1",
+    )
+    .bind(ws_uuid)
+    .bind(owner_principal_id)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.operations (
+            workspace_id, actor_principal_id, operation_id, operation_kind, request_fingerprint,
+            outcome, response_status, response_body, completed_at, result_expires_at
+         ) VALUES ($1, $2, $3, 'recordExternalIntent', $4, 'succeeded', 201, '{}'::jsonb,
+                   clock_timestamp(), clock_timestamp() + interval '7 days')",
+    )
+    .bind(ws_uuid)
+    .bind(owner_principal_id)
+    .bind(ext_op_seed)
+    .bind(vec![1u8; 32])
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.external_operations (
+            workspace_id, external_operation_id, actor_principal_id, operation_id,
+            project_id, task_id, api_token_id, destination_kind, action, safe_target,
+            state, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'runner', 'launch', '{}'::jsonb,
+                   'unknown', clock_timestamp(), clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(ext_id)
+    .bind(owner_principal_id)
+    .bind(ext_op_seed)
+    .bind(proj_uuid)
+    .bind(t1)
+    .bind(owner_token_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.recovery_external_operations (workspace_id, recovery_package_id, external_operation_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(ws_uuid)
+    .bind(r1)
+    .bind(ext_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Revision conflict first (expected_revision = 99 -> 409 revision_conflict).
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "99", "reason": "wrong rev" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::CONFLICT).await["error"]["code"],
+        "revision_conflict"
+    );
+
+    // Reconcile while external op is unknown -> 409 external_outcome_unknown, preparing -> blocked (rev 2).
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "check unknown ext" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::CONFLICT).await["error"]["code"],
+        "external_outcome_unknown"
+    );
+    let (pkg_state, pkg_rev): (String, i64) = sqlx::query_as(
+        "SELECT state, revision FROM aw.recovery_packages WHERE workspace_id = $1 AND recovery_package_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(r1)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(pkg_state, "blocked");
+    assert_eq!(pkg_rev, 2);
+
+    // Reconcile external op to confirmed.
+    sqlx::query(
+        "UPDATE aw.external_operations
+         SET state = 'confirmed', evidence = '{\"verified\": true}'::jsonb, updated_at = clock_timestamp()
+         WHERE workspace_id = $1 AND external_operation_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(ext_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // 3. Active quarantine blocks -> releasing quarantine unblocks!
+    let repo_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.repositories (workspace_id, repository_id, name)
+         VALUES ($1, $2, 'reconcile-repo')",
+    )
+    .bind(ws_uuid)
+    .bind(repo_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.project_repositories (workspace_id, project_id, repository_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(ws_uuid)
+    .bind(proj_uuid)
+    .bind(repo_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let claim_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.resource_claims (
+            workspace_id, resource_claim_id, project_id, task_id, repository_id, resource_kind,
+            selector, normalization_profile, access_mode, created_at
+         ) VALUES ($1, $2, $3, $4, $5, 'file', 'src/lib.rs', 'posix', 'exclusive', clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(claim_id)
+    .bind(proj_uuid)
+    .bind(t1)
+    .bind(repo_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let quarantine_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.resource_quarantines (
+            workspace_id, quarantine_id, task_id, resource_claim_id, owner_principal_id,
+            reason, created_at, review_due_at, escalation_due_at
+         ) VALUES ($1, $2, $3, $4, $5, 'dirty workspace', clock_timestamp(),
+                   clock_timestamp() + interval '1 hour', clock_timestamp() + interval '2 hours')",
+    )
+    .bind(ws_uuid)
+    .bind(quarantine_id)
+    .bind(t1)
+    .bind(claim_id)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "2", "reason": "quarantine active" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::CONFLICT).await["error"]["code"],
+        "recovery_blocked"
+    );
+
+    // Release quarantine.
+    sqlx::query(
+        "UPDATE aw.resource_quarantines
+         SET released_by_principal_id = $3, released_at = clock_timestamp(),
+             release_reason = 'verified clean', release_evidence = '{\"ok\": true}'::jsonb
+         WHERE workspace_id = $1 AND quarantine_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(quarantine_id)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // 4. Concurrent reconcile race on r1 (rev 2): two distinct idempotency keys race;
+    //    exactly one wins with 200 OK (completeness=complete, missing=[]), the other gets 409 revision_conflict.
+    let idem_win_a = Uuid::new_v4().to_string();
+    let idem_win_b = Uuid::new_v4().to_string();
+    let fut_a = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", &idem_win_a)
+        .json(&json!({ "expected_revision": "2", "reason": "concurrent reconcile A" }))
+        .send();
+    let fut_b = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", &idem_win_b)
+        .json(&json!({ "expected_revision": "2", "reason": "concurrent reconcile B" }))
+        .send();
+    let (res_a, res_b) = tokio::join!(fut_a, fut_b);
+    let res_a = res_a.unwrap();
+    let res_b = res_b.unwrap();
+    let status_a = res_a.status();
+    let status_b = res_b.status();
+    let (win_idem, win_reason, win_body, lose_body) = match (status_a, status_b) {
+        (StatusCode::OK, StatusCode::CONFLICT) => (
+            idem_win_a,
+            "concurrent reconcile A",
+            res_a.json::<Value>().await.unwrap(),
+            res_b.json::<Value>().await.unwrap(),
+        ),
+        (StatusCode::CONFLICT, StatusCode::OK) => (
+            idem_win_b,
+            "concurrent reconcile B",
+            res_b.json::<Value>().await.unwrap(),
+            res_a.json::<Value>().await.unwrap(),
+        ),
+        other => panic!("expected one 200 and one 409 in concurrent reconcile, got {other:?}"),
+    };
+    assert_eq!(lose_body["error"]["code"], "revision_conflict");
+    assert_eq!(win_body["status"], "ready");
+    assert_eq!(win_body["completeness"], "complete");
+    assert_eq!(win_body["missing"], json!([]));
+    assert_eq!(win_body["revision"], "3");
+
+    // Verify GET /recovery/{r1} also returns completeness="complete" and missing=[].
+    let get_r1 = json_at(
+        hub.client
+            .get(format!(
+                "{}/v1/workspaces/{workspace}/tasks/{t1}/recovery/{r1}",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get_r1["completeness"], "complete");
+    assert_eq!(get_r1["missing"], json!([]));
+
+    // Verify task is available_for_recovery, stale task_recovery job is cancelled, audit & outbox written.
+    let task1_state: String =
+        sqlx::query_scalar("SELECT state FROM aw.tasks WHERE workspace_id = $1 AND task_id = $2")
+            .bind(ws_uuid)
+            .bind(t1)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(task1_state, "available_for_recovery");
+
+    let (job_state, job_claim_null, job_finished_not_null): (String, bool, bool) = sqlx::query_as(
+        "SELECT state, claim_id IS NULL, finished_at IS NOT NULL
+         FROM aw.jobs
+         WHERE workspace_id = $1 AND job_kind = 'task_recovery' AND dedup_key = $2",
+    )
+    .bind(ws_uuid)
+    .bind(a1.to_string())
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(job_state, "cancelled");
+    assert!(job_claim_null);
+    assert!(job_finished_not_null);
+
+    let audit_reason: String = sqlx::query_scalar(
+        "SELECT reason FROM aw.audit_records
+         WHERE workspace_id = $1 AND target_type = 'recovery' AND target_id = $2
+           AND action = 'recovery.reconcile' AND result = 'succeeded'
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(ws_uuid)
+    .bind(r1)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(audit_reason, win_reason);
+
+    let outbox_types: Vec<String> = sqlx::query_scalar(
+        "SELECT event_type FROM aw.outbox_events
+         WHERE workspace_id = $1 AND operation_id = $2
+         ORDER BY event_position",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&win_idem).unwrap())
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(outbox_types, vec!["recovery.changed", "task.changed"]);
+
+    // 5. Idempotency replay -> 200 + Idempotent-Replay: true; payload mismatch -> 409; expired -> 410.
+    let replay_res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", &win_idem)
+        .json(&json!({ "expected_revision": "2", "reason": win_reason }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_res
+            .headers()
+            .get("idempotent-replay")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(replay_res.status(), StatusCode::OK);
+    let replay_body: Value = replay_res.json().await.unwrap();
+    assert_eq!(replay_body, win_body);
+
+    let mismatch_res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", &win_idem)
+        .json(&json!({ "expected_revision": "2", "reason": "different reason" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(mismatch_res, StatusCode::CONFLICT).await["error"]["code"],
+        "idempotency_conflict"
+    );
+
+    sqlx::query(
+        "UPDATE aw.operations
+         SET completed_at = clock_timestamp() - interval '10 days',
+             result_expires_at = clock_timestamp() - interval '1 day'
+         WHERE workspace_id = $1 AND operation_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(Uuid::parse_str(&win_idem).unwrap())
+    .execute(&admin)
+    .await
+    .unwrap();
+    let expired_res = hub
+        .client
+        .post(&url1)
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", &win_idem)
+        .json(&json!({ "expected_revision": "2", "reason": win_reason }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(expired_res, StatusCode::GONE).await["error"]["code"],
+        "idempotency_expired"
+    );
+
+    // 6. Completeness matrix: unknown, partial (flag false -> 409, flag true -> 200),
+    //    and withdrawn artifact failing closed.
+    let (t_unk, _, r_unk, _) = make_lost_task(
+        &hub,
+        &workspace,
+        &proj_id,
+        &owner_cookie,
+        &owner_csrf,
+        "Unknown completeness",
+        false,
+    )
+    .await;
+    let res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{t_unk}/recovery/{r_unk}/reconcile",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "unknown pkg" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::CONFLICT).await["error"]["code"],
+        "recovery_blocked"
+    );
+
+    let (t_part, _, r_part, cp_part) = make_lost_task(
+        &hub,
+        &workspace,
+        &proj_id,
+        &owner_cookie,
+        &owner_csrf,
+        "Partial completeness",
+        true,
+    )
+    .await;
+    let cp_part = cp_part.expect("partial task has checkpoint");
+
+    // Partial with allow_partial_recovery_restart = false -> 409 recovery_blocked.
+    let res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{t_part}/recovery/{r_part}/reconcile",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "partial flag false" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::CONFLICT).await["error"]["code"],
+        "recovery_blocked"
+    );
+
+    // Enable allow_partial_recovery_restart = true.
+    sqlx::query(
+        "UPDATE aw.projects SET allow_partial_recovery_restart = true
+         WHERE workspace_id = $1 AND project_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(proj_uuid)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Unknown still fails closed even when allow_partial_recovery_restart = true!
+    let res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{t_unk}/recovery/{r_unk}/reconcile",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "unknown with flag true" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::CONFLICT).await["error"]["code"],
+        "recovery_blocked"
+    );
+
+    // Seed a published artifact version + available blob and attach it to cp_part.
+    let payload = b"verified-recovery-patch-bytes";
+    let sha_bytes: Vec<u8> = Sha256::digest(payload).to_vec();
+    let art_id = Uuid::new_v4();
+    let up_id = Uuid::new_v4();
+    let art_ver_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.artifacts (
+            workspace_id, artifact_id, project_id, name, created_by_principal_id, created_at
+         ) VALUES ($1, $2, $3, 'recovery-patch.diff', $4, clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(art_id)
+    .bind(proj_uuid)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.artifact_blobs (
+            workspace_id, sha256, byte_count, state, verified_at
+         ) VALUES ($1, $2, $3, 'available', clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(&sha_bytes)
+    .bind(payload.len() as i64)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.artifact_uploads (
+            workspace_id, upload_id, artifact_id, created_by_principal_id, api_token_id,
+            expected_artifact_revision, expected_sha256, expected_byte_count, state,
+            created_at, expires_at, finished_at
+         ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, 'published',
+                   clock_timestamp(), clock_timestamp() + interval '1 hour', clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(up_id)
+    .bind(art_id)
+    .bind(owner_principal_id)
+    .bind(owner_token_id)
+    .bind(&sha_bytes)
+    .bind(payload.len() as i64)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.artifact_versions (
+            workspace_id, artifact_version_id, artifact_id, upload_id, version,
+            published_by_principal_id, sha256, byte_count, media_type, published_at
+         ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, 'text/plain', clock_timestamp())",
+    )
+    .bind(ws_uuid)
+    .bind(art_ver_id)
+    .bind(art_id)
+    .bind(up_id)
+    .bind(owner_principal_id)
+    .bind(&sha_bytes)
+    .bind(payload.len() as i64)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.artifact_blob_refs (workspace_id, artifact_version_id, sha256)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(ws_uuid)
+    .bind(art_ver_id)
+    .bind(&sha_bytes)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.checkpoint_artifacts (workspace_id, checkpoint_id, artifact_version_id, purpose)
+         VALUES ($1, $2, $3, 'patch')",
+    )
+    .bind(ws_uuid)
+    .bind(cp_part)
+    .bind(art_ver_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Withdraw the artifact version -> reconcile must fail closed with 409 recovery_blocked!
+    sqlx::query(
+        "UPDATE aw.artifact_versions SET withdrawn_at = clock_timestamp()
+         WHERE workspace_id = $1 AND artifact_version_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(art_ver_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let res = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/tasks/{t_part}/recovery/{r_part}/reconcile",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "expected_revision": "1", "reason": "withdrawn artifact" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(res, StatusCode::CONFLICT).await["error"]["code"],
+        "recovery_blocked"
+    );
+
+    // Restore artifact version -> partial reconcile with allow_partial_recovery_restart = true succeeds!
+    sqlx::query(
+        "UPDATE aw.artifact_versions SET withdrawn_at = NULL
+         WHERE workspace_id = $1 AND artifact_version_id = $2",
+    )
+    .bind(ws_uuid)
+    .bind(art_ver_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let ok_part = json_at(
+        hub.client
+            .post(format!(
+                "{}/v1/workspaces/{workspace}/tasks/{t_part}/recovery/{r_part}/reconcile",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {owner_bearer_ok}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({ "expected_revision": "1", "reason": "partial restart safe" }))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ok_part["status"], "ready");
+    assert_eq!(ok_part["completeness"], "partial");
+    assert_eq!(ok_part["revision"], "2");
+}

@@ -1,7 +1,9 @@
 //! Salvage proposal and decision REST handlers.
 
 use super::*;
-use aw_application::task::{DecideSalvage, ProposeSalvage, SalvageDecisionKind, SalvageGit};
+use aw_application::task::{
+    DecideSalvage, ProposeSalvage, ReconcileTaskRecovery, SalvageDecisionKind, SalvageGit,
+};
 
 fn required_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
     let text = String::deserialize(deserializer)?;
@@ -83,6 +85,72 @@ struct SalvageDecisionBody {
     #[serde(deserialize_with = "salvage_decision_kind")]
     decision: SalvageDecisionKind,
     reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconcileRecoveryBody {
+    #[serde(deserialize_with = "artifact::revision")]
+    expected_revision: i64,
+    reason: String,
+}
+
+pub(super) async fn reconcile_task_recovery(
+    State(state): State<health::HubState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let prepared = match identity::prepare(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if headers.contains_key(header::AUTHORIZATION)
+        && headers.get_all(header::COOKIE).iter().any(|value| {
+            value.to_str().map_or(true, |cookie| {
+                cookie
+                    .split(';')
+                    .any(|part| part.trim().starts_with("__Host-aw_session="))
+            })
+        })
+    {
+        return task_fail(&prepared.request_id, TaskFailure::InvalidCredential);
+    }
+    let (request_id, proof, operation_id) = match mutation_preface(&state, &headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let (workspace_id, task_id, recovery_id) = match path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path((workspace_id, task_id, recovery_id))| {
+            Ok((
+                page_uuid(&workspace_id)?,
+                page_uuid(&task_id)?,
+                page_uuid(&recovery_id)?,
+            ))
+        }) {
+        Ok(ids) => ids,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    let body: ReconcileRecoveryBody = match artifact::object_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return task_fail(&request_id, error),
+    };
+    into_response(
+        &request_id,
+        state
+            .tasks
+            .reconcile_task_recovery(ReconcileTaskRecovery {
+                proof,
+                workspace_id: *workspace_id.as_bytes(),
+                operation_id,
+                task_id: *task_id.as_bytes(),
+                recovery_id: *recovery_id.as_bytes(),
+                expected_revision: body.expected_revision,
+                reason: body.reason,
+            })
+            .await,
+    )
 }
 
 pub(super) async fn propose_salvage(
@@ -247,6 +315,31 @@ mod tests {
         ] {
             assert_eq!(
                 artifact::object_body::<SalvageDecisionBody>(bad).err(),
+                Some(TaskFailure::InvalidRequest)
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_recovery_body_validates_strict_revision_reason_shape() {
+        let ok = br#"{"expected_revision":"1","reason":"External effect confirmed"}"#;
+        let parsed: ReconcileRecoveryBody = artifact::object_body(ok).expect("valid reconcile");
+        assert_eq!(parsed.expected_revision, 1);
+        assert_eq!(parsed.reason, "External effect confirmed");
+
+        for bad in [
+            br#"{"expected_revision":1,"reason":"x"}"#.as_slice(),
+            br#"{"expected_revision":"0","reason":"x"}"#.as_slice(),
+            br#"{"expected_revision":"01","reason":"x"}"#.as_slice(),
+            br#"{"expected_revision":"-1","reason":"x"}"#.as_slice(),
+            br#"{"expected_revision":"1"}"#.as_slice(),
+            br#"{"reason":"x"}"#.as_slice(),
+            br#"{"expected_revision":"1","reason":null}"#.as_slice(),
+            br#"{"expected_revision":"1","reason":"x","extra":true}"#.as_slice(),
+            br#"[]"#.as_slice(),
+        ] {
+            assert_eq!(
+                artifact::object_body::<ReconcileRecoveryBody>(bad).err(),
                 Some(TaskFailure::InvalidRequest)
             );
         }
