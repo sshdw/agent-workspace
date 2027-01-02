@@ -158,6 +158,10 @@ pub fn routes() -> Router<health::HubState> {
         )
         .route("/v1/workspaces/{workspace_id}/events", get(poll_events))
         .route(
+            "/v1/workspaces/{workspace_id}/events/dead-letters",
+            get(list_dead_letters),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/tasks/{task_id}/start",
             post(start_task),
         )
@@ -1025,6 +1029,7 @@ fn page_uuid(value: &str) -> Result<Uuid, TaskFailure> {
 #[derive(Clone, Copy)]
 enum CollectionRoute {
     Inbox,
+    DeadLetters,
     Projects,
     Project(Uuid),
     Repositories(Uuid),
@@ -1191,6 +1196,18 @@ async fn list_inbox(
     let ids = path
         .map_err(|_| TaskFailure::InvalidRequest)
         .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::Inbox)));
+    list_page(&state, &headers, &uri, ids).await
+}
+
+async fn list_dead_letters(
+    State(state): State<health::HubState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ids = path
+        .map_err(|_| TaskFailure::InvalidRequest)
+        .and_then(|Path(id)| Ok((page_uuid(&id)?, CollectionRoute::DeadLetters)));
     list_page(&state, &headers, &uri, ids).await
 }
 
@@ -1897,6 +1914,7 @@ async fn list_page(
     let bound_workspace = matches!(
         route,
         CollectionRoute::Inbox
+            | CollectionRoute::DeadLetters
             | CollectionRoute::Projects
             | CollectionRoute::Project(_)
             | CollectionRoute::Repositories(_)
@@ -1925,8 +1943,8 @@ async fn list_page(
             | CollectionRoute::KnowledgeVersions(_)
     )
     .then_some(workspace_id);
-    let (request_id, proof) =
-        match read_preface_for_workspace(state, headers, bound_workspace).await {
+    let (request_id, proof, caller) =
+        match read_preface_for_workspace_with_caller(state, headers, bound_workspace).await {
             Ok(value) => value,
             Err(response) => return response,
         };
@@ -1934,6 +1952,18 @@ async fn list_page(
         Ok(command) => command,
         Err(error) => return task_fail(&request_id, error),
     };
+    if matches!(route, CollectionRoute::DeadLetters)
+        && matches!(
+            caller,
+            Caller::Bearer {
+                kind: aw_domain::identity::PrincipalKind::Agent
+                    | aw_domain::identity::PrincipalKind::Service,
+                ..
+            }
+        )
+    {
+        return task_fail(&request_id, TaskFailure::PermissionDenied);
+    }
     let (body, disclosure) = match state.tasks.list_task_page(command).await {
         Ok(page) => page,
         Err(error) => return task_fail(&request_id, error),
@@ -1969,6 +1999,8 @@ fn page_command(
     let parse_id = |value: &str| page_uuid(value).map(|id| *id.as_bytes());
     let target = if matches!(route, CollectionRoute::Inbox) {
         TaskCollection::Inbox
+    } else if matches!(route, CollectionRoute::DeadLetters) {
+        TaskCollection::DeadLetters
     } else if matches!(route, CollectionRoute::Projects) {
         TaskCollection::Projects
     } else if matches!(route, CollectionRoute::Groups) {
@@ -2964,6 +2996,16 @@ async fn read_preface_for_workspace(
     headers: &HeaderMap,
     workspace: Option<Uuid>,
 ) -> Result<(String, Proof), Response> {
+    let (request_id, proof, _) =
+        read_preface_for_workspace_with_caller(state, headers, workspace).await?;
+    Ok((request_id, proof))
+}
+
+async fn read_preface_for_workspace_with_caller(
+    state: &health::HubState,
+    headers: &HeaderMap,
+    workspace: Option<Uuid>,
+) -> Result<(String, Proof, Caller), Response> {
     let prepared = identity::prepare(state, headers)?;
     let caller = match identity::authenticate(state, headers, false).await {
         Ok(caller) => caller,
@@ -2980,7 +3022,7 @@ async fn read_preface_for_workspace(
         Ok(proof) => proof,
         Err(error) => return Err(task_fail(&prepared.request_id, error)),
     };
-    Ok((prepared.request_id, proof))
+    Ok((prepared.request_id, proof, caller))
 }
 
 pub(crate) async fn csrf_preface(

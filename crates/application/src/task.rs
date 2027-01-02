@@ -241,6 +241,7 @@ pub fn check_versions(versions: &[String]) -> Result<(), TaskFailure> {
 /// These reads share the same disclosure fence.
 pub enum TaskCollection {
     Inbox,
+    DeadLetters,
     Projects,
     Project {
         project_id: [u8; 16],
