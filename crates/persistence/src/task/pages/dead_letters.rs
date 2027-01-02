@@ -650,7 +650,16 @@ WITH RECURSIVE visible_tasks AS (
       ))
       AND (
           ii.event_id IS NULL
-          OR (e.event_id IS NOT NULL AND ((e.project_id IS NULL AND $3) OR e.project_id = ANY($4)))
+          OR (
+              e.event_id IS NOT NULL
+              AND ((e.project_id IS NULL AND $3) OR e.project_id = ANY($4))
+              AND EXISTS (
+                  SELECT 1 FROM visible_entities ve
+                  WHERE ve.kind = e.aggregate_type
+                    AND ve.id = e.aggregate_id
+                    AND (e.project_id IS NULL OR ve.project_id = e.project_id)
+              )
+          )
           OR (e.event_id IS NULL AND (ii.message_id IS NOT NULL OR ii.target_id IS NOT NULL))
       )
 )
@@ -676,7 +685,27 @@ WHERE dl.workspace_id = $1
   )
   AND ((dl.project_id IS NULL AND $3) OR dl.project_id = ANY($4))
   AND (dl.target_project_id IS NULL OR dl.target_project_id = ANY($4))
-  AND (oe.event_id IS NULL OR (oe.project_id IS NULL AND $3) OR oe.project_id = ANY($4))
+  AND (
+      oe.event_id IS NULL
+      OR (
+          ((oe.project_id IS NULL AND $3) OR oe.project_id = ANY($4))
+          AND (
+              EXISTS (
+                  SELECT 1 FROM visible_entities ve
+                  WHERE ve.kind = oe.aggregate_type
+                    AND ve.id = oe.aggregate_id
+                    AND (oe.project_id IS NULL OR ve.project_id = oe.project_id)
+              )
+              OR (
+                  oe.aggregate_type = 'inbox_item'
+                  AND EXISTS (
+                      SELECT 1 FROM visible_inbox_items vi
+                      WHERE vi.inbox_item_id = oe.aggregate_id
+                  )
+              )
+          )
+      )
+  )
   AND (
       dl.target_id IS NULL
       OR EXISTS (

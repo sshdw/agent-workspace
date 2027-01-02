@@ -4779,4 +4779,202 @@ async fn list_dead_letters_auth_concealment_and_pagination() {
         assert!(!ids.contains(&dl_sub_restricted.to_string().as_str()));
         assert!(!ids.contains(&dl_msg_mentions_restricted.to_string().as_str()));
     }
+
+    // 10. Live outbox_events aggregate visibility checks (outer WHERE `oe` and
+    //     `visible_inbox_items` `e`): even when `dl.target_id IS NULL` and `oe.project_id`
+    //     is NULL or visible `proj_a`, hidden aggregates must conceal the dead letter.
+    let mut next_event_pos: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(event_position), 0)::bigint FROM aw.outbox_events WHERE workspace_id = $1",
+    )
+    .bind(workspace_uuid)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    // Private addressed DM between Member and Viewer (neither Owner nor Admin is a party).
+    let private_dm_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.messages (
+            workspace_id, message_id, project_id, author_principal_id,
+            audience, kind, body, created_at
+         ) VALUES ($1, $2, NULL, $3, 'addressed', 'text', 'private member->viewer dm', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(private_dm_id)
+    .bind(member_principal)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.message_recipients (workspace_id, message_id, recipient_principal_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(workspace_uuid)
+    .bind(private_dm_id)
+    .bind(viewer_principal)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let ev_sub_restricted = Uuid::new_v4();
+    let ev_private_dm = Uuid::new_v4();
+    let ev_archived_task = Uuid::new_v4();
+    for (event_id, event_type, proj, agg_type, agg_id) in [
+        (
+            ev_sub_restricted,
+            "subscription.changed",
+            None,
+            "subscription",
+            restricted_sub_id,
+        ),
+        (
+            ev_private_dm,
+            "message.created",
+            None,
+            "message",
+            private_dm_id,
+        ),
+        (
+            ev_archived_task,
+            "task.changed",
+            Some(proj_a),
+            "task",
+            task_a_archived,
+        ),
+    ] {
+        next_event_pos += 1;
+        sqlx::query(
+            "INSERT INTO aw.outbox_events (
+                workspace_id, event_position, event_id, event_type, schema_version,
+                project_id, aggregate_type, aggregate_id, aggregate_version,
+                correlation_id, occurred_at, payload
+             ) VALUES (
+                $1, $2, $3, $4, 1, $5, $6, $7, 1, $8, clock_timestamp(), '{}'::jsonb
+             )",
+        )
+        .bind(workspace_uuid)
+        .bind(next_event_pos)
+        .bind(event_id)
+        .bind(event_type)
+        .bind(proj)
+        .bind(agg_type)
+        .bind(agg_id)
+        .bind(Uuid::new_v4())
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+
+    // Event-only inbox_item pointing to the live outbox event for the archived task in proj_a.
+    let live_hidden_event_inbox_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.inbox_items (
+            workspace_id, inbox_item_id, recipient_principal_id, kind,
+            event_id, dedup_key, created_at
+         ) VALUES ($1, $2, $3, 'event', $4, 'dlq-live-hidden-event', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(live_hidden_event_inbox_id)
+    .bind(owner_principal_id)
+    .bind(ev_archived_task)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let dl_oe_sub_restricted = Uuid::new_v4();
+    let dl_oe_private_dm = Uuid::new_v4();
+    let dl_oe_archived_task = Uuid::new_v4();
+    let dl_inbox_live_archived_task = Uuid::new_v4();
+    for (dl_id, event_id, project_id, inbox_item_id, reason) in [
+        (
+            dl_oe_sub_restricted,
+            ev_sub_restricted,
+            None,
+            None,
+            "live outbox restricted subscription",
+        ),
+        (
+            dl_oe_private_dm,
+            ev_private_dm,
+            None,
+            None,
+            "live outbox private dm",
+        ),
+        (
+            dl_oe_archived_task,
+            ev_archived_task,
+            Some(proj_a),
+            None,
+            "live outbox archived task",
+        ),
+        (
+            dl_inbox_live_archived_task,
+            Uuid::new_v4(),
+            Some(proj_a),
+            Some(live_hidden_event_inbox_id),
+            "inbox live outbox archived task",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.dead_letters (
+                workspace_id, dead_letter_id, revision, event_id, project_id,
+                inbox_item_id, attempts, safe_reason, status, recorded_at
+             ) VALUES (
+                $1, $2, 1, $3, $4, $5, 1, $6, 'dead', TIMESTAMPTZ '2026-12-27T12:00:00Z'
+             )",
+        )
+        .bind(workspace_uuid)
+        .bind(dl_id)
+        .bind(event_id)
+        .bind(project_id)
+        .bind(inbox_item_id)
+        .bind(reason)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+
+    let owner_oe = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let owner_oe_ids: Vec<&str> = owner_oe["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap())
+        .collect();
+    assert!(owner_oe_ids.contains(&dl_oe_sub_restricted.to_string().as_str()));
+    assert!(!owner_oe_ids.contains(&dl_oe_private_dm.to_string().as_str()));
+    assert!(!owner_oe_ids.contains(&dl_oe_archived_task.to_string().as_str()));
+    assert!(!owner_oe_ids.contains(&dl_inbox_live_archived_task.to_string().as_str()));
+
+    let admin_oe = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let admin_oe_ids: Vec<&str> = admin_oe["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap())
+        .collect();
+    assert!(!admin_oe_ids.contains(&dl_oe_sub_restricted.to_string().as_str()));
+    assert!(!admin_oe_ids.contains(&dl_oe_private_dm.to_string().as_str()));
+    assert!(!admin_oe_ids.contains(&dl_oe_archived_task.to_string().as_str()));
+    assert!(!admin_oe_ids.contains(&dl_inbox_live_archived_task.to_string().as_str()));
 }
