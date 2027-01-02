@@ -41,6 +41,7 @@ const LISTEN_ADDR: &str = "AW_HUB_LISTEN_ADDR";
 const ADMIN_DSN: &str = "AW_FOUNDATION_ADMIN_DATABASE_URL";
 const ORIGIN: &str = "https://hub.example.test";
 const INCARNATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+static DB_SERIALIZE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn credential_expiry() -> String {
     const DAY: u64 = 86_400;
@@ -216,6 +217,7 @@ fn migrate(url: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires AW_FOUNDATION_ADMIN_DATABASE_URL; product CI includes this test"]
 async fn renew_checkpoint_loss_and_cursor_replay() {
+    let _db_guard = DB_SERIALIZE.lock().await;
     let fixture = env::var(ADMIN_DSN).expect("provide the dedicated disposable test database URL");
     let url = reqwest::Url::parse(&fixture).unwrap();
     assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
@@ -3134,4 +3136,1845 @@ impl Transport<'_> {
         )
         .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires AW_FOUNDATION_ADMIN_DATABASE_URL; product CI includes this test"]
+async fn list_dead_letters_auth_concealment_and_pagination() {
+    let _db_guard = DB_SERIALIZE.lock().await;
+    let fixture = env::var(ADMIN_DSN).expect("provide the dedicated disposable test database URL");
+    let url = reqwest::Url::parse(&fixture).unwrap();
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
+    assert_eq!(url.path(), "/aw_foundation_test");
+    assert_eq!(url.username(), "aw_foundation_admin");
+    assert!(url.password() == Some("foundation-admin-fixture"));
+    assert_eq!(url.query(), Some("sslmode=disable"));
+
+    let mut maintenance_url = url.clone();
+    maintenance_url.set_path("/postgres");
+    let maintenance = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(maintenance_url.as_str())
+        .await
+        .unwrap();
+    admin_stmt(
+        &maintenance,
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE datname = 'aw_foundation_test' AND pid <> pg_backend_pid()",
+    )
+    .await;
+    admin_stmt(
+        &maintenance,
+        "DROP DATABASE IF EXISTS aw_foundation_test WITH (FORCE)",
+    )
+    .await;
+    admin_stmt(&maintenance, "CREATE DATABASE aw_foundation_test").await;
+    maintenance.close().await;
+
+    let admin = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(fixture.as_str())
+        .await
+        .unwrap();
+
+    let migration_role = format!("aw_fixture_migrate_{}", Uuid::new_v4().simple());
+    let runtime_role = format!("aw_fixture_runtime_{}", Uuid::new_v4().simple());
+    let migration_password = random_secret();
+    let runtime_password = random_secret();
+    let mut setup = admin.begin().await.expect("begin disposable role setup");
+    sqlx::query(
+        "SELECT length(set_config('aw.fixture_migration_password', $1, true)),
+                length(set_config('aw.fixture_runtime_password', $2, true))",
+    )
+    .bind(&migration_password)
+    .bind(&runtime_password)
+    .execute(&mut *setup)
+    .await
+    .unwrap();
+    let roles = format!(
+        "DO $fixture$ BEGIN
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{migration_role}', current_setting('aw.fixture_migration_password'),
+                clock_timestamp() + interval '30 minutes');
+            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L VALID UNTIL %L',
+                '{runtime_role}', current_setting('aw.fixture_runtime_password'),
+                clock_timestamp() + interval '30 minutes');
+        END $fixture$;
+        GRANT CREATE ON DATABASE aw_foundation_test TO {migration_role};
+        GRANT CREATE ON SCHEMA public TO {migration_role};",
+    );
+    sqlx::raw_sql(AssertSqlSafe(roles))
+        .execute(&mut *setup)
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
+
+    let mut migration_url = url.clone();
+    migration_url.set_username(&migration_role).unwrap();
+    migration_url
+        .set_password(Some(&migration_password))
+        .unwrap();
+    let mut runtime_url = url.clone();
+    runtime_url.set_username(&runtime_role).unwrap();
+    runtime_url.set_password(Some(&runtime_password)).unwrap();
+    migrate(migration_url.as_str());
+    let privileges = format!(
+        "GRANT USAGE ON SCHEMA aw TO {runtime_role};
+         GRANT SELECT ON public._sqlx_migrations TO {runtime_role};
+         GRANT USAGE ON TYPE aw.sha256, aw.object_json, aw.positive_revision, aw.nonnegative_counter
+            TO {runtime_role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA aw TO {runtime_role};",
+    );
+    sqlx::raw_sql(AssertSqlSafe(privileges))
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let setup_secret = random_secret();
+    let owner_password = random_secret();
+    let hub = Hub::launch(runtime_url.as_str(), &setup_secret).await;
+    let expires = credential_expiry();
+
+    // Bootstrap primary owner and workspace.
+    let created = hub
+        .client
+        .post(format!("{}/v1/auth/bootstrap", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .json(&json!({
+            "setup_secret": setup_secret,
+            "email": "dlq-owner@example.test",
+            "password": owner_password,
+            "display_name": "DLQ Owner",
+            "workspace_name": "DLQ Primary"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let owner_cookie = created.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let bootstrap = json_at(created, StatusCode::CREATED).await;
+    let workspace = bootstrap["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let workspace_uuid = Uuid::parse_str(&workspace).unwrap();
+    let owner_csrf = bootstrap["identity"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner_principal_id: Uuid = sqlx::query_scalar(
+        "SELECT principal_id FROM aw.principals WHERE workspace_id = $1 AND kind = 'human' LIMIT 1",
+    )
+    .bind(workspace_uuid)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    // Create a second workspace to verify strict cross-workspace isolation.
+    let other_ws = hub
+        .client
+        .post(format!("{}/v1/workspaces", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "name": "DLQ Foreign" }))
+        .send()
+        .await
+        .unwrap();
+    let foreign_workspace = json_at(other_ws, StatusCode::CREATED).await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let foreign_workspace_uuid = Uuid::parse_str(&foreign_workspace).unwrap();
+
+    // Invite Admin, Member, and Viewer.
+    async fn invite_and_accept(
+        hub: &Hub,
+        workspace: &str,
+        owner_cookie: &str,
+        owner_csrf: &str,
+        email: &str,
+        role: &str,
+        name: &str,
+    ) -> (String, String, String, Uuid) {
+        let password = random_secret();
+        let invite = hub
+            .client
+            .post(format!(
+                "{}/v1/workspaces/{workspace}/invitations",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", owner_cookie)
+            .header("X-AW-CSRF", owner_csrf)
+            .json(&json!({ "email": email, "role": role }))
+            .send()
+            .await
+            .unwrap();
+        let invite_secret = json_at(invite, StatusCode::CREATED).await["invite_secret"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let accepted = hub
+            .client
+            .post(format!("{}/v1/auth/invitations/accept", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .json(&json!({
+                "invite_secret": invite_secret,
+                "email": email,
+                "password": password,
+                "display_name": name
+            }))
+            .send()
+            .await
+            .unwrap();
+        let cookie = accepted.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = json_at(accepted, StatusCode::OK).await;
+        let csrf = body["identity"]["csrf_token"].as_str().unwrap().to_owned();
+        let principal_id =
+            Uuid::parse_str(body["identity"]["principal_id"].as_str().unwrap()).unwrap();
+        (cookie, csrf, password, principal_id)
+    }
+
+    let (admin_cookie, admin_csrf, _, _admin_principal) = invite_and_accept(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "dlq-admin@example.test",
+        "admin",
+        "DLQ Admin",
+    )
+    .await;
+    let (member_cookie, member_csrf, _, member_principal) = invite_and_accept(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "dlq-member@example.test",
+        "member",
+        "DLQ Member",
+    )
+    .await;
+    let (viewer_cookie, _, _, viewer_principal) = invite_and_accept(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "dlq-viewer@example.test",
+        "viewer",
+        "DLQ Viewer",
+    )
+    .await;
+
+    // Issue bearer credentials for Owner, Admin, Member, Agent, and Service.
+    async fn issue_bearer(
+        hub: &Hub,
+        workspace: &str,
+        cookie: &str,
+        csrf: &str,
+        principal_id: Uuid,
+        scopes: &[&str],
+        expires: &str,
+    ) -> String {
+        let resp = hub
+            .client
+            .post(format!(
+                "{}/v1/workspaces/{workspace}/credentials",
+                hub.base
+            ))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .json(&json!({
+                "principal_id": principal_id,
+                "authority": { "scopes": scopes },
+                "expires_at": expires
+            }))
+            .send()
+            .await
+            .unwrap();
+        json_at(resp, StatusCode::CREATED).await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    let owner_audit_bearer = issue_bearer(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        owner_principal_id,
+        &["audit.read"],
+        &expires,
+    )
+    .await;
+    let owner_events_bearer = issue_bearer(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        owner_principal_id,
+        &["events.read"],
+        &expires,
+    )
+    .await;
+    let admin_principal_id: Uuid = sqlx::query_scalar(
+        "SELECT m.principal_id FROM aw.memberships m
+         WHERE m.workspace_id = $1 AND m.role = 'admin' LIMIT 1",
+    )
+    .bind(workspace_uuid)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let admin_audit_bearer = issue_bearer(
+        &hub,
+        &workspace,
+        &admin_cookie,
+        &admin_csrf,
+        admin_principal_id,
+        &["audit.read"],
+        &expires,
+    )
+    .await;
+    let member_audit_bearer = issue_bearer(
+        &hub,
+        &workspace,
+        &member_cookie,
+        &member_csrf,
+        member_principal,
+        &["audit.read"],
+        &expires,
+    )
+    .await;
+    let member_events_bearer = issue_bearer(
+        &hub,
+        &workspace,
+        &member_cookie,
+        &member_csrf,
+        member_principal,
+        &["events.read"],
+        &expires,
+    )
+    .await;
+
+    // Register an agent and a service principal + bearer tokens.
+    let agent_resp = hub
+        .client
+        .post(format!("{}/v1/workspaces/{workspace}/agents", hub.base))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .json(&json!({
+            "display_name": "DLQ Agent"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let agent_id = Uuid::parse_str(
+        json_at(agent_resp, StatusCode::CREATED).await["agent_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let agent_bearer = issue_bearer(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        agent_id,
+        &["events.read"],
+        &expires,
+    )
+    .await;
+
+    let svc_resp = hub
+        .client
+        .post(format!(
+            "{}/v1/workspaces/{workspace}/service-principals",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .header("Content-Type", "application/json")
+        .header("Origin", ORIGIN)
+        .header("Cookie", &owner_cookie)
+        .header("X-AW-CSRF", &owner_csrf)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "name": "dlq-service",
+            "authority": { "scopes": ["events.read"] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let svc_id = Uuid::parse_str(
+        json_at(svc_resp, StatusCode::CREATED).await["principal_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    // Seed an active service bearer token directly (even with audit.read in its ceiling)
+    // to verify that services are always denied with 403 permission_denied.
+    let svc_secret_bytes = random_key();
+    let svc_bearer: String = svc_secret_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut svc_sha = Sha256::new();
+    svc_sha.update(b"aw/bearer/v1\0");
+    svc_sha.update(svc_secret_bytes);
+    let svc_hash: Vec<u8> = svc_sha.finalize().to_vec();
+    sqlx::query(
+        "INSERT INTO aw.api_tokens (
+            workspace_id, api_token_id, principal_id, issued_by_principal_id, secret_hash,
+            permission_ceiling, created_at, expires_at
+         ) VALUES (
+            $1, $2, $3, $4, $5,
+            '{\"scopes\": [\"audit.read\", \"events.read\"]}'::jsonb,
+            clock_timestamp(), clock_timestamp() + interval '1 day'
+         )",
+    )
+    .bind(workspace_uuid)
+    .bind(Uuid::new_v4())
+    .bind(svc_id)
+    .bind(owner_principal_id)
+    .bind(&svc_hash)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Create projects: workspace-visible A, workspace-visible B, restricted R, archived Z.
+    async fn create_project(
+        hub: &Hub,
+        workspace: &str,
+        cookie: &str,
+        csrf: &str,
+        name: &str,
+        visibility: &str,
+    ) -> Uuid {
+        let resp = hub
+            .client
+            .post(format!("{}/v1/workspaces/{workspace}/projects", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .json(&json!({
+                "name": name,
+                "visibility": visibility,
+                "review_policy": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        Uuid::parse_str(
+            json_at(resp, StatusCode::CREATED).await["project_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    let proj_a = create_project(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "Proj A",
+        "workspace",
+    )
+    .await;
+    let proj_b = create_project(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "Proj B",
+        "workspace",
+    )
+    .await;
+    let proj_r = create_project(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "Proj R",
+        "restricted",
+    )
+    .await;
+    let proj_z = create_project(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        "Proj Z",
+        "workspace",
+    )
+    .await;
+
+    // Archive proj_z.
+    sqlx::query(
+        "UPDATE aw.projects SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND project_id = $2",
+    )
+    .bind(workspace_uuid)
+    .bind(proj_z)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Create tasks in proj_a: one visible, one archived, one with non-empty task_scope.
+    async fn create_task(
+        hub: &Hub,
+        workspace: &str,
+        cookie: &str,
+        csrf: &str,
+        project_id: Uuid,
+        title: &str,
+    ) -> Uuid {
+        let resp = hub
+            .client
+            .post(format!("{}/v1/workspaces/{workspace}/tasks", hub.base))
+            .header("X-AW-Version", "1.0")
+            .header("Content-Type", "application/json")
+            .header("Origin", ORIGIN)
+            .header("Cookie", cookie)
+            .header("X-AW-CSRF", csrf)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "project_id": project_id,
+                "title": title,
+                "description": "DLQ test task",
+                "priority": 100,
+                "acceptance_criteria": ["done"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        Uuid::parse_str(
+            json_at(resp, StatusCode::CREATED).await["task_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    let task_a_visible = create_task(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        proj_a,
+        "Visible A",
+    )
+    .await;
+    let task_a_archived = create_task(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        proj_a,
+        "Archived A",
+    )
+    .await;
+    let task_a_scoped = create_task(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        proj_a,
+        "Scoped A",
+    )
+    .await;
+    let task_r = create_task(
+        &hub,
+        &workspace,
+        &owner_cookie,
+        &owner_csrf,
+        proj_r,
+        "Restricted R",
+    )
+    .await;
+
+    sqlx::query(
+        "UPDATE aw.tasks SET archived_at = clock_timestamp()
+         WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(workspace_uuid)
+    .bind(task_a_archived)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE aw.tasks SET task_scope = '{\"restricted\": true}'::jsonb
+         WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(workspace_uuid)
+    .bind(task_a_scoped)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Insert a redacted message and an inbox item pointing to it.
+    let redacted_msg_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.messages (
+            workspace_id, message_id, project_id, author_principal_id,
+            audience, kind, body, created_at, redacted_at
+         ) VALUES ($1, $2, $3, $4, 'scope', 'text', 'redacted', clock_timestamp(), clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(redacted_msg_id)
+    .bind(proj_a)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let hidden_inbox_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.inbox_items (
+            workspace_id, inbox_item_id, recipient_principal_id, kind,
+            message_id, dedup_key, created_at
+         ) VALUES ($1, $2, $3, 'message', $4, 'dlq-redacted', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(hidden_inbox_id)
+    .bind(owner_principal_id)
+    .bind(redacted_msg_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Insert a restricted-project external operation (hidden from Admin without grant),
+    // plus an archived project_repositories link and an external_operation bound to it,
+    // a compacted-event-only inbox_item, and a reply to the redacted message.
+    let owner_ops: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM aw.operations
+         WHERE workspace_id = $1 AND actor_principal_id = $2
+         ORDER BY operation_id LIMIT 2",
+    )
+    .bind(workspace_uuid)
+    .bind(owner_principal_id)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let owner_token_id: Uuid = sqlx::query_scalar(
+        "SELECT api_token_id FROM aw.api_tokens
+         WHERE workspace_id = $1 AND principal_id = $2 LIMIT 1",
+    )
+    .bind(workspace_uuid)
+    .bind(owner_principal_id)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let restricted_ext_op_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.external_operations (
+            workspace_id, external_operation_id, actor_principal_id, operation_id,
+            project_id, api_token_id, destination_kind, action, safe_target, state, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'runner', 'launch', '{\"reason\":\"dlq\"}'::jsonb, 'failed', clock_timestamp(), clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(restricted_ext_op_id)
+    .bind(owner_principal_id)
+    .bind(owner_ops[0])
+    .bind(proj_r)
+    .bind(owner_token_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Active repository with an ARCHIVED project_repositories link (both repo target and
+    // external_operation bound to it must be concealed even from Owner).
+    let archived_link_repo_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.repositories (workspace_id, repository_id, name, revision)
+         VALUES ($1, $2, 'archived-link-repo', 1)",
+    )
+    .bind(workspace_uuid)
+    .bind(archived_link_repo_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.project_repositories (workspace_id, project_id, repository_id, revision, archived_at)
+         VALUES ($1, $2, $3, 1, clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(proj_a)
+    .bind(archived_link_repo_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let archived_link_ext_op_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.external_operations (
+            workspace_id, external_operation_id, actor_principal_id, operation_id,
+            project_id, repository_id, api_token_id, destination_kind, action, safe_target, state, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'git', 'create_branch', '{\"reason\":\"dlq-archived-link\"}'::jsonb, 'failed', clock_timestamp(), clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(archived_link_ext_op_id)
+    .bind(owner_principal_id)
+    .bind(owner_ops[1])
+    .bind(proj_a)
+    .bind(archived_link_repo_id)
+    .bind(owner_token_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Compacted-event-only inbox item (event_id not in outbox_events, no message_id/target_id):
+    // must fail closed and be omitted even for Owner.
+    let compacted_inbox_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.inbox_items (
+            workspace_id, inbox_item_id, recipient_principal_id, kind,
+            event_id, dedup_key, created_at
+         ) VALUES ($1, $2, $3, 'event', $4, 'dlq-compacted-only', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(compacted_inbox_id)
+    .bind(owner_principal_id)
+    .bind(Uuid::new_v4())
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Reply to the redacted parent message (must be omitted by recursive ancestor concealment).
+    let reply_to_redacted_msg_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.messages (
+            workspace_id, message_id, project_id, author_principal_id, parent_message_id,
+            audience, kind, body, created_at
+         ) VALUES ($1, $2, $3, $4, $5, 'scope', 'text', 'reply to redacted', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(reply_to_redacted_msg_id)
+    .bind(proj_a)
+    .bind(owner_principal_id)
+    .bind(redacted_msg_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Insert dead letters:
+    // 1. dl_ws: workspace-level (project_id IS NULL), t = now - 10s
+    // 2. dl_a_tie_low & dl_a_tie_high: both in proj_a with visible task target, EQUAL recorded_at = now - 20s
+    //    (tests tie-breaking ORDER BY recorded_at DESC, dead_letter_id ASC)
+    // 3. dl_b: proj_b, t = now - 30s
+    // 4. dl_r: proj_r (restricted) with task_r, t = now - 5s (visible to Owner, hidden from Admin)
+    // 5. Hidden rows that must NEVER be returned:
+    //    - dl_archived_proj (proj_z)
+    //    - dl_archived_task (task_a_archived)
+    //    - dl_scoped_task (task_a_scoped)
+    //    - dl_redacted_msg (redacted_msg_id)
+    //    - dl_unknown_target (nonexistent task UUID)
+    //    - dl_hidden_inbox (inbox_item_id -> redacted message)
+    //    - dl_hidden_ext_op (project_id = proj_a, external_operation_id -> proj_r; hidden from Admin/Member)
+    //    - dl_foreign_ws (in foreign_workspace_uuid)
+    let dl_r = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0001);
+    let dl_ws = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0002);
+    let dl_a_tie_low = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0003);
+    let dl_a_tie_high = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0004);
+    let dl_b = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0005);
+
+    struct DlqSeed<'a> {
+        ws: Uuid,
+        id: Uuid,
+        project_id: Option<Uuid>,
+        target: Option<(&'a str, Uuid, Option<Uuid>)>,
+        inbox_item_id: Option<Uuid>,
+        external_operation_id: Option<Uuid>,
+        offset_secs: i64,
+        reason: &'a str,
+    }
+
+    async fn insert_dl(pool: &PgPool, seed: DlqSeed<'_>) {
+        let (target_type, target_id, target_project_id) = match seed.target {
+            Some((kind, id, proj)) => (Some(kind), Some(id), proj),
+            None => (None, None, None),
+        };
+        sqlx::query(
+            "INSERT INTO aw.dead_letters (
+                workspace_id, dead_letter_id, revision, event_id, project_id,
+                target_type, target_id, target_project_id, inbox_item_id, external_operation_id,
+                attempts, safe_reason, status, recorded_at
+             ) VALUES (
+                $1, $2, 1, $3, $4, $5, $6, $7, $8, $9,
+                2, $10, 'dead', TIMESTAMPTZ '2026-12-27T12:00:00Z' - make_interval(secs => $11)
+             )",
+        )
+        .bind(seed.ws)
+        .bind(seed.id)
+        .bind(Uuid::new_v4())
+        .bind(seed.project_id)
+        .bind(target_type)
+        .bind(target_id)
+        .bind(target_project_id)
+        .bind(seed.inbox_item_id)
+        .bind(seed.external_operation_id)
+        .bind(seed.reason)
+        .bind(seed.offset_secs as f64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_r,
+            project_id: Some(proj_r),
+            target: Some(("task", task_r, Some(proj_r))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 5,
+            reason: "restricted task",
+        },
+    )
+    .await;
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_ws,
+            project_id: None,
+            target: None,
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 10,
+            reason: "workspace event",
+        },
+    )
+    .await;
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_a_tie_low,
+            project_id: Some(proj_a),
+            target: Some(("task", task_a_visible, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 20,
+            reason: "tie low",
+        },
+    )
+    .await;
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_a_tie_high,
+            project_id: Some(proj_a),
+            target: Some(("task", task_a_visible, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 20,
+            reason: "tie high",
+        },
+    )
+    .await;
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_b,
+            project_id: Some(proj_b),
+            target: None,
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 30,
+            reason: "project b",
+        },
+    )
+    .await;
+
+    // Concealed rows:
+    for seed in [
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_z),
+            target: None,
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 1,
+            reason: "archived project",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("task", task_a_archived, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 2,
+            reason: "archived task",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("task", task_a_scoped, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 3,
+            reason: "scoped task",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("message", redacted_msg_id, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 4,
+            reason: "redacted msg",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("task", Uuid::new_v4(), Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 6,
+            reason: "unknown task",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: None,
+            inbox_item_id: Some(hidden_inbox_id),
+            external_operation_id: None,
+            offset_secs: 7,
+            reason: "hidden inbox",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("repository", archived_link_repo_id, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 2,
+            reason: "archived project_repositories link target",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: None,
+            inbox_item_id: None,
+            external_operation_id: Some(archived_link_ext_op_id),
+            offset_secs: 2,
+            reason: "archived project_repositories link ext op",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: None,
+            inbox_item_id: Some(compacted_inbox_id),
+            external_operation_id: None,
+            offset_secs: 3,
+            reason: "compacted event only inbox item",
+        },
+        DlqSeed {
+            ws: workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: Some(proj_a),
+            target: Some(("message", reply_to_redacted_msg_id, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 4,
+            reason: "reply to redacted parent message",
+        },
+        DlqSeed {
+            ws: foreign_workspace_uuid,
+            id: Uuid::new_v4(),
+            project_id: None,
+            target: None,
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 1,
+            reason: "foreign ws",
+        },
+    ] {
+        insert_dl(&admin, seed).await;
+    }
+    let dl_restricted_ext = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0009);
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_restricted_ext,
+            project_id: Some(proj_a),
+            target: None,
+            inbox_item_id: None,
+            external_operation_id: Some(restricted_ext_op_id),
+            offset_secs: 8,
+            reason: "restricted ext op",
+        },
+    )
+    .await;
+
+    let dlq_url = format!("{}/v1/workspaces/{workspace}/events/dead-letters", hub.base);
+
+    // 1. Unauthenticated -> 401, and dual-auth (Authorization + __Host-aw_session) -> 401.
+    let unauth = hub
+        .client
+        .get(&dlq_url)
+        .header("X-AW-Version", "1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let dual_auth = hub
+        .client
+        .get(&dlq_url)
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &owner_cookie)
+        .bearer_auth(&owner_audit_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(dual_auth, StatusCode::UNAUTHORIZED).await["error"]["code"],
+        "invalid_credential"
+    );
+
+    // 2. Auth denials: Member/Viewer without grant, Owner with events.read bearer,
+    //    Member with audit.read bearer (cannot widen role), Agent, Service -> 403.
+    for resp in [
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &viewer_cookie)
+            .send()
+            .await
+            .unwrap(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&owner_events_bearer)
+            .send()
+            .await
+            .unwrap(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&member_audit_bearer)
+            .send()
+            .await
+            .unwrap(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&agent_bearer)
+            .send()
+            .await
+            .unwrap(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&svc_bearer)
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(
+            json_at(resp, StatusCode::FORBIDDEN).await["error"]["code"],
+            "permission_denied"
+        );
+    }
+
+    // Cross-workspace bearer -> 404.
+    let foreign_resp = hub
+        .client
+        .get(format!(
+            "{}/v1/workspaces/{foreign_workspace}/events/dead-letters",
+            hub.base
+        ))
+        .header("X-AW-Version", "1.0")
+        .bearer_auth(&owner_audit_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(foreign_resp, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+
+    // 3. Query parameter validation.
+    for bad_query in [
+        "?limit=0",
+        "?limit=201",
+        "?unknown=1",
+        "?project_id=invalid",
+    ] {
+        let resp = hub
+            .client
+            .get(format!("{dlq_url}{bad_query}"))
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            json_at(resp, StatusCode::BAD_REQUEST).await["error"]["code"],
+            "invalid_request"
+        );
+    }
+
+    // 4. Owner WebSession + Bearer: headers, strict schema, ordering, concealment, pagination.
+    let resp = hub
+        .client
+        .get(format!("{dlq_url}?limit=2"))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(Uuid::parse_str(resp.headers()["x-request-id"].to_str().unwrap()).is_ok());
+    assert_eq!(resp.headers()["x-aw-version"], "1.0");
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let page1 = json_at(resp, StatusCode::OK).await;
+    let items1 = page1["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 2);
+    assert_eq!(items1[0]["dead_letter_id"], json!(dl_r));
+    assert_eq!(items1[1]["dead_letter_id"], json!(dl_restricted_ext));
+    let cursor1 = page1["next_cursor"].as_str().unwrap().to_owned();
+
+    // Strict schema check: no internal DB columns, revision is decimal string.
+    let allowed_keys = [
+        "dead_letter_id",
+        "revision",
+        "event_id",
+        "project_id",
+        "target",
+        "attempts",
+        "safe_reason",
+        "recorded_at",
+        "status",
+    ];
+    for item in items1 {
+        let obj = item.as_object().unwrap();
+        assert!(obj.keys().all(|k| allowed_keys.contains(&k.as_str())));
+        assert_eq!(obj["revision"].as_str(), Some("1"));
+    }
+
+    // Invalid cursor -> 400 cursor_invalid; changed limit -> 400 cursor_invalid.
+    for bad_cursor in ["not-valid-cursor-at-all", &format!("{cursor1}x")] {
+        let resp = hub
+            .client
+            .get(format!("{dlq_url}?limit=2&page_cursor={bad_cursor}"))
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            json_at(resp, StatusCode::BAD_REQUEST).await["error"]["code"],
+            "cursor_invalid"
+        );
+    }
+    let wrong_limit = hub
+        .client
+        .get(format!("{dlq_url}?limit=3&page_cursor={cursor1}"))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(wrong_limit, StatusCode::BAD_REQUEST).await["error"]["code"],
+        "cursor_invalid"
+    );
+
+    // Follow pages to completion: verify exact order (including tie break dl_a_tie_low < dl_a_tie_high).
+    let page2 = json_at(
+        hub.client
+            .get(format!("{dlq_url}?limit=2&page_cursor={cursor1}"))
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let items2 = page2["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 2);
+    assert_eq!(items2[0]["dead_letter_id"], json!(dl_ws));
+    assert!(items2[0].get("project_id").is_none());
+    assert!(items2[0].get("target").is_none());
+    assert_eq!(items2[1]["dead_letter_id"], json!(dl_a_tie_low));
+    let cursor2 = page2["next_cursor"].as_str().unwrap().to_owned();
+
+    let page3 = json_at(
+        hub.client
+            .get(format!("{dlq_url}?limit=2&page_cursor={cursor2}"))
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let items3 = page3["items"].as_array().unwrap();
+    assert_eq!(items3.len(), 2);
+    assert_eq!(items3[0]["dead_letter_id"], json!(dl_a_tie_high));
+    assert_eq!(items3[1]["dead_letter_id"], json!(dl_b));
+    assert!(page3["next_cursor"].is_null());
+
+    // Owner Bearer with ["audit.read"] sees the exact same 6 rows.
+    let owner_bearer_all = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&owner_audit_bearer)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let owner_bearer_ids: Vec<String> = owner_bearer_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        owner_bearer_ids,
+        vec![
+            dl_r.to_string(),
+            dl_restricted_ext.to_string(),
+            dl_ws.to_string(),
+            dl_a_tie_low.to_string(),
+            dl_a_tie_high.to_string(),
+            dl_b.to_string(),
+        ]
+    );
+
+    // 5. Admin (WebSession + Bearer): omits restricted project rows (dl_r, dl_restricted_ext)
+    //    while still seeing workspace-level dl_ws and workspace-visible proj_a / proj_b rows.
+    for resp in [
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&admin_audit_bearer)
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        let body = json_at(resp, StatusCode::OK).await;
+        let ids: Vec<String> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["dead_letter_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                dl_ws.to_string(),
+                dl_a_tie_low.to_string(),
+                dl_a_tie_high.to_string(),
+                dl_b.to_string(),
+            ]
+        );
+    }
+
+    // 6. Designated auditor (Member granted direct action_list_only "audit.read" on proj_a,
+    //    and "projects.read" only on proj_b): sees ONLY proj_a rows (never dl_ws, never dl_b).
+    let member_audit_grant = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.project_grants (
+            workspace_id, grant_id, project_id, principal_id,
+            granted_by_principal_id, permission_scope, revision, created_at
+         ) VALUES
+            ($1, $2, $3, $4, $5, '{\"scopes\": [\"audit.read\"]}'::jsonb, 1, clock_timestamp()),
+            ($1, $6, $7, $4, $5, '{\"scopes\": [\"projects.read\"]}'::jsonb, 1, clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(member_audit_grant)
+    .bind(proj_a)
+    .bind(member_principal)
+    .bind(owner_principal_id)
+    .bind(Uuid::new_v4())
+    .bind(proj_b)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    for resp in [
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &member_cookie)
+            .send()
+            .await
+            .unwrap(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&member_audit_bearer)
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        let body = json_at(resp, StatusCode::OK).await;
+        let ids: Vec<String> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["dead_letter_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![dl_a_tie_low.to_string(), dl_a_tie_high.to_string()]
+        );
+    }
+    // Member bearer with events.read only is still 403 even with project audit.read grant.
+    let member_events_denied = hub
+        .client
+        .get(&dlq_url)
+        .header("X-AW-Version", "1.0")
+        .bearer_auth(&member_events_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(member_events_denied, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
+
+    // Revoke designated auditor's grant -> immediate 403.
+    sqlx::query(
+        "UPDATE aw.project_grants SET revoked_at = clock_timestamp(), revision = revision + 1
+         WHERE workspace_id = $1 AND grant_id = $2",
+    )
+    .bind(workspace_uuid)
+    .bind(member_audit_grant)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let revoked_resp = hub
+        .client
+        .get(&dlq_url)
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &member_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(revoked_resp, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
+
+    // Expired audit.read grant for Member -> 403 permission_denied.
+    sqlx::query(
+        "INSERT INTO aw.project_grants (
+            workspace_id, grant_id, project_id, principal_id,
+            granted_by_principal_id, permission_scope, revision, created_at, expires_at
+         ) VALUES (
+            $1, $2, $3, $4, $5, '{\"scopes\": [\"audit.read\"]}'::jsonb, 1,
+            clock_timestamp() - interval '10 minutes', clock_timestamp() - interval '1 second'
+         )",
+    )
+    .bind(workspace_uuid)
+    .bind(Uuid::new_v4())
+    .bind(proj_a)
+    .bind(member_principal)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let expired_grant_resp = hub
+        .client
+        .get(&dlq_url)
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &member_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(expired_grant_resp, StatusCode::FORBIDDEN).await["error"]["code"],
+        "permission_denied"
+    );
+
+    // Viewer designated auditor (granted direct action_list_only "audit.read" on proj_a) ->
+    // 200 OK scoped strictly to proj_a (never workspace-level dl_ws or proj_b).
+    sqlx::query(
+        "INSERT INTO aw.project_grants (
+            workspace_id, grant_id, project_id, principal_id,
+            granted_by_principal_id, permission_scope, revision, created_at
+         ) VALUES (
+            $1, $2, $3, $4, $5, '{\"scopes\": [\"audit.read\"]}'::jsonb, 1, clock_timestamp()
+         )",
+    )
+    .bind(workspace_uuid)
+    .bind(Uuid::new_v4())
+    .bind(proj_a)
+    .bind(viewer_principal)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let viewer_auditor = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &viewer_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let viewer_ids: Vec<String> = viewer_auditor["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        viewer_ids,
+        vec![dl_a_tie_low.to_string(), dl_a_tie_high.to_string()]
+    );
+
+    // 7. Scope change invalidates existing cursor with 409 scope_changed.
+    sqlx::query(
+        "UPDATE aw.workspace_clocks SET authz_epoch = authz_epoch + 1 WHERE workspace_id = $1",
+    )
+    .bind(workspace_uuid)
+    .execute(&admin)
+    .await
+    .unwrap();
+    let scope_changed = hub
+        .client
+        .get(format!("{dlq_url}?limit=2&page_cursor={cursor1}"))
+        .header("X-AW-Version", "1.0")
+        .header("Cookie", &owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_at(scope_changed, StatusCode::CONFLICT).await["error"]["code"],
+        "scope_changed"
+    );
+
+    // 8. Concurrent reads remain consistent.
+    let (r1, r2, r3) = tokio::join!(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .bearer_auth(&owner_audit_bearer)
+            .send(),
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &admin_cookie)
+            .send(),
+    );
+    assert_eq!(
+        json_at(r1.unwrap(), StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(
+        json_at(r2.unwrap(), StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(
+        json_at(r3.unwrap(), StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // 9. Concealment for subscription targeting restricted project and message mentioning
+    //    restricted task: visible to Owner (who has proj_r access), omitted for Admin and
+    //    designated Viewer (who lack proj_r access).
+    let restricted_sub_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.subscriptions (
+            workspace_id, subscription_id, subscriber_principal_id, event_scope, revision, created_at
+         ) VALUES ($1, $2, $3, 'selected', 1, clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(restricted_sub_id)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.subscription_targets (
+            workspace_id, subscription_id, target_type, target_id, project_id
+         ) VALUES ($1, $2, 'project', $3, $3)",
+    )
+    .bind(workspace_uuid)
+    .bind(restricted_sub_id)
+    .bind(proj_r)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let mentions_restricted_msg_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.messages (
+            workspace_id, message_id, project_id, author_principal_id,
+            audience, kind, body, created_at
+         ) VALUES ($1, $2, $3, $4, 'scope', 'text', 'mentions restricted task', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(mentions_restricted_msg_id)
+    .bind(proj_a)
+    .bind(owner_principal_id)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.message_mentions (workspace_id, message_id, target_type, target_id)
+         VALUES ($1, $2, 'task', $3)",
+    )
+    .bind(workspace_uuid)
+    .bind(mentions_restricted_msg_id)
+    .bind(task_r)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let dl_sub_restricted = Uuid::new_v4();
+    let dl_msg_mentions_restricted = Uuid::new_v4();
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_sub_restricted,
+            project_id: Some(proj_a),
+            target: Some(("subscription", restricted_sub_id, None)),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 1,
+            reason: "subscription targeting restricted project",
+        },
+    )
+    .await;
+    insert_dl(
+        &admin,
+        DlqSeed {
+            ws: workspace_uuid,
+            id: dl_msg_mentions_restricted,
+            project_id: Some(proj_a),
+            target: Some(("message", mentions_restricted_msg_id, Some(proj_a))),
+            inbox_item_id: None,
+            external_operation_id: None,
+            offset_secs: 1,
+            reason: "message mentioning restricted task",
+        },
+    )
+    .await;
+
+    let owner_after = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let owner_after_ids: Vec<&str> = owner_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap())
+        .collect();
+    assert!(owner_after_ids.contains(&dl_sub_restricted.to_string().as_str()));
+    assert!(owner_after_ids.contains(&dl_msg_mentions_restricted.to_string().as_str()));
+
+    for cookie in [&admin_cookie, &viewer_cookie] {
+        let body = json_at(
+            hub.client
+                .get(&dlq_url)
+                .header("X-AW-Version", "1.0")
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let ids: Vec<&str> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["dead_letter_id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&dl_sub_restricted.to_string().as_str()));
+        assert!(!ids.contains(&dl_msg_mentions_restricted.to_string().as_str()));
+    }
+
+    // 10. Live outbox_events aggregate visibility checks (outer WHERE `oe` and
+    //     `visible_inbox_items` `e`): even when `dl.target_id IS NULL` and `oe.project_id`
+    //     is NULL or visible `proj_a`, hidden aggregates must conceal the dead letter.
+    let mut next_event_pos: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(event_position), 0)::bigint FROM aw.outbox_events WHERE workspace_id = $1",
+    )
+    .bind(workspace_uuid)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    // Private addressed DM between Member and Viewer (neither Owner nor Admin is a party).
+    let private_dm_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.messages (
+            workspace_id, message_id, project_id, author_principal_id,
+            audience, kind, body, created_at
+         ) VALUES ($1, $2, NULL, $3, 'addressed', 'text', 'private member->viewer dm', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(private_dm_id)
+    .bind(member_principal)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO aw.message_recipients (workspace_id, message_id, recipient_principal_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(workspace_uuid)
+    .bind(private_dm_id)
+    .bind(viewer_principal)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let ev_sub_restricted = Uuid::new_v4();
+    let ev_private_dm = Uuid::new_v4();
+    let ev_archived_task = Uuid::new_v4();
+    for (event_id, event_type, proj, agg_type, agg_id) in [
+        (
+            ev_sub_restricted,
+            "subscription.changed",
+            None,
+            "subscription",
+            restricted_sub_id,
+        ),
+        (
+            ev_private_dm,
+            "message.created",
+            None,
+            "message",
+            private_dm_id,
+        ),
+        (
+            ev_archived_task,
+            "task.changed",
+            Some(proj_a),
+            "task",
+            task_a_archived,
+        ),
+    ] {
+        next_event_pos += 1;
+        sqlx::query(
+            "INSERT INTO aw.outbox_events (
+                workspace_id, event_position, event_id, event_type, schema_version,
+                project_id, aggregate_type, aggregate_id, aggregate_version,
+                correlation_id, occurred_at, payload
+             ) VALUES (
+                $1, $2, $3, $4, 1, $5, $6, $7, 1, $8, clock_timestamp(), '{}'::jsonb
+             )",
+        )
+        .bind(workspace_uuid)
+        .bind(next_event_pos)
+        .bind(event_id)
+        .bind(event_type)
+        .bind(proj)
+        .bind(agg_type)
+        .bind(agg_id)
+        .bind(Uuid::new_v4())
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+
+    // Event-only inbox_item pointing to the live outbox event for the archived task in proj_a.
+    let live_hidden_event_inbox_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO aw.inbox_items (
+            workspace_id, inbox_item_id, recipient_principal_id, kind,
+            event_id, dedup_key, created_at
+         ) VALUES ($1, $2, $3, 'event', $4, 'dlq-live-hidden-event', clock_timestamp())",
+    )
+    .bind(workspace_uuid)
+    .bind(live_hidden_event_inbox_id)
+    .bind(owner_principal_id)
+    .bind(ev_archived_task)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let dl_oe_sub_restricted = Uuid::new_v4();
+    let dl_oe_private_dm = Uuid::new_v4();
+    let dl_oe_archived_task = Uuid::new_v4();
+    let dl_inbox_live_archived_task = Uuid::new_v4();
+    for (dl_id, event_id, project_id, inbox_item_id, reason) in [
+        (
+            dl_oe_sub_restricted,
+            ev_sub_restricted,
+            None,
+            None,
+            "live outbox restricted subscription",
+        ),
+        (
+            dl_oe_private_dm,
+            ev_private_dm,
+            None,
+            None,
+            "live outbox private dm",
+        ),
+        (
+            dl_oe_archived_task,
+            ev_archived_task,
+            Some(proj_a),
+            None,
+            "live outbox archived task",
+        ),
+        (
+            dl_inbox_live_archived_task,
+            Uuid::new_v4(),
+            Some(proj_a),
+            Some(live_hidden_event_inbox_id),
+            "inbox live outbox archived task",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO aw.dead_letters (
+                workspace_id, dead_letter_id, revision, event_id, project_id,
+                inbox_item_id, attempts, safe_reason, status, recorded_at
+             ) VALUES (
+                $1, $2, 1, $3, $4, $5, 1, $6, 'dead', TIMESTAMPTZ '2026-12-27T12:00:00Z'
+             )",
+        )
+        .bind(workspace_uuid)
+        .bind(dl_id)
+        .bind(event_id)
+        .bind(project_id)
+        .bind(inbox_item_id)
+        .bind(reason)
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+
+    let owner_oe = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let owner_oe_ids: Vec<&str> = owner_oe["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap())
+        .collect();
+    assert!(owner_oe_ids.contains(&dl_oe_sub_restricted.to_string().as_str()));
+    assert!(!owner_oe_ids.contains(&dl_oe_private_dm.to_string().as_str()));
+    assert!(!owner_oe_ids.contains(&dl_oe_archived_task.to_string().as_str()));
+    assert!(!owner_oe_ids.contains(&dl_inbox_live_archived_task.to_string().as_str()));
+
+    let admin_oe = json_at(
+        hub.client
+            .get(&dlq_url)
+            .header("X-AW-Version", "1.0")
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let admin_oe_ids: Vec<&str> = admin_oe["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["dead_letter_id"].as_str().unwrap())
+        .collect();
+    assert!(!admin_oe_ids.contains(&dl_oe_sub_restricted.to_string().as_str()));
+    assert!(!admin_oe_ids.contains(&dl_oe_private_dm.to_string().as_str()));
+    assert!(!admin_oe_ids.contains(&dl_oe_archived_task.to_string().as_str()));
+    assert!(!admin_oe_ids.contains(&dl_inbox_live_archived_task.to_string().as_str()));
 }

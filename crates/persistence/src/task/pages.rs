@@ -3,6 +3,7 @@ mod agents;
 mod artifact_versions;
 mod communication;
 mod credentials;
+mod dead_letters;
 mod grants;
 mod groups;
 mod integrations;
@@ -158,6 +159,7 @@ impl Page {
         }
         let scope = match &command.target {
             TaskCollection::Inbox => json!(["inbox"]),
+            TaskCollection::DeadLetters => json!(["dead-letters"]),
             TaskCollection::Projects => json!(["projects"]),
             TaskCollection::Groups => json!(["groups"]),
             TaskCollection::Integrations => json!(["integrations"]),
@@ -276,11 +278,19 @@ impl Page {
         at: OffsetDateTime,
         deadline: &mut OffsetDateTime,
     ) -> Result<String, TaskFailure> {
+        if let TaskCollection::DeadLetters = self.target {
+            let mut authority = self.authority.clone();
+            if let Some(expiry) = plain_token_expiry(tx, self.workspace, access).await? {
+                authority.update(&timestamp_micros(expiry).to_le_bytes());
+            }
+            return dead_letters::project(self, tx, access, at, deadline, authority).await;
+        }
         let is_search = matches!(&self.target, TaskCollection::Search { .. });
         let reads: &[Action] = match &self.target {
             TaskCollection::Recoveries { .. } => &[Action::RecoveryRead],
             TaskCollection::Credentials => &[Action::CredentialsManage],
             TaskCollection::Inbox => &[Action::InboxRead],
+            TaskCollection::DeadLetters => &[Action::AuditRead],
             TaskCollection::Subscriptions => &[Action::EventsRead],
             TaskCollection::Messages { .. } | TaskCollection::Message { .. } => {
                 &[Action::MessagesRead]
@@ -462,6 +472,7 @@ impl Page {
                 }
             }
             TaskCollection::Inbox
+            | TaskCollection::DeadLetters
             | TaskCollection::Groups
             | TaskCollection::ProjectGrants { .. }
             | TaskCollection::Integrations
@@ -806,6 +817,7 @@ impl Page {
                 Ok(page.finish(items, if more { key.as_ref() } else { None }))
             }
             TaskCollection::Inbox
+            | TaskCollection::DeadLetters
             | TaskCollection::Groups
             | TaskCollection::ProjectGrants { .. }
             | TaskCollection::Integrations

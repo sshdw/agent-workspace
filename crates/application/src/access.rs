@@ -66,7 +66,8 @@ pub fn authorize(actor: Actor, action: Action) -> Decision {
         | Action::TasksCancel
         | Action::ResourcesOverride
         | Action::ArtifactsDelete
-        | Action::RecoveryReconcile => {
+        | Action::RecoveryReconcile
+        | Action::AuditRead => {
             if actor.kind != PrincipalKind::Human {
                 Decision::Deny
             } else {
@@ -130,6 +131,7 @@ pub fn task_decision(
             | Action::ResourcesOverride
             | Action::ArtifactsDelete
             | Action::RecoveryReconcile
+            | Action::AuditRead
     ) && kind != PrincipalKind::Human
     {
         return Decision::Deny;
@@ -152,8 +154,57 @@ pub fn task_decision(
     Decision::Allow
 }
 
+/// Effective audit/DLQ read authority for a caller in a workspace.
+///
+/// Humans only: agents and services are always denied. `events.read` never
+/// grants `audit.read`. A bearer credential must carry `"audit.read"` in its
+/// ceiling and cannot widen a `Member`/`Viewer` role without an active direct
+/// `"audit.read"` project grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditAccess {
+    Denied,
+    WorkspaceWide,
+    DesignatedProjects,
+}
+
+/// Evaluate `audit.read` authority for `listAudit`, `exportAudit`, and `listDeadLetters`.
+pub fn audit_access(
+    kind: PrincipalKind,
+    class: CredentialClass,
+    role: Option<Role>,
+    bearer_scopes: &[String],
+    has_designated_audit_grant: bool,
+) -> AuditAccess {
+    if kind != PrincipalKind::Human {
+        return AuditAccess::Denied;
+    }
+    let Some(role) = role else {
+        return AuditAccess::Denied;
+    };
+    if class == CredentialClass::Bearer
+        && !bearer_scopes
+            .iter()
+            .any(|scope| scope == Action::AuditRead.scope())
+    {
+        return AuditAccess::Denied;
+    }
+    match role {
+        Role::Owner | Role::Admin => AuditAccess::WorkspaceWide,
+        Role::Member | Role::Viewer => {
+            if has_designated_audit_grant {
+                AuditAccess::DesignatedProjects
+            } else {
+                AuditAccess::Denied
+            }
+        }
+    }
+}
+
 /// A project grant covers the action, or the broader project read/write scopes.
 pub fn grant_covers(scopes: &[String], action: Action) -> bool {
+    if action == Action::AuditRead {
+        return scopes.iter().any(|scope| scope == action.scope());
+    }
     scopes.iter().any(|scope| {
         scope == action.scope()
             || scope == Action::ProjectsManage.scope()
@@ -473,5 +524,145 @@ mod tests {
             ),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn audit_access_enforces_human_role_bearer_and_designated_auditor_matrix() {
+        let audit = ["audit.read".to_owned()];
+        let events = ["events.read".to_owned()];
+        let empty: [String; 0] = [];
+
+        // WebSession Owner/Admin: workspace-wide regardless of project grants.
+        for role in [Role::Owner, Role::Admin] {
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::WebSession,
+                    Some(role),
+                    &empty,
+                    false,
+                ),
+                AuditAccess::WorkspaceWide
+            );
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::Bearer,
+                    Some(role),
+                    &audit,
+                    false,
+                ),
+                AuditAccess::WorkspaceWide
+            );
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::Bearer,
+                    Some(role),
+                    &events,
+                    true,
+                ),
+                AuditAccess::Denied
+            );
+        }
+
+        // Member/Viewer: denied without active direct audit.read project grant;
+        // designated-projects only when grant is present, and bearer still requires audit.read.
+        for role in [Role::Member, Role::Viewer] {
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::WebSession,
+                    Some(role),
+                    &empty,
+                    false,
+                ),
+                AuditAccess::Denied
+            );
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::WebSession,
+                    Some(role),
+                    &empty,
+                    true,
+                ),
+                AuditAccess::DesignatedProjects
+            );
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::Bearer,
+                    Some(role),
+                    &audit,
+                    false,
+                ),
+                AuditAccess::Denied
+            );
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::Bearer,
+                    Some(role),
+                    &events,
+                    true,
+                ),
+                AuditAccess::Denied
+            );
+            assert_eq!(
+                audit_access(
+                    PrincipalKind::Human,
+                    CredentialClass::Bearer,
+                    Some(role),
+                    &audit,
+                    true,
+                ),
+                AuditAccess::DesignatedProjects
+            );
+        }
+
+        // Agents and services are always denied, even with audit.read scopes or grants.
+        for kind in [PrincipalKind::Agent, PrincipalKind::Service] {
+            assert_eq!(
+                audit_access(
+                    kind,
+                    CredentialClass::Bearer,
+                    Some(Role::Owner),
+                    &audit,
+                    true
+                ),
+                AuditAccess::Denied
+            );
+            assert_eq!(
+                audit_access(
+                    kind,
+                    CredentialClass::WebSession,
+                    Some(Role::Owner),
+                    &empty,
+                    true
+                ),
+                AuditAccess::Denied
+            );
+        }
+
+        // No active role is always denied.
+        assert_eq!(
+            audit_access(
+                PrincipalKind::Human,
+                CredentialClass::WebSession,
+                None,
+                &empty,
+                true,
+            ),
+            AuditAccess::Denied
+        );
+
+        // grant_covers never lets projects.manage or events.read imply audit.read.
+        assert!(grant_covers(&audit, Action::AuditRead));
+        assert!(!grant_covers(&events, Action::AuditRead));
+        assert!(!grant_covers(
+            &["projects.manage".to_owned(), "projects.read".to_owned()],
+            Action::AuditRead
+        ));
     }
 }

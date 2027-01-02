@@ -63,6 +63,7 @@ pub enum Action {
     TasksApprove,
     RecoverySalvage,
     RecoveryReconcile,
+    AuditRead,
 }
 
 impl Action {
@@ -121,6 +122,7 @@ impl Action {
             Self::TasksApprove => "tasks.approve",
             Self::RecoverySalvage => "recovery.salvage",
             Self::RecoveryReconcile => "recovery.reconcile",
+            Self::AuditRead => "audit.read",
         }
     }
 
@@ -179,6 +181,7 @@ impl Action {
             "tasks.approve" => Some(Self::TasksApprove),
             "recovery.salvage" => Some(Self::RecoverySalvage),
             "recovery.reconcile" => Some(Self::RecoveryReconcile),
+            "audit.read" => Some(Self::AuditRead),
             _ => None,
         }
     }
@@ -332,6 +335,7 @@ mod tests {
             Action::TasksApprove,
             Action::RecoverySalvage,
             Action::RecoveryReconcile,
+            Action::AuditRead,
         ];
         for action in all {
             assert_eq!(Action::from_scope(action.scope()), Some(action));

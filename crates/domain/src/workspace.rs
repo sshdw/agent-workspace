@@ -81,7 +81,8 @@ impl Role {
             | Action::ResourcesOverride
             | Action::KnowledgeApprove
             | Action::ArtifactsDelete
-            | Action::QuotaManage => {
+            | Action::QuotaManage
+            | Action::AuditRead => {
                 matches!(self, Self::Owner | Self::Admin)
             }
         }
@@ -167,5 +168,13 @@ mod tests {
         }
         assert!(!Role::Admin.may_delegate(Some(Role::Admin), &read));
         assert!(!Role::Admin.may_delegate(Some(Role::Owner), &read));
+    }
+
+    #[test]
+    fn audit_read_is_allowed_only_for_owner_and_admin_roles() {
+        assert!(Role::Owner.allows(Action::AuditRead));
+        assert!(Role::Admin.allows(Action::AuditRead));
+        assert!(!Role::Member.allows(Action::AuditRead));
+        assert!(!Role::Viewer.allows(Action::AuditRead));
     }
 }
